@@ -19,6 +19,24 @@ function streamFromByteChunks(
 }
 
 describe('transformSagSseStream', () => {
+  it('passes internal diagnostics to the server collector while excluding it from browser frames', async () => {
+    const diagnostics = {
+      coverage: 'complete',
+      messages: [{ role: 'system', content: 'PRIVATE PROMPT' }],
+      sources: [],
+    };
+    const raw = `event: run.completed\ndata: ${JSON.stringify({ payload: { message_id: 'm1', output: 'Answer', _diagnostics: diagnostics } })}\n\n`;
+    const onDiagnostics = jest.fn();
+    const output: AiChatSseFrame[] = [];
+    for await (const frame of transformSagSseStream(
+      streamFromByteChunks([new TextEncoder().encode(raw)]),
+      { threadId: 'thread1', onDiagnostics },
+    ))
+      output.push(frame);
+    expect(onDiagnostics).toHaveBeenCalledWith(diagnostics);
+    expect(JSON.stringify(output)).not.toContain('PRIVATE PROMPT');
+    expect(JSON.stringify(output)).not.toContain('_diagnostics');
+  });
   it('reassembles split multi-byte Vietnamese UTF-8 chunks, strips prompt_preview/tool internals, and emits whitelisted events', async () => {
     const encoder = new TextEncoder();
     const rawSse =

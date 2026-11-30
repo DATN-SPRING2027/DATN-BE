@@ -152,7 +152,11 @@ function extractDurationMs(value: unknown): number {
 
 export async function* transformSagSseStream(
   stream: ReadableStream<Uint8Array>,
-  context: Readonly<{ threadId: string; signal?: AbortSignal }>,
+  context: Readonly<{
+    threadId: string;
+    signal?: AbortSignal;
+    onDiagnostics?: (value: unknown) => void;
+  }>,
 ): AsyncGenerator<AiChatSseFrame> {
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -429,6 +433,8 @@ export async function* transformSagSseStream(
     }
 
     if (effectiveType === 'run.completed') {
+      if (payload._diagnostics !== undefined)
+        context.onDiagnostics?.(payload._diagnostics);
       terminalEmitted = true;
       const messageId =
         typeof payload.message_id === 'string' && payload.message_id.trim()

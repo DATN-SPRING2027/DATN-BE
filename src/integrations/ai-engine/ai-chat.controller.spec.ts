@@ -332,6 +332,54 @@ describe('AiChatController', () => {
     expect(isEnded()).toBe(true);
   });
 
+  it.each(['middleware-id', undefined])(
+    'reads ask and regenerate request IDs from middleware only (%s)',
+    async (requestId) => {
+      const { controller, openAskStreamMock, openRegenerateStreamMock } =
+        setup();
+      const request = Object.assign(
+        makeReq({
+          authorization: 'Bearer token',
+          'x-request-id': 'raw-header-id',
+        }),
+        { requestId },
+      );
+      async function* events(): AsyncGenerator<AiChatSseFrame> {
+        await Promise.resolve();
+        yield { event: 'started', data: { runId: 'r1', threadId: 't1' } };
+      }
+      openAskStreamMock.mockResolvedValueOnce(events());
+      openRegenerateStreamMock.mockResolvedValueOnce(events());
+
+      await controller.ask(request, makeRes().res, 'proj-1', 't1', {
+        query: 'Hello',
+      });
+      await controller.regenerate(
+        request,
+        makeRes().res,
+        'proj-1',
+        't1',
+        'm1',
+        {},
+      );
+
+      expect(openAskStreamMock).toHaveBeenCalledWith(
+        expect.objectContaining({ requestId }),
+        'proj-1',
+        't1',
+        { query: 'Hello' },
+        expect.any(AbortSignal),
+      );
+      expect(openRegenerateStreamMock).toHaveBeenCalledWith(
+        expect.objectContaining({ requestId }),
+        'proj-1',
+        't1',
+        'm1',
+        expect.any(AbortSignal),
+      );
+    },
+  );
+
   it('validates FeedbackInput rules, empty-body share/regenerate mutations, CSRF, and 201/200 share status codes', async () => {
     const {
       controller,

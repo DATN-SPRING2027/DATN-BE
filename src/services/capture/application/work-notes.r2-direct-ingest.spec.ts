@@ -184,8 +184,147 @@ describe('Direct-to-R2 Zero-Buffer Document Upload & SAG Queue Handoff', () => {
       otherVersionRows,
       documentsCollection,
       versionsCollection,
+      outboxCollection,
     };
   }
+
+  it.each([
+    [
+      'SAG_STATUS_FAILED_404:Document not found',
+      'NOT_SYNCED',
+      'NOT_FOUND',
+      'SAG_DOCUMENT_NOT_FOUND',
+    ],
+    [
+      'SAG_STATUS_FAILED_503:private provider detail',
+      'UNVERIFIED',
+      'UNVERIFIED',
+      'SAG_STATUS_UNAVAILABLE',
+    ],
+  ])(
+    'does not present a historical ready receipt as live readiness after %s',
+    async (failure, status, searchStatus, code) => {
+      const mongo = createInMemoryMongoStub();
+      const historic = {
+        documentId,
+        version: 1,
+        sagDocumentId: 'sag-doc-1',
+        sagVersionNo: 1,
+        status: 'SEARCH_READY',
+        searchStatus: 'SEARCH_READY',
+        knowledgeStatus: 'DATA_READY',
+        searchReady: true,
+        knowledgeReady: true,
+        currentStage: 'COMPLETE',
+        documentStatus: 'indexed',
+        progress: 100,
+        chunkCount: 12,
+        stageProgress: { INDEX_SEARCH: { status: 'SUCCESS' } },
+      };
+      mongo.docRow.knowledgeSync = historic;
+      mongo.versionRow.knowledgeSync = historic;
+      const getStatus = jest.fn().mockRejectedValue(new Error(failure));
+      const authorization = {
+        resolveProject: jest.fn().mockResolvedValue({
+          userId: leaderId,
+          organizationId: orgId,
+          projectId,
+        }),
+      } as unknown as WorkNotesAuthorizationService;
+      const service = new WorkNotesService(
+        authorization,
+        mongo.connection,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          uploadProjectDocument: jest.fn(),
+          revokeProjectDocument: jest.fn(),
+          getProjectDocumentVersionStatus: getStatus,
+        },
+      );
+
+      const result = await service.getDocumentKnowledgeStatus(
+        {},
+        projectId,
+        documentId,
+      );
+
+      expect(result).toMatchObject({
+        status,
+        searchStatus,
+        knowledgeStatus: status === 'UNVERIFIED' ? 'UNVERIFIED' : 'NOT_STARTED',
+        searchReady: false,
+        knowledgeReady: false,
+        progress: 0,
+        currentStage: null,
+        documentStatus: null,
+        stageProgress: null,
+        error: { code },
+      });
+      expect(result.chunkCount).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain('private provider detail');
+      expect(mongo.documentsCollection.updateOne).not.toHaveBeenCalled();
+      expect(mongo.versionsCollection.updateOne).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not recover a ready outbox receipt when SAG cannot verify it', async () => {
+    const mongo = createInMemoryMongoStub();
+    mongo.outboxCollection.findOne.mockResolvedValue({
+      status: 'PUBLISHED',
+      payload: {
+        delivery: {
+          receipt: {
+            documentId: 'missing-sag-doc',
+            versionNo: 1,
+            status: 'SEARCH_READY',
+            searchStatus: 'SEARCH_READY',
+            searchReady: true,
+          },
+        },
+      },
+    });
+    const authorization = {
+      resolveProject: jest.fn().mockResolvedValue({
+        userId: leaderId,
+        organizationId: orgId,
+        projectId,
+      }),
+    } as unknown as WorkNotesAuthorizationService;
+    const service = new WorkNotesService(
+      authorization,
+      mongo.connection,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        uploadProjectDocument: jest.fn(),
+        revokeProjectDocument: jest.fn(),
+        getProjectDocumentVersionStatus: jest
+          .fn()
+          .mockRejectedValue(new Error('SAG_STATUS_FAILED_404:Not found')),
+      },
+    );
+
+    const result = await service.getDocumentKnowledgeStatus(
+      {},
+      projectId,
+      documentId,
+    );
+
+    expect(result).toMatchObject({
+      status: 'NOT_SYNCED',
+      searchReady: false,
+      knowledgeReady: false,
+      progress: 0,
+      error: { code: 'SAG_DOCUMENT_NOT_FOUND' },
+    });
+    expect(mongo.documentsCollection.updateOne).not.toHaveBeenCalled();
+    expect(mongo.versionsCollection.updateOne).not.toHaveBeenCalled();
+  });
 
   it('issues DIRECT_PUT intent with SHA-256 checksum header, verifies full SHA-256 on confirm without self-approval, and uploads approved files via /upload (E2E-INT-001)', async () => {
     const mongo = createInMemoryMongoStub();

@@ -483,12 +483,14 @@ describe('AI Chat <-> SAG BFF (e2e)', () => {
     });
     expect(projectsMock.get).toHaveBeenCalledTimes(4);
 
-    // Verify ask sent knowledge_only=true & web_enabled=false to SAG without leaking service token
+    // Internal trace capture is authenticated between BFF and SAG. The service
+    // token must stay out of the public SSE response checked above.
     const askUpstream = recordedSagRequests.find((r) =>
       r.url.endsWith('/threads/thread_1/ask'),
     );
     expect(askUpstream).toBeDefined();
-    expect(askUpstream?.headers['x-sag-bff-service-token']).toBeUndefined();
+    expect(askUpstream?.headers['x-continuum-rag-trace']).toBe('1');
+    expect(askUpstream?.headers['x-sag-bff-service-token']).toBe(serviceToken);
     expect(JSON.parse(askUpstream?.body ?? '{}')).toEqual({
       query: 'Giải thích cơ chế BFF?',
       web_enabled: false,

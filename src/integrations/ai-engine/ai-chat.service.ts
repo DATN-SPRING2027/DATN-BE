@@ -9,6 +9,7 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { REQUEST_ID_HEADER } from '../../common/http/request-id.middleware';
 import {
   AuthenticationApplicationService,
   type AuthenticatedIdentity,
@@ -27,6 +28,10 @@ import { AI_ENGINE_CLIENT } from './ai-engine.port';
 import type { AiEngineClient } from './ai-engine.port';
 import { transformSagSseStream } from './ai-chat-sse.parser';
 import { AiTokenUsageService } from './ai-token-usage.service';
+import {
+  PlatformRagTraceService,
+  type TraceCaptureContext,
+} from './platform-rag-trace.service';
 import {
   type AiChatFeedbackDto,
   type AiChatFeedbackInputDto,
@@ -105,6 +110,8 @@ export class AiChatService {
     private readonly platformAdmin?: PlatformAdministrationRepository,
     @Optional() private readonly tokenUsage?: AiTokenUsageService,
     @Optional() private readonly actorContext?: IamActorContextService,
+    @Optional() private readonly ragTraces?: PlatformRagTraceService,
+    @Optional() private readonly ragTraces?: PlatformRagTraceService,
   ) {}
 
   invalidateActorSessions(userId: string): void {
@@ -679,7 +686,13 @@ export class AiChatService {
       upstream = await this.aiEngine.requestStream({
         path: `/api/v1/agents/${encodeURIComponent(agentId)}/threads/${encodeURIComponent(threadId)}/ask`,
         method: 'POST',
-        headers: bearerHeaders,
+        headers: {
+          ...bearerHeaders,
+          'X-Continuum-Rag-Trace': '1',
+          ...(headers.requestId
+            ? { [REQUEST_ID_HEADER]: headers.requestId }
+            : {}),
+        },
         body: {
           query: input.query,
           web_enabled: false,
@@ -694,14 +707,25 @@ export class AiChatService {
       throw error;
     }
 
-    return this.enrichSagSseStream(
+    const captureContext: TraceCaptureContext = {
+      requestId: headers.requestId,
+      cacheKey,
+      projectId,
+      threadId,
+      question: input.query,
+      history: () =>
+        this.listMessages(headers, projectId, threadId, { limit: 100 }),
+    };
+    const enriched = this.enrichSagSseStream(
       upstream.stream,
       agentId,
       threadId,
       bearerHeaders,
       signal,
       { cacheKey, queryLength: input.query.length },
+      captureContext,
     );
+    return this.ragTraces?.capture(enriched, captureContext) ?? enriched;
   }
 
   private enrichSagSseStream(
@@ -711,6 +735,7 @@ export class AiChatService {
     bearerHeaders: Record<string, string>,
     signal?: AbortSignal,
     usageContext?: { cacheKey: string; queryLength?: number },
+    captureContext?: TraceCaptureContext,
   ): AsyncGenerator<AiChatSseFrame> {
     const aiEngine = this.aiEngine;
     const tokenUsage = this.tokenUsage;
@@ -719,6 +744,9 @@ export class AiChatService {
       for await (const frame of transformSagSseStream(stream, {
         threadId,
         signal,
+        onDiagnostics: (value) => {
+          if (captureContext) captureContext.providerContext = value;
+        },
       })) {
         if (frame.event === 'delta' && typeof frame.data.text === 'string') {
           streamedChars += frame.data.text.length;
@@ -1078,7 +1106,13 @@ export class AiChatService {
       upstream = await this.aiEngine.requestStream({
         path: `/api/v1/agents/${encodeURIComponent(agentId)}/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/regenerate`,
         method: 'POST',
-        headers: bearerHeaders,
+        headers: {
+          ...bearerHeaders,
+          'X-Continuum-Rag-Trace': '1',
+          ...(headers.requestId
+            ? { [REQUEST_ID_HEADER]: headers.requestId }
+            : {}),
+        },
         body: {},
         signal,
       });
@@ -1089,14 +1123,24 @@ export class AiChatService {
       throw error;
     }
 
-    return this.enrichSagSseStream(
+    const captureContext: TraceCaptureContext = {
+      requestId: headers.requestId,
+      cacheKey,
+      projectId,
+      threadId,
+      history: () =>
+        this.listMessages(headers, projectId, threadId, { limit: 100 }),
+    };
+    const enriched = this.enrichSagSseStream(
       upstream.stream,
       agentId,
       threadId,
       bearerHeaders,
       signal,
       { cacheKey },
+      captureContext,
     );
+    return this.ragTraces?.capture(enriched, captureContext) ?? enriched;
   }
 
   async listPlatformFeedback(

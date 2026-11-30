@@ -1076,13 +1076,16 @@ export class AiChatController {
     }
   }
 
-  private readHeaders(request: Request): AiChatRequestHeaders {
+  private readHeaders(
+    request: Request & { requestId?: string },
+  ): AiChatRequestHeaders {
     return {
       authorization: headerValue(request.headers.authorization),
       cookie: headerValue(request.headers.cookie),
       csrfToken: headerValue(request.headers['x-csrf-token']),
       organizationId: resolveExpectedOrganizationHeader(request.headers),
-      requestId: headerValue(request.headers['x-request-id']),
+      requestId:
+        request.requestId ?? headerValue(request.headers['x-request-id']),
     };
   }
 

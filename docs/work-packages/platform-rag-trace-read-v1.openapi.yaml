@@ -1,0 +1,202 @@
+openapi: 3.1.0
+info:
+  title: Platform RAG diagnostics local implementation
+  version: 1.0.0
+  description: |
+    Platform-authorized read access to captured AI Chat runs. Generation captures
+    are stored in continuum_capture.platform_rag_traces. Existing chat messages
+    are not retrospectively claimed to contain provider context. Capture can be
+    partial or truncated. Exact fitted provider messages are present only when
+    the SAG internal BFF capture transport supplied them. All reads are no-store.
+x-contract-status: local-implementation
+security:
+  - cookieAuth: []
+paths:
+  /api/v1/platform/ai/diagnostics/traces:
+    get:
+      operationId: listPlatformRagTraces
+      description: Requires platform.diagnostics.trace.read through PlatformAuthorizationGuard.
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - in: query
+          name: cursor
+          schema: { type: string, maxLength: 1024 }
+        - in: query
+          name: requestId
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
+          name: organizationId
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
+          name: projectId
+          schema: { $ref: '#/components/schemas/Id' }
+      responses:
+        '200':
+          description: Newest-first bounded page ordered by startedAt and traceId descending.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, nextCursor]
+                properties:
+                  data: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/Summary' } }
+                  nextCursor: { type: [string, 'null'] }
+        '400': { description: Invalid query, bounds, or cursor. }
+        '401': { description: Authentication required. }
+        '403': { description: Platform diagnostics permission required. }
+        '503': { description: Storage or authorization evidence unavailable. }
+  /api/v1/platform/ai/diagnostics/traces/{traceId}:
+    get:
+      operationId: getPlatformRagTrace
+      description: Requires platform.diagnostics.trace.read. Provider snapshots are restricted to this administrative response.
+      parameters:
+        - in: path
+          name: traceId
+          required: true
+          schema: { $ref: '#/components/schemas/Id' }
+      responses:
+        '200':
+          description: Captured run with explicit data coverage.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Detail' }
+        '400': { description: Invalid trace identifier. }
+        '401': { description: Authentication required. }
+        '403': { description: Platform diagnostics permission required. }
+        '404': { description: RAG_TRACE_NOT_FOUND. }
+        '503': { description: RAG_TRACE_STORAGE_UNAVAILABLE. }
+components:
+  securitySchemes:
+    cookieAuth: { type: apiKey, in: cookie, name: continuum_access }
+  schemas:
+    Id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
+    Coverage: { type: string, enum: [complete, partial, truncated, not_recorded] }
+    Message:
+      type: object
+      required: [messageId, role, content, traced]
+      properties:
+        messageId: { type: string }
+        role: { type: string, enum: [user, assistant, system, tool] }
+        content: { type: string, maxLength: 100000 }
+        createdAt: { type: string, format: date-time }
+        traced: { type: boolean }
+    Source:
+      type: object
+      required: [unitRef, title, excerpt]
+      properties:
+        unitRef: { type: string }
+        title: { type: string, maxLength: 1000 }
+        excerpt: { type: string, maxLength: 4000 }
+    Summary:
+      type: object
+      required: [traceId, requestId, runId, startedAt, runtimeState, answerStatus, captureState, durationMs, firstTextMs]
+      properties:
+        traceId: { $ref: '#/components/schemas/Id' }
+        requestId: { $ref: '#/components/schemas/Id' }
+        runId: { type: [string, 'null'] }
+        startedAt: { type: string, format: date-time }
+        runtimeState: { type: string, enum: [completed, failed, cancelled, interrupted] }
+        answerStatus: { type: [string, 'null'], enum: [answered, no_answer, null] }
+        captureState: { type: string, enum: [partial, truncated] }
+        durationMs: { type: number, minimum: 0 }
+        firstTextMs: { type: [number, 'null'], minimum: 0 }
+        question: { type: [string, 'null'], maxLength: 2000 }
+        threadId: { type: string }
+        organizationId: { type: string }
+        projectId: { type: string }
+        userId: { type: string }
+    Detail:
+      type: object
+      required: [schemaVersion, trace, spans, checkpoints, content]
+      properties:
+        schemaVersion: { const: 1 }
+        trace: { $ref: '#/components/schemas/Summary' }
+        spans:
+          type: array
+          maxItems: 66
+          items:
+            type: object
+            required: [spanId, parentSpanId, sequence, kind, startOffsetMs, durationMs, status]
+            properties:
+              spanId: { type: string }
+              parentSpanId: { type: [string, 'null'] }
+              sequence: { type: integer }
+              kind: { type: string, enum: [request, tool, model_input, generation, citation] }
+              startOffsetMs: { type: [number, 'null'] }
+              durationMs: { type: [number, 'null'] }
+              status: { type: string, enum: [running, completed, failed, cancelled, interrupted] }
+        checkpoints:
+          type: array
+          maxItems: 1
+          items:
+            type: object
+            required: [spanId, stage, coverage, items]
+            properties:
+              spanId: { type: string }
+              stage: { const: final_citation }
+              coverage: { const: partial }
+              items:
+                type: array
+                maxItems: 64
+                items:
+                  type: object
+                  required: [unitRef, citationNumber, disposition]
+                  properties:
+                    unitRef: { type: string }
+                    citationNumber: { type: integer, minimum: 1 }
+                    disposition: { const: present }
+        content:
+          type: object
+          required: [question, answer, messages, conversationCoverage, modelContext, sources]
+          properties:
+            question: { type: [string, 'null'], maxLength: 100000 }
+            answer: { type: [string, 'null'], maxLength: 100000 }
+            messages: { type: array, maxItems: 102, items: { $ref: '#/components/schemas/Message' } }
+            conversationCoverage: { $ref: '#/components/schemas/Coverage' }
+            sources: { type: array, maxItems: 64, items: { $ref: '#/components/schemas/Source' } }
+            modelContext:
+              type: object
+              required: [coverage, messages, sources]
+              properties:
+                coverage: { $ref: '#/components/schemas/Coverage' }
+                generation:
+                  type: object
+                  description: Opt-in observed citation gate verdict. Contains no unverified draft text or evaluator score.
+                  required: [answerStatus, groundingRequired, gate, reason, draftCharacters, citationMarkerCount, traceableCitationCount, mappedCitationCount]
+                  properties:
+                    answerStatus: { type: string, enum: [answered, no_answer] }
+                    groundingRequired: { type: boolean }
+                    gate: { type: string, enum: [accepted, no_claim_citations] }
+                    reason: { type: [string, 'null'], enum: [no_sources, empty_evidence, weak_evidence, insufficient_evidence, context_budget, unknown, null] }
+                    draftCharacters: { type: integer, minimum: 0, maximum: 1000000 }
+                    citationMarkerCount: { type: integer, minimum: 0, maximum: 1000000 }
+                    traceableCitationCount: { type: integer, minimum: 0, maximum: 1000000 }
+                    mappedCitationCount: { type: integer, minimum: 0, maximum: 1000000 }
+                messages:
+                  type: array
+                  maxItems: 64
+                  items:
+                    type: object
+                    required: [role, content]
+                    properties:
+                      role: { type: string, enum: [system, user, assistant, tool] }
+                      content: { type: string, maxLength: 20000 }
+                sources: { type: array, maxItems: 0 }
+                retrieval:
+                  type: object
+                  description: Captured source scope and actual search_context attempts, when supplied by SAG.
+                  required: [sourceCount, searches]
+                  properties:
+                    sourceCount: { type: [integer, 'null'], minimum: 0 }
+                    searches:
+                      type: array
+                      maxItems: 16
+                      items:
+                        type: object
+                        required: [query, resultCount, reason]
+                        properties:
+                          query: { type: string, maxLength: 4000 }
+                          resultCount: { type: integer, minimum: 0 }
+                          reason: { type: [string, 'null'], maxLength: 64 }

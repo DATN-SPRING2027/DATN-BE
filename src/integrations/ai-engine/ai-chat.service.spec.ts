@@ -117,6 +117,71 @@ describe('AiChatService', () => {
     };
   }
 
+  it('keeps the request ID on each SAG SSE call outside the identity-scoped session cache', async () => {
+    const { service, getCurrentIdentity, requestMock, requestStreamMock } =
+      setup();
+    getCurrentIdentity
+      .mockResolvedValueOnce(actor)
+      .mockResolvedValueOnce(actor)
+      .mockResolvedValueOnce({ ...actor, id: '507f1f77bcf86cd799439044' });
+    requestMock
+      .mockResolvedValueOnce({ status: 200, body: { access_token: 'a.p.s' } })
+      .mockResolvedValueOnce({ status: 200, body: { id: 'agent_1' } })
+      .mockResolvedValueOnce({ status: 200, body: { access_token: 'b.p.s' } })
+      .mockResolvedValueOnce({ status: 200, body: { id: 'agent_2' } });
+    requestStreamMock.mockImplementation(() =>
+      Promise.resolve({
+        status: 200,
+        contentType: 'text/event-stream',
+        stream: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close();
+          },
+        }),
+      }),
+    );
+    const headers = { authorization: 'Bearer continuum-a' };
+
+    await service.openAskStream(
+      { ...headers, requestId: 'req-ask' },
+      project.id,
+      'thread-1',
+      { query: 'Hello' },
+    );
+    await service.openRegenerateStream(
+      { ...headers, requestId: 'req-regenerate' },
+      project.id,
+      'thread-1',
+      'message-1',
+    );
+    await service.openAskStream(
+      { authorization: 'Bearer continuum-b', requestId: 'req-other' },
+      project.id,
+      'thread-2',
+      { query: 'Hello' },
+    );
+    await service.openAskStream(headers, project.id, 'thread-1', {
+      query: 'Hello again',
+    });
+
+    const upstreamHeaders = [
+      { Authorization: 'Bearer a.p.s', 'x-request-id': 'req-ask' },
+      { Authorization: 'Bearer a.p.s', 'x-request-id': 'req-regenerate' },
+      { Authorization: 'Bearer b.p.s', 'x-request-id': 'req-other' },
+      { Authorization: 'Bearer a.p.s' },
+    ];
+    expect(requestStreamMock).toHaveBeenCalledTimes(upstreamHeaders.length);
+    upstreamHeaders.forEach((expectedHeaders, index) => {
+      expect(requestStreamMock).toHaveBeenNthCalledWith(
+        index + 1,
+        expect.objectContaining({
+          headers: { ...expectedHeaders, 'X-Continuum-Rag-Trace': '1' },
+        }),
+      );
+    });
+    expect(requestMock).toHaveBeenCalledTimes(4);
+  });
+
   it('never touches SAG when authentication or Project access fails', async () => {
     const { service, getCurrentIdentity, getProject, requestMock } = setup();
     getCurrentIdentity.mockRejectedValueOnce(new UnauthorizedException());
