@@ -1084,8 +1084,7 @@ export class AiChatController {
       cookie: headerValue(request.headers.cookie),
       csrfToken: headerValue(request.headers['x-csrf-token']),
       organizationId: resolveExpectedOrganizationHeader(request.headers),
-      requestId:
-        request.requestId ?? headerValue(request.headers['x-request-id']),
+      requestId: request.requestId,
     };
   }
 
