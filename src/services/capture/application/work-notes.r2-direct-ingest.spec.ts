@@ -107,6 +107,10 @@ describe('Direct-to-R2 Zero-Buffer Document Upload & SAG Queue Handoff', () => {
     };
 
     const outboxCollection = {
+      findOne: jest.fn<
+        Promise<Record<string, unknown> | null>,
+        [filter: Record<string, unknown>]
+      >(() => Promise.resolve(null)),
       deleteMany: jest.fn(() => Promise.resolve({ deletedCount: 0 })),
     };
 

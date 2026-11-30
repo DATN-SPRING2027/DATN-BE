@@ -111,7 +111,6 @@ export class AiChatService {
     @Optional() private readonly tokenUsage?: AiTokenUsageService,
     @Optional() private readonly actorContext?: IamActorContextService,
     @Optional() private readonly ragTraces?: PlatformRagTraceService,
-    @Optional() private readonly ragTraces?: PlatformRagTraceService,
   ) {}
 
   invalidateActorSessions(userId: string): void {
