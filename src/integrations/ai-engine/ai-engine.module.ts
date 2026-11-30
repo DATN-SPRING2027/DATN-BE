@@ -11,6 +11,8 @@ import { HttpAiEngineClient } from './http-ai-engine.client';
 import { PlatformAiFeedbackController } from './platform-ai-feedback.controller';
 import { AiTokenUsageController } from './ai-token-usage.controller';
 import { AiTokenUsageService } from './ai-token-usage.service';
+import { PlatformRagTraceController } from './platform-rag-trace.controller';
+import { PlatformRagTraceService } from './platform-rag-trace.service';
 
 @Module({
   imports: [IamModule, CaptureModule],
@@ -21,11 +23,13 @@ import { AiTokenUsageService } from './ai-token-usage.service';
     AiChatController,
     PlatformAiFeedbackController,
     AiTokenUsageController,
+    PlatformRagTraceController,
   ],
   providers: [
     { provide: AI_ENGINE_CLIENT, useClass: HttpAiEngineClient },
     AiChatService,
     AiTokenUsageService,
+    PlatformRagTraceService,
   ],
   exports: [AI_ENGINE_CLIENT, AiChatService, AiTokenUsageService],
 })

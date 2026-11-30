@@ -166,12 +166,16 @@ function isAllowedJsonRoute(
 function requiresBffServiceToken(
   pathname: string,
   method: AiEngineHttpMethod,
+  captureRequested: boolean,
 ): boolean {
   return (
     pathname === '/api/v1/auth/continuum-login' ||
     pathname.startsWith('/api/v1/projects/') ||
     pathname === PLATFORM_AI_FEEDBACK_PATH ||
     (method === 'POST' && pathname === DM_ASSISTANT_ANSWER_PATH) ||
+    (captureRequested &&
+      method === 'POST' &&
+      AGENT_THREAD_ASK_PATTERN.test(pathname)) ||
     ((method === 'PUT' || method === 'DELETE') &&
       AGENT_MESSAGE_FEEDBACK_PATTERN.test(pathname)) ||
     (method === 'POST' &&
@@ -239,7 +243,13 @@ export class HttpAiEngineClient implements AiEngineClient {
     if (activeTraceparent && !headers.has('traceparent')) {
       headers.set('traceparent', activeTraceparent);
     }
-    if (requiresBffServiceToken(routePathname, request.method)) {
+    if (
+      requiresBffServiceToken(
+        routePathname,
+        request.method,
+        headers.get('X-Continuum-Rag-Trace') === '1',
+      )
+    ) {
       headers.set('X-SAG-BFF-Service-Token', serviceToken);
     } else {
       headers.delete('X-SAG-BFF-Service-Token');
@@ -353,7 +363,13 @@ export class HttpAiEngineClient implements AiEngineClient {
     if (activeTraceparent && !headers.has('traceparent')) {
       headers.set('traceparent', activeTraceparent);
     }
-    if (requiresBffServiceToken(routePathname, request.method)) {
+    if (
+      requiresBffServiceToken(
+        routePathname,
+        request.method,
+        headers.get('X-Continuum-Rag-Trace') === '1',
+      )
+    ) {
       headers.set('X-SAG-BFF-Service-Token', serviceToken);
     } else {
       headers.delete('X-SAG-BFF-Service-Token');

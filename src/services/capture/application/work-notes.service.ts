@@ -164,6 +164,41 @@ const normalizeKnowledgeSyncForVersion = (
   }
   return sync;
 };
+const unverifiedKnowledgeStatus = (
+  receipt: DocumentKnowledgeStatusRecord,
+  error: unknown,
+): DocumentKnowledgeStatusRecord => {
+  const missing =
+    error instanceof Error &&
+    error.message.startsWith('SAG_STATUS_FAILED_404:');
+  // Keep historic identifiers, but never present their stored readiness as a
+  // successful live verification. Do not persist a transient provider outage.
+  return {
+    documentId: receipt.documentId,
+    version: receipt.version,
+    sagDocumentId: receipt.sagDocumentId,
+    sagVersionId: receipt.sagVersionId,
+    sagVersionNo: receipt.sagVersionNo,
+    runId: receipt.runId,
+    fileHash: receipt.fileHash,
+    syncedAt: receipt.syncedAt,
+    status: missing ? 'NOT_SYNCED' : 'UNVERIFIED',
+    searchStatus: missing ? 'NOT_FOUND' : 'UNVERIFIED',
+    knowledgeStatus: missing ? 'NOT_STARTED' : 'UNVERIFIED',
+    searchReady: false,
+    knowledgeReady: false,
+    currentStage: null,
+    documentStatus: null,
+    stageProgress: null,
+    progress: 0,
+    error: {
+      code: missing ? 'SAG_DOCUMENT_NOT_FOUND' : 'SAG_STATUS_UNAVAILABLE',
+      message: missing
+        ? 'This document version was not found in the configured SAG instance.'
+        : 'SAG document readiness could not be verified. Try again later.',
+    },
+  };
+};
 const shouldRefreshLiveKnowledgeSync = (
   sync: DocumentKnowledgeStatusRecord | undefined,
   hasLiveStatusTransport: boolean,
@@ -5339,8 +5374,8 @@ export class WorkNotesService {
             .updateOne({ _id: id }, { $set: { knowledgeSync: merged } });
         }
         return merged;
-      } catch {
-        return storedSync;
+      } catch (error) {
+        return unverifiedKnowledgeStatus(storedSync, error);
       }
     }
 
@@ -5464,8 +5499,8 @@ export class WorkNotesService {
                 tokenUsage: live.tokenUsage,
               });
             }
-          } catch {
-            // Fall back to recovered outbox receipt
+          } catch (error) {
+            return unverifiedKnowledgeStatus(recovered, error);
           }
         }
         await db
@@ -11196,8 +11231,8 @@ export class WorkNotesService {
           await persistSync(merged);
         }
         return merged;
-      } catch {
-        return storedSync;
+      } catch (error) {
+        return unverifiedKnowledgeStatus(storedSync, error);
       }
     }
 
@@ -11322,8 +11357,8 @@ export class WorkNotesService {
                 tokenUsage: live.tokenUsage,
               });
             }
-          } catch {
-            // Fall back to recovered outbox receipt
+          } catch (error) {
+            return unverifiedKnowledgeStatus(recovered, error);
           }
         }
         await persistSync(recovered);

@@ -451,6 +451,27 @@ describe('HttpAiEngineClient', () => {
     }
   });
 
+  it('authenticates internal provider-context capture on an ask stream', async () => {
+    const client = makeClient();
+    fetchMock.mockResolvedValueOnce(
+      new Response('event: run.started\ndata: {}\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    );
+    const opened = await client.requestStream({
+      path: '/api/v1/agents/agent_1/threads/thread_1/ask',
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer owner.jwt.token',
+        'X-Continuum-Rag-Trace': '1',
+      },
+      body: {},
+    });
+    await opened.stream.cancel();
+    const headers = new Headers(fetchMock.mock.calls.at(-1)?.[1]?.headers);
+    expect(headers.get('X-SAG-BFF-Service-Token')).toBe('s'.repeat(40));
+  });
+
   it('allowlists POST /api/v1/projects/:projectId/mind-map with BFF service token and maps upstream 400 -> 400 and 503 -> 503', async () => {
     const client = makeClient();
 
