@@ -830,11 +830,13 @@ export class AiChatService {
               frame.data.sessionCitations.length > 0);
           if (!alreadyHydrated) {
             try {
-              const latestPage = await aiEngine.request<SagMessagePageResponse>({
-                path: `/api/v1/agents/${encodeURIComponent(agentId)}/threads/${encodeURIComponent(threadId)}/messages?limit=5`,
-                method: 'GET',
-                headers: bearerHeaders,
-              });
+              const latestPage = await aiEngine.request<SagMessagePageResponse>(
+                {
+                  path: `/api/v1/agents/${encodeURIComponent(agentId)}/threads/${encodeURIComponent(threadId)}/messages?limit=5`,
+                  method: 'GET',
+                  headers: bearerHeaders,
+                },
+              );
               const rawItems = Array.isArray(latestPage.body?.items)
                 ? latestPage.body.items
                 : [];

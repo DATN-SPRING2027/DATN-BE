@@ -95,9 +95,7 @@ export type AiChatProviderUsageDto = Readonly<{
 }>;
 
 export type AiChatCognitiveTier =
-  | 'tier0_instant'
-  | 'tier1_fast_grounded'
-  | 'tier2_deep_ooda';
+  'tier0_instant' | 'tier1_fast_grounded' | 'tier2_deep_ooda';
 
 export type AiChatCompletedEventData = Readonly<{
   messageId: string;

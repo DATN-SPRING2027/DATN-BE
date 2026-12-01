@@ -7,11 +7,12 @@ import {
   mapSagCitation,
 } from './ai-chat.types';
 
-const ALLOWED_COGNITIVE_TIERS: ReadonlySet<string> = new Set<AiChatCognitiveTier>([
-  'tier0_instant',
-  'tier1_fast_grounded',
-  'tier2_deep_ooda',
-]);
+const ALLOWED_COGNITIVE_TIERS: ReadonlySet<string> =
+  new Set<AiChatCognitiveTier>([
+    'tier0_instant',
+    'tier1_fast_grounded',
+    'tier2_deep_ooda',
+  ]);
 
 function sanitizeReasonToken(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
