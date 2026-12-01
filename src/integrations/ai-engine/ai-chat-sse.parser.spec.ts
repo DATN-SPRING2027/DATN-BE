@@ -545,4 +545,59 @@ describe('transformSagSseStream', () => {
       'admin:secret',
     );
   });
+
+  it('forwards Cognitive V2 diagnostic metadata (cognitiveTier, partial, degraded, noAnswerReason) and OODA progress steps', async () => {
+    const encoder = new TextEncoder();
+    const rawSse =
+      ': ping\n\n' +
+      'event: tool.completed\n' +
+      'data: {"turn":1,"payload":{"tool_call_id":"ooda-step-1","name":"ooda_plan","label":"Phân tích & lập kế hoạch điều tra (2 ý)","duration_ms":420,"details":{"count":2}}}\n\n' +
+      'event: run.completed\n' +
+      'data: ' +
+      JSON.stringify({
+        payload: {
+          message_id: 'msg-ooda-1',
+          reply_to_message_id: 'msg-u1',
+          output: 'Kết luận đã xác minh [1]. Tài liệu chưa nêu phần B.',
+          answer_status: 'answered',
+          partial: true,
+          cognitive_tier: 'tier2_deep_ooda',
+          degraded: false,
+          no_answer_reason: null,
+          citations: [],
+        },
+      }) +
+      '\n\n';
+
+    const frames: AiChatSseFrame[] = [];
+    for await (const frame of transformSagSseStream(
+      streamFromByteChunks([encoder.encode(rawSse)]),
+      { threadId: 't-ooda' },
+    )) {
+      frames.push(frame);
+    }
+
+    const completed = frames.find((f) => f.event === 'completed');
+    expect(completed).toEqual({
+      event: 'completed',
+      data: {
+        messageId: 'msg-ooda-1',
+        replyToMessageId: 'msg-u1',
+        content: 'Kết luận đã xác minh [1]. Tài liệu chưa nêu phần B.',
+        answerStatus: 'answered',
+        partial: true,
+        cognitiveTier: 'tier2_deep_ooda',
+        citations: [],
+        sessionCitations: [],
+        retrievalSteps: [
+          {
+            kind: 'tool',
+            label: 'Phân tích & lập kế hoạch điều tra (2 ý)',
+            durationMs: 420,
+            count: 2,
+          },
+        ],
+      },
+    });
+  });
 });

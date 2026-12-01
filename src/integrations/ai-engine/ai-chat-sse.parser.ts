@@ -1,10 +1,24 @@
 import {
   type AiChatCitationDto,
+  type AiChatCognitiveTier,
   type AiChatRetrievalStepDto,
   type AiChatSseFrame,
   extractSanitizedStepsAndSessionCitations,
   mapSagCitation,
 } from './ai-chat.types';
+
+const ALLOWED_COGNITIVE_TIERS: ReadonlySet<string> =
+  new Set<AiChatCognitiveTier>([
+    'tier0_instant',
+    'tier1_fast_grounded',
+    'tier2_deep_ooda',
+  ]);
+
+function sanitizeReasonToken(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.trim().slice(0, 64);
+  return /^[a-zA-Z0-9_.:-]+$/.test(cleaned) ? cleaned : undefined;
+}
 
 const SAFE_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   SEARCH_UNAVAILABLE:
@@ -453,6 +467,17 @@ export async function* transformSagSseStream(
       const content = typeof payload.output === 'string' ? payload.output : '';
       const answerStatus =
         payload.answer_status === 'no_answer' ? 'no_answer' : 'answered';
+      const partial = payload.partial === true ? true : undefined;
+      const noAnswerReason = sanitizeReasonToken(payload.no_answer_reason);
+      const degraded = payload.degraded === true ? true : undefined;
+      const degradedReason = sanitizeReasonToken(payload.degraded_reason);
+      const rawTier =
+        typeof payload.cognitive_tier === 'string'
+          ? payload.cognitive_tier.trim()
+          : '';
+      const cognitiveTier = ALLOWED_COGNITIVE_TIERS.has(rawTier)
+        ? (rawTier as AiChatCognitiveTier)
+        : undefined;
       const citations = Array.isArray(payload.citations)
         ? payload.citations
             .map(mapSagCitation)
@@ -502,6 +527,11 @@ export async function* transformSagSseStream(
           ...(regeneratedFromMessageId ? { regeneratedFromMessageId } : {}),
           content,
           answerStatus,
+          ...(partial ? { partial } : {}),
+          ...(noAnswerReason ? { noAnswerReason } : {}),
+          ...(degraded ? { degraded } : {}),
+          ...(degradedReason ? { degradedReason } : {}),
+          ...(cognitiveTier ? { cognitiveTier } : {}),
           citations,
           sessionCitations: extracted ? extracted.sessionCitations : [],
           retrievalSteps:
