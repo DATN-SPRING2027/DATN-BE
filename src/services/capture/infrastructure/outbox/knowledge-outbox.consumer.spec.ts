@@ -8,6 +8,7 @@ import { Types } from 'mongoose';
 import type { Connection } from 'mongoose';
 import type { ProjectDocumentStorage } from '../storage/project-document.storage';
 import {
+  buildSagKnowledgeUploadMetadata,
   HttpSagKnowledgeSyncTransport,
   isTransientKnowledgeOutboxError,
   KnowledgeOutboxConsumer,
@@ -1868,5 +1869,184 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
     expect(isTransientKnowledgeOutboxError('DOCUMENT_FILE_MISSING')).toBe(
       false,
     );
+  });
+
+  it('builds SAG upload metadata & real typed_links accurately for PROJECT_DOCUMENT, WORK_REPORT, and WORK_NOTE', () => {
+    const docMeta = buildSagKnowledgeUploadMetadata({
+      kind: 'PROJECT_DOCUMENT',
+      documentType: 'Architecture Spec',
+      reviewedAt: new Date('2026-10-20T09:30:00.000Z'),
+      updatedAt: new Date('2026-10-19T08:00:00.000Z'),
+    });
+    expect(docMeta).toEqual({
+      authorityTier: 2,
+      effectiveFrom: '2026-10-20T09:30:00.000Z',
+      scopeTags: ['project_document', 'architecture-spec'],
+    });
+    expect(docMeta.typedLinks).toBeUndefined();
+
+    const reportMeta = buildSagKnowledgeUploadMetadata({
+      kind: 'WORK_REPORT',
+      reportScope: 'LEADER',
+      frequency: 'WEEKLY',
+      periodEnd: '2026-10-24T17:00:00.000Z',
+      documentIds: [
+        documentId,
+        documentId.toHexString(),
+        secondDocumentId.toHexString(),
+      ],
+    });
+    expect(reportMeta).toEqual({
+      authorityTier: 3,
+      effectiveFrom: '2026-10-24T17:00:00.000Z',
+      scopeTags: ['work_report', 'leader', 'weekly'],
+      typedLinks: [
+        {
+          targetKind: 'LOGICAL_SOURCE',
+          targetRefId: `continuum:project_document:${documentId.toHexString()}`,
+          edgeType: 'REFERENCES_DOC',
+          weight: 1,
+          occurredAt: '2026-10-24T17:00:00.000Z',
+        },
+        {
+          targetKind: 'LOGICAL_SOURCE',
+          targetRefId: `continuum:project_document:${secondDocumentId.toHexString()}`,
+          edgeType: 'REFERENCES_DOC',
+          weight: 1,
+          occurredAt: '2026-10-24T17:00:00.000Z',
+        },
+      ],
+    });
+
+    const clearedReportMeta = buildSagKnowledgeUploadMetadata({
+      kind: 'WORK_REPORT',
+      reportScope: 'MEMBER',
+      documentIds: [],
+    });
+    expect(clearedReportMeta.typedLinks).toEqual([]);
+
+    const taskId = new Types.ObjectId('6cd7758334bd88b3f2cc7777');
+    const noteMeta = buildSagKnowledgeUploadMetadata({
+      kind: 'WORK_NOTE',
+      taskId,
+      jiraIssueKey: 'AUTH-42',
+      approvedAt: '2026-10-25T11:00:00.000Z',
+    });
+    expect(noteMeta).toEqual({
+      authorityTier: 4,
+      effectiveFrom: '2026-10-25T11:00:00.000Z',
+      scopeTags: ['task_note', 'auth-42'],
+      typedLinks: [
+        {
+          targetKind: 'TASK',
+          targetRefId: taskId.toHexString(),
+          edgeType: 'ATTACHED_TO_TASK',
+          weight: 0.9,
+          occurredAt: '2026-10-25T11:00:00.000Z',
+        },
+      ],
+    });
+  });
+
+  it('encodes optional authority_tier, effective_from, scope_tags, and typed_links in multipart FormData only when present', async () => {
+    const capturedBodies: string[] = [];
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk: string) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        capturedBodies.push(body);
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            document_id: 'sag-doc-meta-1',
+            version_id: 'sag-ver-meta-1',
+            version_no: 1,
+            status: 'RECEIVED',
+            search_status: 'PENDING',
+            knowledge_status: 'NOT_STARTED',
+          }),
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    try {
+      const transport = new HttpSagKnowledgeSyncTransport(
+        new ConfigService({
+          SAG_API_BASE_URL: `http://127.0.0.1:${port}`,
+          SAG_BFF_SERVICE_TOKEN: 'bff-test-secret',
+          CAPTURE_FILE_TIMEOUT_MS: 5_000,
+        }),
+      );
+
+      // 1) With full Wave 2 metadata + typedLinks
+      await transport.uploadProjectDocument({
+        organizationId: organizationId.toHexString(),
+        projectId: projectId.toHexString(),
+        documentId: documentId.toHexString(),
+        version: 1,
+        logicalSourceId: `continuum:work_report:${documentId.toHexString()}`,
+        idempotencyKey: `continuum:work_report:${documentId.toHexString()}:v1`,
+        actorUserId: reviewerUserId.toHexString(),
+        fileName: 'report.md',
+        contentType: 'text/markdown',
+        bytes: Buffer.from('# Report\n', 'utf-8'),
+        authorityTier: 3,
+        effectiveFrom: '2026-10-24T17:00:00.000Z',
+        scopeTags: ['work_report', 'member', 'weekly'],
+        typedLinks: [
+          {
+            targetKind: 'LOGICAL_SOURCE',
+            targetRefId: `continuum:project_document:${secondDocumentId.toHexString()}`,
+            edgeType: 'REFERENCES_DOC',
+            weight: 1.0,
+            occurredAt: '2026-10-24T17:00:00.000Z',
+          },
+        ],
+      });
+
+      // 2) Legacy call without optional fields -> omitted from multipart body
+      await transport.uploadProjectDocument({
+        organizationId: organizationId.toHexString(),
+        projectId: projectId.toHexString(),
+        documentId: secondDocumentId.toHexString(),
+        version: 1,
+        logicalSourceId: `continuum:project_document:${secondDocumentId.toHexString()}`,
+        idempotencyKey: `continuum:project_document:${secondDocumentId.toHexString()}:v1`,
+        actorUserId: reviewerUserId.toHexString(),
+        fileName: 'legacy.md',
+        contentType: 'text/markdown',
+        bytes: Buffer.from('# Legacy\n', 'utf-8'),
+      });
+
+      expect(capturedBodies).toHaveLength(2);
+      const richBody = capturedBodies[0] ?? '';
+      expect(richBody).toContain('name="authority_tier"');
+      expect(richBody).toContain('3');
+      expect(richBody).toContain('name="effective_from"');
+      expect(richBody).toContain('2026-10-24T17:00:00.000Z');
+      expect(richBody).toContain('name="scope_tags"');
+      expect(richBody).toContain('["work_report","member","weekly"]');
+      expect(richBody).toContain('name="typed_links"');
+      expect(richBody).toContain(
+        `"target_kind":"LOGICAL_SOURCE","target_ref_id":"continuum:project_document:${secondDocumentId.toHexString()}","edge_type":"REFERENCES_DOC"`,
+      );
+
+      const legacyBody = capturedBodies[1] ?? '';
+      expect(legacyBody).not.toContain('name="authority_tier"');
+      expect(legacyBody).not.toContain('name="effective_from"');
+      expect(legacyBody).not.toContain('name="scope_tags"');
+      expect(legacyBody).not.toContain('name="typed_links"');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

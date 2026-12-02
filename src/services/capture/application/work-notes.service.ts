@@ -30,8 +30,10 @@ import {
 } from '../infrastructure/audit/audit.service';
 import {
   SAG_KNOWLEDGE_SYNC_TRANSPORT,
+  buildSagKnowledgeUploadMetadata,
   recordKnowledgeSyncTokenUsageLog,
   type SagKnowledgeSyncTransport,
+  type SagKnowledgeUploadMetadata,
   type SagProjectDocumentUploadReceipt,
 } from '../infrastructure/outbox/knowledge-outbox.consumer';
 import { OutboxService } from '../infrastructure/outbox/outbox.service';
@@ -2475,6 +2477,7 @@ export class WorkNotesService {
       );
     }
 
+    const reviewObj = rawProv.review as { reviewedAt?: unknown } | undefined;
     return this.syncApprovedArtifactToSag({
       actor,
       projectId,
@@ -2483,6 +2486,13 @@ export class WorkNotesService {
       entityId: noteId,
       versionNumber,
       rawProvenance: rawProv,
+      sagMetadata: buildSagKnowledgeUploadMetadata({
+        kind: 'WORK_NOTE',
+        taskId: row.taskId,
+        jiraIssueKey: row.jiraIssueKey,
+        approvedAt: reviewObj?.reviewedAt,
+        updatedAt: row.updatedAt,
+      }),
       ensureStoredFile: () =>
         this.ensureApprovedTaskNoteMarkdownStored(actor, row),
       persistSync: (syncRecord) =>
@@ -5153,6 +5163,12 @@ export class WorkNotesService {
       fileMeta?.sha256 || createHash('sha256').update(bytes).digest('hex');
     const idempotencyKey = `continuum:project_document:${documentId}:v${versionNumber}:${fileHash.slice(0, 16)}${resyncSuffix}`;
 
+    const sagMeta = buildSagKnowledgeUploadMetadata({
+      kind: 'PROJECT_DOCUMENT',
+      documentType: document.documentType,
+      reviewedAt: versionDoc.reviewedAt,
+      updatedAt: versionDoc.updatedAt ?? document.updatedAt,
+    });
     let receipt: SagProjectDocumentUploadReceipt;
     try {
       receipt = await this.sagTransport.uploadProjectDocument({
@@ -5166,6 +5182,7 @@ export class WorkNotesService {
         fileName,
         contentType,
         bytes,
+        ...sagMeta,
       });
     } catch (error) {
       this.mapSagTransportError(error, 'SAG_SYNC_FAILED');
@@ -7392,6 +7409,15 @@ export class WorkNotesService {
       entityId: reportId,
       versionNumber,
       rawProvenance: rawProv,
+      sagMetadata: buildSagKnowledgeUploadMetadata({
+        kind: 'WORK_REPORT',
+        reportScope: row.reportScope,
+        frequency: row.frequency,
+        periodEnd: row.periodEnd,
+        reviewedAt: row.reviewedAt,
+        updatedAt: row.updatedAt,
+        documentIds: row.documentIds,
+      }),
       ensureStoredFile: () =>
         this.ensureApprovedWorkReportMarkdownStored(actor, row),
       persistSync: (syncRecord) =>
@@ -11545,6 +11571,7 @@ export class WorkNotesService {
     entityId: string;
     versionNumber: number;
     rawProvenance: Record<string, unknown>;
+    sagMetadata?: SagKnowledgeUploadMetadata;
     ensureStoredFile: () => Promise<{
       key?: string;
       name: string;
@@ -11564,6 +11591,7 @@ export class WorkNotesService {
       entityId,
       versionNumber,
       rawProvenance,
+      sagMetadata,
       ensureStoredFile,
       persistSync,
       auditAction,
@@ -11620,6 +11648,7 @@ export class WorkNotesService {
         fileName: fileMeta.name,
         contentType: fileMeta.contentType,
         bytes,
+        ...(sagMetadata ?? {}),
       });
     } catch (error) {
       this.mapSagTransportError(error, 'SAG_SYNC_FAILED');
