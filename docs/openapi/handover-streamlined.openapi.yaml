@@ -33,6 +33,18 @@ paths:
           name: participantRole
           schema: { type: string, enum: [DEPARTING, SUCCESSOR] }
         - in: query
+          name: status
+          schema: { type: string, enum: [OPEN, COMPLETED, CANCELLED] }
+        - in: query
+          name: departingUserId
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
+          name: successorUserId
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
+          name: search
+          schema: { type: string, maxLength: 200 }
+        - in: query
           name: cursor
           schema: { type: string }
         - in: query
@@ -107,7 +119,7 @@ paths:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/Handover'
     post:
-      description: Transfers only pinned tasks before successor acceptance. An omitted selection uses the published selection. Task receipts distinguish reassignment and confirmed existing ownership.
+      description: Transfers pinned tasks after the current successor has accepted the published package (409 PACKAGE_NOT_ACCEPTED otherwise). An omitted selection uses the published selection. Task receipts distinguish reassignment and confirmed existing ownership.
       parameters: *command
       requestBody:
         content:
@@ -122,7 +134,7 @@ paths:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/Handover'
     post:
-      description: The current successor accepts the current package after task transfer is verified. Only a readable, current generated summary without an independent review requirement is eligible for combined acknowledgement.
+      description: The current successor accepts the current published package (unlocking task transfer). Only a readable, current generated summary without an independent review requirement is eligible for combined acknowledgement.
       parameters: *command
       requestBody:
         content:

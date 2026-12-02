@@ -1036,6 +1036,285 @@ describe('Handover Security & Performance Audit Regressions', () => {
     });
   });
 
+  describe('Handover list filtering & unassigned-successor auto-bundle regressions', () => {
+    it('applies status, departingUserId, successorUserId, and regex-escaped search via $and without weakening member ACL scope', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const memberId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const successorId = oid().toHexString();
+
+      const actor: HandoverProjectActorContext = {
+        userId: memberId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Regular Member',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: false,
+        canAdministerCoordinator: false,
+      };
+
+      let capturedFilter: Record<string, unknown> | undefined;
+      const repo = {
+        followUps: {
+          find: jest.fn(() => makeQuery([])),
+        },
+        handovers: {
+          find: jest.fn((filter: Record<string, unknown>) => {
+            capturedFilter = filter;
+            return makeQuery([]);
+          }),
+        },
+      };
+      const iamScope = {
+        assertValidCsrf: jest.fn(),
+        authenticateActor: jest.fn().mockResolvedValue({ id: memberId }),
+        resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+
+      const res = await workflow.listHandovers(
+        projObj.toHexString(),
+        {
+          status: 'COMPLETED',
+          departingUserId: departingId,
+          successorUserId: successorId,
+          search: 'Auth.*(v2)+?',
+          limit: '10',
+        },
+        {},
+      );
+
+      expect(res.body).toEqual({ data: [], nextCursor: null });
+      expect(capturedFilter).toBeDefined();
+      const clauses = capturedFilter?.$and as Array<Record<string, unknown>>;
+      expect(Array.isArray(clauses)).toBe(true);
+      expect(clauses).toEqual(
+        expect.arrayContaining([
+          {
+            $or: [{ successorUserId: memberId }, { departingUserId: memberId }],
+          },
+          { status: 'COMPLETED' },
+          { departingUserId: departingId },
+          { successorUserId: successorId },
+          {
+            title: {
+              $regex: 'Auth\\.\\*\\(v2\\)\\+\\?',
+              $options: 'i',
+            },
+          },
+        ]),
+      );
+    });
+
+    it('bundles general project-readable sources (and excludes leader-only/restricted ones) when auto-bundle runs without an assigned successor', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const leaderId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const docId = oid().toHexString();
+      const reportId = oid().toHexString();
+
+      const actor: HandoverProjectActorContext = {
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Leader D',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      };
+      const handoverDoc: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: null,
+        title: 'Unassigned Successor Package',
+        targetCompletionDate: new Date('2027-01-15T00:00:00Z'),
+        status: 'OPEN',
+        version: 1,
+        draftVersion: 0,
+        assignmentVersion: 1,
+        publishedRevisionId: null,
+        selectedSources: [],
+        selectedTasks: [],
+        createdBy: leaderId,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const docRef = {
+        kind: 'PROJECT_DOCUMENT' as const,
+        id: docId,
+        version: '1',
+      };
+      const reportRef = {
+        kind: 'WORK_REPORT' as const,
+        id: reportId,
+        version: '1',
+      };
+
+      const docEvaluated = {
+        kind: 'PROJECT_DOCUMENT' as const,
+        id: docId,
+        version: 1,
+        exists: true,
+        eligible: true,
+        readable: true,
+        isCurrent: true,
+        currentVersion: 1,
+        title: 'Architecture Runbook',
+        excerpts: [
+          {
+            locatorKind: 'SECTION' as const,
+            locatorValue: 'doc-body-1',
+            heading: 'Architecture Runbook',
+            content: 'Core production architecture overview.',
+          },
+        ],
+      };
+      const reportEvaluatedLeader = {
+        kind: 'WORK_REPORT' as const,
+        id: reportId,
+        version: 1,
+        exists: true,
+        eligible: true,
+        readable: true,
+        isCurrent: true,
+        currentVersion: 1,
+        title: 'Confidential Leader Report',
+        excerpts: [
+          {
+            locatorKind: 'SECTION' as const,
+            locatorValue: 'report-body-1',
+            heading: 'Confidential',
+            content: 'Leader-only confidential content.',
+          },
+        ],
+      };
+      const reportEvaluatedMember = {
+        ...reportEvaluatedLeader,
+        readable: false,
+        title: '',
+        excerpts: [],
+      };
+
+      let createdRevision: Record<string, unknown> | undefined;
+      const repo = {
+        findExistingOperation: jest.fn().mockResolvedValue(null),
+        assertIdempotencyMatchOrReplay: jest.fn().mockReturnValue('NEW'),
+        assertRevisionSnapshotWithinLimit: jest.fn(),
+        createOrClaimCommandOperation: jest.fn().mockResolvedValue(undefined),
+        appendAuditAndOutbox: jest.fn().mockResolvedValue(undefined),
+        withTransaction: async <T>(fn: (s: null) => Promise<T>) => fn(null),
+        handovers: {
+          findOne: jest.fn(() => makeQuery(handoverDoc)),
+          updateOne: jest.fn().mockResolvedValue({ matchedCount: 1 }),
+        },
+        operations: {
+          find: jest.fn(() => makeQuery([])),
+        },
+        revisions: {
+          findOne: jest.fn(() => makeQuery(null)),
+          create: jest.fn((docs: Array<Record<string, unknown>>) => {
+            createdRevision = docs[0];
+            return Promise.resolve(docs);
+          }),
+        },
+        draftItems: {
+          deleteMany: jest.fn().mockResolvedValue({}),
+          create: jest.fn().mockResolvedValue([]),
+        },
+        followUps: {
+          countDocuments: jest.fn().mockResolvedValue(0),
+        },
+      };
+
+      const iamScope = {
+        assertValidCsrf: jest.fn(),
+        authenticateActor: jest.fn().mockResolvedValue({ id: leaderId }),
+        resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
+        resolveActiveProjectMemberScope: jest.fn(),
+      };
+      const sourcesService = {
+        evaluateSourceRefsMap: jest.fn((viewer: { isProjectLeader: boolean }) =>
+          Promise.resolve(
+            new Map<string, Record<string, unknown>>([
+              [`PROJECT_DOCUMENT:${docId}:1`, docEvaluated],
+              [
+                `WORK_REPORT:${reportId}:1`,
+                viewer.isProjectLeader
+                  ? reportEvaluatedLeader
+                  : reportEvaluatedMember,
+              ],
+            ]),
+          ),
+        ),
+      };
+      const taskAssignment = {
+        listDepartingMemberTasksForHandover: jest.fn().mockResolvedValue([]),
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        sourcesService as never,
+        taskAssignment as never,
+        {} as never,
+        {} as never,
+      );
+
+      jest.spyOn(workflow, 'getHandover').mockResolvedValueOnce({
+        body: {
+          handover: {} as never,
+          publishedRevision: null,
+          capabilities: ['READ', 'MANAGE'],
+          requiredPendingCount: 0,
+          canComplete: false,
+        },
+        etag: `"handover:${handoverObj.toHexString()}:2"`,
+      });
+
+      await workflow.autoBundleAndPublish(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        { taskIds: [], selectedSources: [docRef, reportRef] },
+        {
+          idempotencyKey: randomUUID(),
+          ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+        },
+      );
+
+      expect(createdRevision).toBeDefined();
+      const items = createdRevision?.items as Array<{
+        sources: Array<{ kind: string; id: string }>;
+        citations: Array<{ source: { kind: string; id: string } }>;
+        body: string;
+      }>;
+      expect(items).toHaveLength(1);
+      // General project document IS embedded with citation, while leader-only work report is strictly omitted
+      expect(items[0].sources).toEqual([docRef]);
+      expect(items[0].citations).toHaveLength(1);
+      expect(items[0].citations[0].source).toEqual(docRef);
+      expect(items[0].body).toContain('Architecture Runbook');
+      expect(items[0].body).not.toContain('Confidential');
+    });
+  });
+
   // Reference ConflictException so lint sees clean import usage
   it('verifies ConflictException compatibility', () => {
     expect(new ConflictException('ok').getStatus()).toBe(409);
