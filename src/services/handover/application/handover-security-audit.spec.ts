@@ -1315,6 +1315,229 @@ describe('Handover Security & Performance Audit Regressions', () => {
     });
   });
 
+  describe('qaSourceScope actor-scoped Q&A source counts in getHandover', () => {
+    it('computes qaSourceScope from revision.selectedSources for the requesting viewer (Leader sees readable WORK_REPORT even when summary item only cites TASK_NOTE; Successor sees 0 official; Follow-up owner omits qaSourceScope)', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const revObj = oid();
+      const itemObj = oid();
+      const leaderId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const successorId = oid().toHexString();
+      const followUpOwnerId = oid().toHexString();
+      const noteId = oid().toHexString();
+      const reportId = oid().toHexString();
+      const noteRef = { kind: 'TASK_NOTE' as const, id: noteId, version: '1' };
+      const reportRef = {
+        kind: 'WORK_REPORT' as const,
+        id: reportId,
+        version: '1',
+      };
+
+      const handover = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: successorId,
+        title: 'Mixed Note and Work Report Handover',
+        targetCompletionDate: new Date('2026-12-01T00:00:00.000Z'),
+        status: 'OPEN',
+        version: 2,
+        draftVersion: 1,
+        assignmentVersion: 1,
+        publishedRevisionId: revObj,
+        selectedSources: [noteRef, reportRef],
+        selectedTasks: [],
+        createdBy: leaderId,
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-11-01T00:00:00.000Z'),
+      };
+      const revision = {
+        _id: revObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        handoverId: handoverObj,
+        number: 1,
+        publishedAt: new Date('2026-11-01T00:00:00.000Z'),
+        publishedBy: leaderId,
+        selectedSources: [noteRef, reportRef],
+        selectedTasks: [],
+        reviews: [
+          {
+            itemId: itemObj,
+            contentVersion: 1,
+            decision: 'CONTENT_APPROVED',
+            impact: 'CHANGED',
+            reason: 'Auto-bundle',
+            reviewedBy: leaderId,
+            reviewedAt: new Date('2026-11-01T00:00:00.000Z'),
+          },
+        ],
+        items: [
+          {
+            itemId: itemObj,
+            contentVersion: 1,
+            title: 'Auto Summary',
+            body: 'Successor-safe summary citing only task note',
+            isRequired: true,
+            evidenceRequired: false,
+            requirement: 'Review summary',
+            // Auto-bundle omitted leader-only WORK_REPORT from summary item
+            sources: [noteRef],
+            citations: [],
+          },
+        ],
+      };
+
+      const buildWorkflowForActor = (
+        actor: HandoverProjectActorContext,
+        ownedFollowUps: number,
+      ) => {
+        const repo = {
+          handovers: {
+            findOne: jest.fn().mockReturnValue(makeQuery(handover)),
+          },
+          revisions: {
+            findOne: jest.fn().mockReturnValue(makeQuery(revision)),
+          },
+          acceptances: { find: jest.fn().mockReturnValue(makeQuery([])) },
+          evidences: { find: jest.fn().mockReturnValue(makeQuery([])) },
+          evidenceReviews: { find: jest.fn().mockReturnValue(makeQuery([])) },
+          followUps: {
+            countDocuments: jest.fn().mockResolvedValue(ownedFollowUps),
+            find: jest.fn().mockReturnValue(
+              makeQuery(
+                ownedFollowUps > 0
+                  ? [
+                      {
+                        _id: oid(),
+                        itemId: itemObj,
+                        ownerUserId: actor.userId,
+                        status: 'OPEN',
+                      },
+                    ]
+                  : [],
+              ),
+            ),
+          },
+          operations: {
+            find: jest.fn().mockReturnValue(makeQuery([])),
+          },
+        };
+        const iamScope = {
+          authenticateActor: jest.fn().mockResolvedValue({
+            userId: actor.userId,
+            organizationId: actor.organizationId,
+          }),
+          resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
+          resolveActiveProjectMemberScope: jest.fn().mockResolvedValue({
+            isProjectMember: true,
+            isProjectLeader: false,
+          }),
+        };
+        const sourcesService = {
+          evaluateSourceRefsMapForViewers: jest.fn(
+            (viewers: Array<{ isProjectLeader: boolean }>) =>
+              Promise.resolve(
+                viewers.map((viewer) => {
+                  const map = new Map<string, Record<string, unknown>>();
+                  map.set(`TASK_NOTE:${noteId}:1`, {
+                    ref: noteRef,
+                    eligible: true,
+                    readable: true,
+                    currentVersion: '1',
+                    title: 'Deployment Task Note',
+                    excerpts: [],
+                  });
+                  map.set(`WORK_REPORT:${reportId}:1`, {
+                    ref: reportRef,
+                    eligible: true,
+                    readable: viewer.isProjectLeader,
+                    currentVersion: '1',
+                    title: viewer.isProjectLeader
+                      ? 'Weekly Executive Report'
+                      : undefined,
+                    excerpts: [],
+                  });
+                  return map;
+                }),
+              ),
+          ),
+        };
+        return new HandoverWorkflowService(
+          repo as never,
+          iamScope as never,
+          sourcesService as never,
+          { inspectTasksCurrentState: jest.fn() } as never,
+          {} as never,
+          {
+            verifiedTaskDispositions: jest.fn().mockResolvedValue(new Map()),
+          } as never,
+        );
+      };
+
+      const leaderActor: HandoverProjectActorContext = {
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Leader',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: true,
+        canAdministerCoordinator: false,
+      };
+      const leaderRes = await buildWorkflowForActor(leaderActor, 0).getHandover(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        {},
+      );
+      expect(leaderRes.body.qaSourceScope).toEqual({
+        officialReadableCount: 1,
+        taskNoteReadableCount: 1,
+      });
+
+      const successorActor: HandoverProjectActorContext = {
+        userId: successorId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Successor',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: false,
+        canAdministerCoordinator: false,
+      };
+      const successorRes = await buildWorkflowForActor(
+        successorActor,
+        0,
+      ).getHandover(projObj.toHexString(), handoverObj.toHexString(), {});
+      expect(successorRes.body.qaSourceScope).toEqual({
+        officialReadableCount: 0,
+        taskNoteReadableCount: 1,
+      });
+
+      const followUpActor: HandoverProjectActorContext = {
+        userId: followUpOwnerId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'FollowUp Owner',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: false,
+        canAdministerCoordinator: false,
+      };
+      const followUpRes = await buildWorkflowForActor(
+        followUpActor,
+        1,
+      ).getHandover(projObj.toHexString(), handoverObj.toHexString(), {});
+      expect(followUpRes.body.qaSourceScope).toBeUndefined();
+    });
+  });
+
   // Reference ConflictException so lint sees clean import usage
   it('verifies ConflictException compatibility', () => {
     expect(new ConflictException('ok').getStatus()).toBe(409);
