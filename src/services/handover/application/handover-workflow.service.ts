@@ -75,6 +75,7 @@ import {
   assertHexId,
   formatFollowUpEtag,
   formatHandoverEtag,
+  parseHandoverListQuery,
   parseListPagination,
   parseRequiredIfMatch,
   validateAcceptRequest,
@@ -478,19 +479,15 @@ export class HandoverWorkflowService {
       });
     }
 
-    const { participantRole, ...pagination } = query;
-    const { cursor, limit } = parseListPagination(pagination);
-    if (
-      participantRole !== undefined &&
-      participantRole !== 'DEPARTING' &&
-      participantRole !== 'SUCCESSOR'
-    ) {
-      throw new BadRequestException({
-        code: 'VALIDATION_FAILED',
-        message: 'Invalid participantRole.',
-        details: { field: 'participantRole' },
-      });
-    }
+    const {
+      cursor,
+      limit,
+      participantRole,
+      status,
+      departingUserId,
+      successorUserId,
+      search,
+    } = parseHandoverListQuery(query);
     if (participantRole && !actor.isProjectMember) {
       throw new ForbiddenException({
         code: 'HANDOVER_FORBIDDEN',
@@ -501,6 +498,7 @@ export class HandoverWorkflowService {
     const orgObj = new Types.ObjectId(actor.organizationId);
     const projObj = new Types.ObjectId(actor.projectId);
 
+    const andClauses: Record<string, unknown>[] = [];
     const mongoFilter: Record<string, unknown> = {
       schemaVersion: 2,
       organizationId: orgObj,
@@ -508,9 +506,11 @@ export class HandoverWorkflowService {
     };
 
     if (participantRole) {
-      mongoFilter[
-        participantRole === 'DEPARTING' ? 'departingUserId' : 'successorUserId'
-      ] = actor.userId;
+      andClauses.push({
+        [participantRole === 'DEPARTING'
+          ? 'departingUserId'
+          : 'successorUserId']: actor.userId,
+      });
     } else if (!actor.isProjectLeader && !actor.canAdministerCoordinator) {
       const ownedFollowUps = await this.repository.followUps
         .find({
@@ -524,20 +524,40 @@ export class HandoverWorkflowService {
         .exec();
 
       const followUpHandoverIds = ownedFollowUps.map((f) => f.handoverId);
-      mongoFilter.$or = [
-        { successorUserId: actor.userId },
-        { departingUserId: actor.userId },
-        ...(followUpHandoverIds.length > 0
-          ? [{ _id: { $in: followUpHandoverIds } }]
-          : []),
-      ];
+      andClauses.push({
+        $or: [
+          { successorUserId: actor.userId },
+          { departingUserId: actor.userId },
+          ...(followUpHandoverIds.length > 0
+            ? [{ _id: { $in: followUpHandoverIds } }]
+            : []),
+        ],
+      });
+    }
+
+    if (status) {
+      andClauses.push({ status });
+    }
+    if (departingUserId) {
+      andClauses.push({ departingUserId });
+    }
+    if (successorUserId) {
+      andClauses.push({ successorUserId });
+    }
+    if (search) {
+      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      andClauses.push({
+        title: { $regex: escapedSearch, $options: 'i' },
+      });
     }
 
     if (cursor) {
       const cursorObjId = this.decodeCursor(cursor);
-      mongoFilter._id = mongoFilter._id
-        ? { $and: [{ _id: mongoFilter._id }, { _id: { $lt: cursorObjId } }] }
-        : { $lt: cursorObjId };
+      andClauses.push({ _id: { $lt: cursorObjId } });
+    }
+
+    if (andClauses.length > 0) {
+      mongoFilter.$and = andClauses;
     }
 
     const rows = await this.repository.handovers
@@ -5881,8 +5901,13 @@ export class HandoverWorkflowService {
         )
       : { isProjectMember: false, isProjectLeader: false };
 
-    const successorSourceMap =
-      handover.successorUserId && successorScope.isProjectMember
+    // When a successor B is assigned, embed only sources B can currently read.
+    // When no successor is assigned yet (null), evaluate with a least-privilege
+    // standard active project member viewer so project-wide readable sources
+    // (approved docs, confirmed notes, project-level KOs) are still bundled
+    // without ever leaking leader-only reports or RESTRICTED/TEAM KOs.
+    const bundleRecipientSourceMap = handover.successorUserId
+      ? successorScope.isProjectMember
         ? await this.sourcesService.evaluateSourceRefsMap(
             {
               ...viewer,
@@ -5891,13 +5916,23 @@ export class HandoverWorkflowService {
             },
             normalizedSelectedSources,
           )
-        : new Map<string, EvaluatedHandoverSource>();
+        : new Map<string, EvaluatedHandoverSource>()
+      : await this.sourcesService.evaluateSourceRefsMap(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            userId: '000000000000000000000000',
+            isProjectMember: true,
+            isProjectLeader: false,
+          },
+          normalizedSelectedSources,
+        );
     const itemSources: SourceRefDto[] = [];
     const itemCitations: CitationDto[] = [];
     const sourceLines: string[] = [];
 
     for (const ref of normalizedSelectedSources) {
-      const source = successorSourceMap.get(sourceRefKey(ref));
+      const source = bundleRecipientSourceMap.get(sourceRefKey(ref));
       const excerpt = source?.excerpts[0];
       if (
         !source?.eligible ||
