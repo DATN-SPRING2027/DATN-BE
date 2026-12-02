@@ -3674,6 +3674,59 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       .expect(200);
     expect(replay.body).toEqual(quickTransferRes.body);
 
+    // E2E-BE-05: Retrying quick-transfer with a FRESH Idempotency-Key after task5StepId
+    // was already committed by this handover/revision/epoch must return 200 CONFIRMED + ALREADY_ASSIGNED
+    // (NOT false CONFLICT) without incrementing task version again.
+    const retryAfterTransfer = await request(server)
+      .post(baseUrl(`/${h5Id}/quick-transfer`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('If-Match', etag)
+      .set('Idempotency-Key', randomUUID())
+      .send({ taskIds: [task5StepId.toHexString()] })
+      .expect(200);
+    etag = retryAfterTransfer.headers['etag'];
+    expect(retryAfterTransfer.body).toMatchObject({
+      state: 'CONFIRMED',
+      tasks: [
+        {
+          taskId: task5StepId.toHexString(),
+          state: 'CONFIRMED',
+          disposition: 'ALREADY_ASSIGNED',
+        },
+      ],
+    });
+    expect(
+      await taskDb
+        .collection(WORKSPACE_TASKS_COLLECTION)
+        .findOne({ _id: task5StepId }),
+    ).toMatchObject({ assigneeId: successorB1Id, version: 2 });
+
+    // E2E-FE-04: listHandovers reflects step 4 progress after package accept + all tasks verified.
+    const listBeforeComplete = await request(server)
+      .get(baseUrl('?limit=20'))
+      .set('Cookie', cookieFor('leaderD'))
+      .expect(200);
+    const h5SummaryBeforeComplete = (
+      listBeforeComplete.body as {
+        data: Array<{
+          id: string;
+          progress?: {
+            step: number;
+            packageAccepted: boolean;
+            selectedTaskCount: number;
+            verifiedTaskCount: number;
+          };
+        }>;
+      }
+    ).data.find((row) => row.id === h5Id);
+    expect(h5SummaryBeforeComplete?.progress).toEqual({
+      step: 4,
+      packageAccepted: true,
+      selectedTaskCount: 2,
+      verifiedTaskCount: 2,
+    });
+
     const successorView = await request(server)
       .get(baseUrl(`/${h5Id}`))
       .set('Cookie', cookieFor('successorB1'))
@@ -3726,5 +3779,217 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       })
       .expect(200);
     expect((completeRes.body as { status: string }).status).toBe('COMPLETED');
+  });
+
+  it('QA regressions: X-Expected-Organization-Id 409, unauth 401-before-CSRF, auto-bundle 422 + task key formatting, concurrent Idempotency-Key replay, and listHandovers progress', async () => {
+    const taskDb = iamConn.useDb(WORKSPACE_TASK_DATABASE_NAME, {
+      useCache: true,
+    }).db!;
+    const taskQaId = new Types.ObjectId();
+    await taskDb.collection(WORKSPACE_TASKS_COLLECTION).insertOne({
+      _id: taskQaId,
+      organizationId: orgId,
+      projectId,
+      key: 'QA-777',
+      title: 'Verify HA failover runbook',
+      description: 'QA regression task',
+      status: 'IN_PROGRESS',
+      priority: 'HIGH',
+      type: 'TASK',
+      version: 1,
+      assigneeId: departingAId,
+      createdBy: leaderDId,
+      parentId: null,
+      sprintId: null,
+      labels: ['handover'],
+      steps: [],
+      dueDate: null,
+      startDate: null,
+      completedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    // AUD-BE-LOW-01: Unauthenticated mutation must return 401 before CSRF check (not 403).
+    await request(server)
+      .post(baseUrl())
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        departingUserId: departingAId.toHexString(),
+        assignedLeaderId: leaderDId.toHexString(),
+        successorUserId: successorB1Id.toHexString(),
+        teamId: null,
+        targetCompletionDate: '2026-12-31T00:00:00Z',
+        title: 'Unauth should be 401',
+      })
+      .expect(401);
+
+    // E2E-BE-04 / AUD-BE-MED-01: Mismatched X-Expected-Organization-Id -> 409 ORGANIZATION_CONTEXT_MISMATCH
+    const orgMismatchRes = await request(server)
+      .get(baseUrl())
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-expected-organization-id', '651a2b3c4d5e6f7a8b9c0d99')
+      .expect(409);
+    expect((orgMismatchRes.body as { code: string }).code).toBe(
+      'ORGANIZATION_CONTEXT_MISMATCH',
+    );
+
+    // Conflicting X-Expected-Organization-Id vs X-Organization-Id -> 409 ORGANIZATION_CONTEXT_MISMATCH
+    const orgConflictRes = await request(server)
+      .get(baseUrl())
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-expected-organization-id', orgId.toHexString())
+      .set('x-organization-id', '651a2b3c4d5e6f7a8b9c0d99')
+      .expect(409);
+    expect((orgConflictRes.body as { code: string }).code).toBe(
+      'ORGANIZATION_CONTEXT_MISMATCH',
+    );
+
+    // Create fresh handover for departingAId
+    const createRes = await request(server)
+      .post(baseUrl())
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        departingUserId: departingAId.toHexString(),
+        assignedLeaderId: leaderDId.toHexString(),
+        successorUserId: successorB1Id.toHexString(),
+        teamId: null,
+        targetCompletionDate: '2026-12-31T00:00:00Z',
+        title: 'QA Regression Handover',
+      })
+      .expect(201);
+    const hQaId = (createRes.body as { handoverId: string }).handoverId;
+    let etag = createRes.headers['etag'];
+
+    // E2E-FE-04: Step 1 before publish; non-member Org Manager omits progress
+    const listStep1 = await request(server)
+      .get(baseUrl('?limit=20'))
+      .set('Cookie', cookieFor('leaderD'))
+      .expect(200);
+    const qaStep1 = (
+      listStep1.body as {
+        data: Array<{
+          id: string;
+          progress?: {
+            step: number;
+            packageAccepted: boolean;
+            selectedTaskCount: number;
+            verifiedTaskCount: number;
+          };
+        }>;
+      }
+    ).data.find((r) => r.id === hQaId);
+    expect(qaStep1?.progress).toEqual({
+      step: 1,
+      packageAccepted: false,
+      selectedTaskCount: 0,
+      verifiedTaskCount: 0,
+    });
+
+    const mgrList = await request(server)
+      .get(baseUrl('?limit=20'))
+      .set('Cookie', cookieFor('orgManager'))
+      .expect(200);
+    const mgrRow = (
+      mgrList.body as { data: Array<{ id: string; progress?: unknown }> }
+    ).data.find((r) => r.id === hQaId);
+    expect(mgrRow).toBeDefined();
+    expect(mgrRow?.progress).toBeUndefined();
+
+    // E2E-BE-02 / AUD-BE-MED-05: Two concurrent PATCH requests with the SAME Idempotency-Key and If-Match
+    // must both return 200 (winner + clean replay, zero spurious 409 VERSION_CONFLICT).
+    const concurrentKey = randomUUID();
+    const [raceA, raceB] = await Promise.all([
+      request(server)
+        .patch(baseUrl(`/${hQaId}`))
+        .set('Cookie', cookieFor('leaderD'))
+        .set('x-csrf-token', csrfToken)
+        .set('If-Match', etag)
+        .set('Idempotency-Key', concurrentKey)
+        .send({ title: 'QA Regression Handover (Concurrent)' }),
+      request(server)
+        .patch(baseUrl(`/${hQaId}`))
+        .set('Cookie', cookieFor('leaderD'))
+        .set('x-csrf-token', csrfToken)
+        .set('If-Match', etag)
+        .set('Idempotency-Key', concurrentKey)
+        .send({ title: 'QA Regression Handover (Concurrent)' }),
+    ]);
+    expect([raceA.status, raceB.status]).toEqual([200, 200]);
+    expect((raceA.body as { version: number }).version).toBe(2);
+    expect((raceB.body as { version: number }).version).toBe(2);
+    expect([
+      raceA.headers['idempotency-replayed'],
+      raceB.headers['idempotency-replayed'],
+    ]).toContain('true');
+    etag = raceA.headers['etag'];
+
+    // E2E-BE-01 / AUD-BE-MED-03: auto-bundle rejects nonexistent explicit selectedSources with 422
+    const invalidSourceRes = await request(server)
+      .post(baseUrl(`/${hQaId}/auto-bundle`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('If-Match', etag)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        taskIds: [taskQaId.toHexString()],
+        selectedSources: [
+          {
+            kind: 'PROJECT_DOCUMENT',
+            id: new Types.ObjectId().toHexString(),
+            version: '1',
+          },
+        ],
+      })
+      .expect(422);
+    expect((invalidSourceRes.body as { code: string }).code).toBe(
+      'SOURCE_NOT_ELIGIBLE',
+    );
+
+    // E2E-BE-01: auto-bundle with explicit taskIds formats [KEY] Title in summary item body
+    const bundleRes = await request(server)
+      .post(baseUrl(`/${hQaId}/auto-bundle`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('If-Match', etag)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        taskIds: [taskQaId.toHexString()],
+        selectedSources: [],
+      })
+      .expect(200);
+    etag = bundleRes.headers['etag'];
+    const bundleBody = bundleRes.body as {
+      handover: {
+        progress?: {
+          step: number;
+          packageAccepted: boolean;
+          selectedTaskCount: number;
+          verifiedTaskCount: number;
+        };
+      };
+      publishedRevision: { items: Array<{ body?: string }> };
+    };
+    expect(bundleBody.publishedRevision.items[0]?.body).toContain(
+      '- **[QA-777]** Verify HA failover runbook (`IN_PROGRESS`)',
+    );
+    expect(bundleBody.handover.progress).toEqual({
+      step: 2,
+      packageAccepted: false,
+      selectedTaskCount: 1,
+      verifiedTaskCount: 0,
+    });
+
+    // Clean up open handover by cancelling it so suite leaves clean state
+    await request(server)
+      .post(baseUrl(`/${hQaId}/cancellation`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('If-Match', etag)
+      .set('Idempotency-Key', randomUUID())
+      .send({ reason: 'QA regression cleanup' })
+      .expect(200);
   });
 });

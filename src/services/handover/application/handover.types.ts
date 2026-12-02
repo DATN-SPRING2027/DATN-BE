@@ -193,6 +193,13 @@ export interface ReceiptDto {
   replayed: boolean;
 }
 
+export interface HandoverSummaryProgressDto {
+  step: 1 | 2 | 3 | 4;
+  packageAccepted: boolean;
+  selectedTaskCount: number;
+  verifiedTaskCount: number;
+}
+
 export interface HandoverSummaryDto {
   id: string;
   projectId: string;
@@ -208,6 +215,7 @@ export interface HandoverSummaryDto {
   draftVersion: number;
   targetCompletionDate: string;
   overdue: boolean;
+  progress?: HandoverSummaryProgressDto;
   createdAt: string;
   updatedAt: string;
 }
@@ -471,6 +479,7 @@ export interface HandoverRequestHeaders {
   idempotencyKey?: string;
   ifMatch?: string;
   organizationId?: string;
+  expectedOrganizationId?: string;
   requestId?: string;
 }
 

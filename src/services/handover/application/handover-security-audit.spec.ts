@@ -4,6 +4,8 @@ import {
   ForbiddenException,
   HttpException,
   HttpStatus,
+  UnauthorizedException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { randomUUID } from 'node:crypto';
@@ -1535,6 +1537,1030 @@ describe('Handover Security & Performance Audit Regressions', () => {
         1,
       ).getHandover(projObj.toHexString(), handoverObj.toHexString(), {});
       expect(followUpRes.body.qaSourceScope).toBeUndefined();
+    });
+  });
+
+  describe('QA audit regressions (E2E-BE-01..05, AUD-BE-MED-03..05, AUD-BE-LOW-01, E2E-FE-04)', () => {
+    it('AUD-BE-MED-03 / E2E-BE-01: autoBundleAndPublish rejects ineligible/outdated explicit selectedSources with 422, formats explicit taskIds as [KEY] Title, and avoids double resolveActor/rate-limit', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const leaderId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const taskId = oid().toHexString();
+      const docId = oid().toHexString();
+
+      const actor: HandoverProjectActorContext = {
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Leader',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      };
+      const handoverDoc: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: null,
+        title: 'Strict Auto Bundle',
+        targetCompletionDate: new Date('2026-12-01T00:00:00.000Z'),
+        status: 'OPEN',
+        version: 1,
+        draftVersion: 0,
+        assignmentVersion: 1,
+        publishedRevisionId: null,
+        selectedSources: [],
+        selectedTasks: [],
+        createdBy: leaderId,
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-11-01T00:00:00.000Z'),
+      };
+
+      let createdRevision: Record<string, unknown> | undefined;
+      const repo = {
+        findExistingOperation: jest.fn().mockResolvedValue(null),
+        assertIdempotencyMatchOrReplay: jest.fn().mockReturnValue('NEW'),
+        assertRevisionSnapshotWithinLimit: jest.fn(),
+        createOrClaimCommandOperation: jest.fn().mockResolvedValue(undefined),
+        appendAuditAndOutbox: jest.fn().mockResolvedValue(undefined),
+        withTransaction: async <T>(fn: (s: null) => Promise<T>) => fn(null),
+        handovers: {
+          findOne: jest.fn(() => makeQuery(handoverDoc)),
+          updateOne: jest.fn().mockResolvedValue({ matchedCount: 1 }),
+        },
+        operations: { find: jest.fn(() => makeQuery([])) },
+        revisions: {
+          findOne: jest.fn(() => makeQuery(null)),
+          create: jest.fn((docs: Array<Record<string, unknown>>) => {
+            createdRevision = docs[0];
+            return Promise.resolve(docs);
+          }),
+        },
+        draftItems: {
+          deleteMany: jest.fn().mockResolvedValue({}),
+          create: jest.fn().mockResolvedValue([]),
+        },
+        followUps: { countDocuments: jest.fn().mockResolvedValue(0) },
+      };
+
+      const iamScope = {
+        assertValidCsrf: jest.fn(),
+        authenticateActor: jest.fn().mockResolvedValue({ id: leaderId }),
+        resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
+        resolveActiveProjectMemberScope: jest.fn(),
+      };
+      const redis = {
+        consumeRateLimit: jest.fn().mockResolvedValue(true),
+      };
+      const sourcesService = {
+        evaluateSourceRefsMap: jest.fn(),
+      };
+      const taskAssignment = {
+        inspectTasksCurrentState: jest.fn().mockResolvedValue(
+          new Map([
+            [
+              taskId,
+              {
+                exists: true,
+                version: 3,
+                assigneeId: departingId,
+                status: 'IN_PROGRESS',
+                key: 'OPS-42',
+                title: 'Rotate production TLS keys',
+              },
+            ],
+          ]),
+        ),
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        sourcesService as never,
+        taskAssignment as never,
+        {} as never,
+        {} as never,
+        redis as never,
+      );
+
+      // 1. Ineligible explicit source -> 422 SOURCE_NOT_ELIGIBLE
+      sourcesService.evaluateSourceRefsMap.mockResolvedValueOnce(
+        new Map([
+          [
+            `PROJECT_DOCUMENT:${docId}:1`,
+            {
+              ref: { kind: 'PROJECT_DOCUMENT', id: docId, version: '1' },
+              eligible: false,
+              readable: false,
+              isCurrent: false,
+              title: '',
+              excerpts: [],
+            },
+          ],
+        ]),
+      );
+      await expect(
+        workflow.autoBundleAndPublish(
+          projObj.toHexString(),
+          handoverObj.toHexString(),
+          {
+            taskIds: [],
+            selectedSources: [
+              { kind: 'PROJECT_DOCUMENT', id: docId, version: '1' },
+            ],
+          },
+          {
+            idempotencyKey: randomUUID(),
+            ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+          },
+        ),
+      ).rejects.toThrow(UnprocessableEntityException);
+
+      // 2. Stale explicit source version -> 422 SOURCE_VERSION_NOT_CURRENT
+      sourcesService.evaluateSourceRefsMap.mockResolvedValueOnce(
+        new Map([
+          [
+            `PROJECT_DOCUMENT:${docId}:1`,
+            {
+              ref: { kind: 'PROJECT_DOCUMENT', id: docId, version: '1' },
+              eligible: true,
+              readable: true,
+              isCurrent: false,
+              title: 'Runbook',
+              excerpts: [],
+            },
+          ],
+        ]),
+      );
+      await expect(
+        workflow.autoBundleAndPublish(
+          projObj.toHexString(),
+          handoverObj.toHexString(),
+          {
+            taskIds: [],
+            selectedSources: [
+              { kind: 'PROJECT_DOCUMENT', id: docId, version: '1' },
+            ],
+          },
+          {
+            idempotencyKey: randomUUID(),
+            ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+          },
+        ),
+      ).rejects.toThrow(UnprocessableEntityException);
+
+      // 3. Explicit taskIds format [KEY] Title and authenticateActor/rate-limit run ONLY once per call
+      iamScope.authenticateActor.mockClear();
+      redis.consumeRateLimit.mockClear();
+      sourcesService.evaluateSourceRefsMap.mockResolvedValue(new Map());
+
+      await workflow.autoBundleAndPublish(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        { taskIds: [taskId], selectedSources: [] },
+        {
+          idempotencyKey: randomUUID(),
+          ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+        },
+      );
+
+      expect(iamScope.authenticateActor).toHaveBeenCalledTimes(1);
+      expect(redis.consumeRateLimit).toHaveBeenCalledTimes(1);
+      const items = createdRevision?.items as Array<{ body: string }>;
+      expect(items[0].body).toContain(
+        '- **[OPS-42]** Rotate production TLS keys (`IN_PROGRESS`)',
+      );
+    });
+
+    it('AUD-BE-MED-05 / E2E-BE-02: updateHandoverMetadata replays committed winner on concurrent VERSION_CONFLICT with same Idempotency-Key, and preserves 409 for different key', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const leaderId = oid().toHexString();
+      const keySame = randomUUID();
+      const keyDifferent = randomUUID();
+      const actor: HandoverProjectActorContext = {
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Leader',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      };
+      const handoverDoc: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: oid().toHexString(),
+        assignedLeaderId: leaderId,
+        successorUserId: null,
+        title: 'Before',
+        targetCompletionDate: new Date('2026-12-01T00:00:00.000Z'),
+        status: 'OPEN',
+        version: 1,
+        draftVersion: 0,
+        assignmentVersion: 1,
+        publishedRevisionId: null,
+        selectedSources: [],
+        selectedTasks: [],
+        createdBy: leaderId,
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-11-01T00:00:00.000Z'),
+      };
+
+      // Simulate race: pre-TX findExistingOperation returns null, TX loses on matchedCount=0,
+      // post-TX findExistingOperation sees winner's COMMITTED op for keySame (and null for keyDifferent).
+      const findExistingOperation = jest
+        .fn()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          _id: oid(),
+          kind: 'COMMAND',
+          state: 'COMMITTED',
+          fingerprint: 'matched',
+          receipt: { resourceId: handoverObj, resourceVersion: 2 },
+        })
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null);
+
+      const assertIdempotencyMatchOrReplay = jest
+        .fn()
+        .mockImplementation((op: unknown) => (op ? 'REPLAY_COMMITTED' : 'NEW'));
+
+      const repo = {
+        findExistingOperation,
+        assertIdempotencyMatchOrReplay,
+        withTransaction: async <T>(fn: (s: null) => Promise<T>) => fn(null),
+        handovers: {
+          findOne: jest.fn(() => makeQuery(handoverDoc)),
+          updateOne: jest.fn().mockResolvedValue({ matchedCount: 0 }),
+        },
+      };
+      const iamScope = {
+        assertValidCsrf: jest.fn(),
+        authenticateActor: jest.fn().mockResolvedValue({ id: leaderId }),
+        resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
+      };
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+
+      const replayed = await workflow.updateHandoverMetadata(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        { title: 'Concurrent Title' },
+        {
+          idempotencyKey: keySame,
+          ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+        },
+      );
+      expect(replayed.replayed).toBe(true);
+      expect(replayed.body.replayed).toBe(true);
+      expect(replayed.body.version).toBe(2);
+      expect(replayed.etag).toBe(`"handover:${handoverObj.toHexString()}:2"`);
+
+      await expect(
+        workflow.updateHandoverMetadata(
+          projObj.toHexString(),
+          handoverObj.toHexString(),
+          { title: 'Concurrent Title' },
+          {
+            idempotencyKey: keyDifferent,
+            ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+          },
+        ),
+      ).rejects.toThrow(ConflictException);
+    });
+
+    it('AUD-BE-MED-04: getHandover evaluates canComplete using the calling active Project Leader ACL (not assignedLeaderId)', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const revObj = oid();
+      const itemObj = oid();
+      const leader1Id = oid().toHexString();
+      const leader2Id = oid().toHexString();
+      const departingId = oid().toHexString();
+      const successorId = oid().toHexString();
+      const docId = oid().toHexString();
+      const docRef = {
+        kind: 'PROJECT_DOCUMENT' as const,
+        id: docId,
+        version: '1',
+      };
+
+      const handover: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leader1Id,
+        successorUserId: successorId,
+        title: 'Multi-Leader ACL Parity',
+        targetCompletionDate: new Date('2026-12-01T00:00:00.000Z'),
+        status: 'OPEN',
+        version: 2,
+        draftVersion: 1,
+        assignmentVersion: 1,
+        publishedRevisionId: revObj,
+        selectedSources: [docRef],
+        selectedTasks: [],
+        createdBy: leader1Id,
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-11-01T00:00:00.000Z'),
+      };
+      const revision = {
+        _id: revObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        handoverId: handoverObj,
+        number: 1,
+        publishedAt: new Date('2026-11-01T00:00:00.000Z'),
+        publishedBy: leader1Id,
+        selectedSources: [docRef],
+        selectedTasks: [],
+        reviews: [
+          {
+            itemId: itemObj,
+            contentVersion: 1,
+            decision: 'CONTENT_APPROVED',
+            impact: 'CHANGED',
+            reason: 'Approved',
+          },
+        ],
+        items: [
+          {
+            itemId: itemObj,
+            contentVersion: 1,
+            dependencyFingerprint: 'fp-1',
+            title: 'Critical Item',
+            body: 'Body',
+            isRequired: true,
+            evidenceRequired: false,
+            requirement: 'Confirm',
+            sources: [docRef],
+            citations: [],
+          },
+        ],
+      };
+
+      const leader2Actor: HandoverProjectActorContext = {
+        userId: leader2Id,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Leader 2',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      };
+      const repo = {
+        handovers: { findOne: jest.fn(() => makeQuery(handover)) },
+        revisions: { findOne: jest.fn(() => makeQuery(revision)) },
+        acceptances: {
+          find: jest.fn(() =>
+            makeQuery([
+              {
+                _id: oid(),
+                handoverId: handoverObj,
+                revisionId: revObj,
+                successorUserId: successorId,
+                assignmentVersion: 1,
+                kind: 'PACKAGE',
+                decision: 'ACCEPTED',
+                sequence: 1,
+              },
+              {
+                _id: oid(),
+                handoverId: handoverObj,
+                revisionId: revObj,
+                successorUserId: successorId,
+                assignmentVersion: 1,
+                kind: 'ITEM',
+                itemId: itemObj,
+                contentVersion: 1,
+                dependencyFingerprint: 'fp-1',
+                decision: 'UNDERSTOOD',
+                sequence: 2,
+              },
+            ]),
+          ),
+        },
+        evidences: { find: jest.fn(() => makeQuery([])) },
+        evidenceReviews: { find: jest.fn(() => makeQuery([])) },
+        followUps: {
+          countDocuments: jest.fn().mockResolvedValue(0),
+          find: jest.fn(() => makeQuery([])),
+        },
+        operations: { find: jest.fn(() => makeQuery([])) },
+      };
+      const iamScope = {
+        authenticateActor: jest.fn().mockResolvedValue({ id: leader2Id }),
+        resolveProjectActorContext: jest.fn().mockResolvedValue(leader2Actor),
+        resolveActiveProjectMemberScope: jest.fn().mockResolvedValue({
+          isProjectMember: true,
+          isProjectLeader: false,
+        }),
+      };
+      // Leader 1 (assignedLeaderId) CAN read docRef, Leader 2 (calling leader) CANNOT.
+      // Because getHandover evaluates completion with calling active leader (Leader 2), canComplete MUST be false.
+      const sourcesService = {
+        evaluateSourceRefsMapForViewers: jest.fn(
+          (viewers: Array<{ userId: string }>) =>
+            Promise.resolve(
+              viewers.map(
+                (v) =>
+                  new Map([
+                    [
+                      `PROJECT_DOCUMENT:${docId}:1`,
+                      {
+                        ref: docRef,
+                        eligible: true,
+                        readable: v.userId !== leader2Id,
+                        isCurrent: true,
+                        title: 'Restricted Doc',
+                        excerpts: [],
+                      },
+                    ],
+                  ]),
+              ),
+            ),
+        ),
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        sourcesService as never,
+        { inspectTasksCurrentState: jest.fn() } as never,
+        {} as never,
+        {
+          verifiedTaskDispositions: jest.fn().mockResolvedValue(new Map()),
+        } as never,
+      );
+
+      const res = await workflow.getHandover(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        {},
+      );
+      expect(res.body.canComplete).toBe(false);
+    });
+
+    it('AUD-BE-LOW-01: unauthenticated mutation returns 401 before CSRF check, and pure Bearer authorization bypasses cookie CSRF', async () => {
+      const projId = oid().toHexString();
+      const orgId = oid().toHexString();
+      const leaderId = oid().toHexString();
+
+      const iamScope = {
+        authenticateActor: jest
+          .fn()
+          .mockRejectedValueOnce(new UnauthorizedException('Missing token'))
+          .mockResolvedValueOnce({ id: leaderId, organizationId: orgId }),
+        assertValidCsrf: jest.fn(() => {
+          throw new ForbiddenException('CSRF_INVALID');
+        }),
+        resolveProjectActorContext: jest.fn().mockResolvedValue({
+          userId: leaderId,
+          organizationId: orgId,
+          projectId: projId,
+          userName: 'Leader',
+          projectVisibility: 'PRIVATE',
+          isProjectMember: true,
+          isProjectLeader: true,
+          canAdministerCoordinator: true,
+        }),
+      };
+      const repo = {
+        handovers: { findOne: jest.fn(() => makeQuery(null)) },
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+
+      // 1. Unauthenticated mutation -> 401 BEFORE assertValidCsrf is ever called
+      await expect(
+        workflow.updateHandoverMetadata(
+          projId,
+          oid().toHexString(),
+          { title: 'Updated' },
+          { idempotencyKey: randomUUID(), ifMatch: '"handover:x:1"' },
+        ),
+      ).rejects.toThrow(UnauthorizedException);
+      expect(iamScope.assertValidCsrf).not.toHaveBeenCalled();
+
+      // 2. Pure Bearer token mutation -> skips assertValidCsrf (proceeds to NotFound on missing handover)
+      const hid = oid().toHexString();
+      await expect(
+        workflow.updateHandoverMetadata(
+          projId,
+          hid,
+          { title: 'Updated' },
+          {
+            authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+            idempotencyKey: randomUUID(),
+            ifMatch: `"handover:${hid}:1"`,
+          },
+        ),
+      ).rejects.toThrow('Handover not found.');
+      expect(iamScope.assertValidCsrf).not.toHaveBeenCalled();
+    });
+
+    it('E2E-BE-05: quickTransferTasks retry on an already-transferred task with matching prior committed version returns CONFIRMED + ALREADY_ASSIGNED, while unverified external drift stays CONFLICT', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const revObj = oid();
+      const taskObj = oid();
+      const leaderId = oid().toHexString();
+      const successorId = oid().toHexString();
+      const departingId = oid().toHexString();
+
+      const actor: HandoverProjectActorContext = {
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Leader',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      };
+      const handover: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: successorId,
+        title: 'Retry Transfer',
+        targetCompletionDate: new Date('2026-12-01T00:00:00.000Z'),
+        status: 'OPEN',
+        version: 4,
+        draftVersion: 1,
+        assignmentVersion: 1,
+        publishedRevisionId: revObj,
+        selectedSources: [],
+        selectedTasks: [
+          {
+            taskId: taskObj,
+            expectedVersion: 1,
+            expectedAssigneeId: departingId,
+          },
+        ],
+        createdBy: leaderId,
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-11-01T00:00:00.000Z'),
+      };
+      const revision: StoredRevisionDoc = {
+        _id: revObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        handoverId: handoverObj,
+        number: 1,
+        draftVersion: 1,
+        assignmentVersion: 1,
+        successorUserId: successorId,
+        items: [],
+        selectedSources: [],
+        selectedTasks: [
+          {
+            taskId: taskObj,
+            expectedVersion: 1,
+            expectedAssigneeId: departingId,
+          },
+        ],
+        reviews: [],
+        gaps: [],
+        publishedBy: leaderId,
+        publishedAt: new Date('2026-11-01T00:00:00.000Z'),
+        sourceFingerprint: 'fp',
+        reviewNote: 'ok',
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+      };
+
+      const makeTransferService = (liveVersion: number) => {
+        const createdChildren: StoredOperationDoc[] = [];
+        let createdParent: StoredOperationDoc | null = null;
+        const repo = {
+          findExistingOperation: jest.fn().mockResolvedValue(null),
+          withTransaction: async <T>(fn: (s: null) => Promise<T>) => fn(null),
+          appendAuditAndOutbox: jest.fn().mockResolvedValue(undefined),
+          handovers: {
+            updateOne: jest.fn().mockResolvedValue({ matchedCount: 1 }),
+          },
+          revisions: { findOne: jest.fn(() => makeQuery(revision)) },
+          acceptances: {
+            findOne: jest
+              .fn()
+              .mockReturnValue(makeQuery({ _id: oid(), kind: 'PACKAGE' })),
+          },
+          operations: {
+            find: jest.fn((filter: Record<string, unknown>) => {
+              if (filter.parentOperationId) {
+                return makeQuery(createdChildren);
+              }
+              if (
+                filter.kind === 'TASK_TRANSFER_CHILD' &&
+                filter.state === 'COMMITTED'
+              ) {
+                return makeQuery([
+                  {
+                    _id: oid(),
+                    kind: 'TASK_TRANSFER_CHILD',
+                    state: 'COMMITTED',
+                    handoverId: handoverObj,
+                    revisionId: revObj,
+                    assignmentVersion: 1,
+                    successorUserId: successorId,
+                    taskIntent: { taskId: taskObj, targetUserId: successorId },
+                    taskOutcome: { state: 'COMMITTED', taskVersion: 2 },
+                  },
+                ]);
+              }
+              return makeQuery([]);
+            }),
+            findOne: jest.fn(() => makeQuery(createdParent)),
+            findOneAndUpdate: jest.fn(
+              (
+                _filter: Record<string, unknown>,
+                update: { $set?: Record<string, unknown> },
+              ) => {
+                if (createdParent && update.$set) {
+                  Object.assign(createdParent, update.$set);
+                }
+                return makeQuery(createdParent);
+              },
+            ),
+            create: jest.fn((docs: Array<Record<string, unknown>>) => {
+              const wrapped = docs.map((doc) => {
+                if (doc.kind === 'TASK_TRANSFER') {
+                  createdParent = doc as unknown as StoredOperationDoc;
+                }
+                if (doc.kind === 'TASK_TRANSFER_CHILD') {
+                  createdChildren.push(doc as unknown as StoredOperationDoc);
+                }
+                return { toObject: () => doc };
+              });
+              return Promise.resolve(wrapped);
+            }),
+            updateOne: jest.fn(
+              (
+                filter: Record<string, unknown>,
+                update: { $set?: Record<string, unknown> },
+              ) => {
+                if (
+                  createdParent &&
+                  String(createdParent._id) === String(filter._id) &&
+                  update.$set
+                ) {
+                  Object.assign(createdParent, update.$set);
+                }
+                const child = createdChildren.find(
+                  (c) => String(c._id) === String(filter._id),
+                );
+                if (child && update.$set) {
+                  Object.assign(child, update.$set);
+                }
+                return Promise.resolve({ matchedCount: 1 });
+              },
+            ),
+          },
+        };
+        const iamScope = {
+          assertEligibleActiveProjectMember: jest
+            .fn()
+            .mockResolvedValue(undefined),
+        };
+        const taskAssignment = {
+          inspectTasksCurrentState: jest.fn().mockResolvedValue(
+            new Map([
+              [
+                taskObj.toHexString(),
+                {
+                  exists: true,
+                  version: liveVersion,
+                  assigneeId: successorId,
+                  status: 'IN_PROGRESS',
+                },
+              ],
+            ]),
+          ),
+          assignTaskForHandover: jest.fn(
+            (input: { expectedTaskVersion: number }) =>
+              Promise.resolve(
+                input.expectedTaskVersion === liveVersion
+                  ? {
+                      state: 'CONFIRMED' as const,
+                      committedTaskVersion: liveVersion,
+                      safeErrorCode: null,
+                    }
+                  : {
+                      state: 'CONFLICT' as const,
+                      committedTaskVersion: liveVersion,
+                      safeErrorCode: 'TASK_VERSION_CONFLICT',
+                    },
+              ),
+          ),
+        };
+        return {
+          service: new HandoverTransferService(
+            repo as never,
+            taskAssignment as never,
+            iamScope as never,
+          ),
+          taskAssignment,
+        };
+      };
+
+      // Case 1: liveVersion === 2 (matches prior COMMITTED receipt from this handover/rev/epoch) -> CONFIRMED + ALREADY_ASSIGNED
+      const retryCase = makeTransferService(2);
+      const okRes = await retryCase.service.quickTransferTasks({
+        actor,
+        handover,
+        expectedVersion: 4,
+        idempotencyKey: randomUUID(),
+        taskIds: [taskObj.toHexString()],
+      });
+      expect(okRes.transfer.state).toBe('CONFIRMED');
+      expect(okRes.transfer.tasks[0]?.disposition).toBe('ALREADY_ASSIGNED');
+      expect(
+        retryCase.taskAssignment.assignTaskForHandover,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({ expectedTaskVersion: 2 }),
+      );
+
+      // Case 2: liveVersion === 5 (external unverified drift) -> expectedTaskVersion stays pinned (1) -> CONFLICT
+      const driftCase = makeTransferService(5);
+      const conflictRes = await driftCase.service.quickTransferTasks({
+        actor,
+        handover,
+        expectedVersion: 4,
+        idempotencyKey: randomUUID(),
+        taskIds: [taskObj.toHexString()],
+      });
+      expect(conflictRes.transfer.state).toBe('CONFLICT');
+      expect(
+        driftCase.taskAssignment.assignTaskForHandover,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({ expectedTaskVersion: 1 }),
+      );
+    });
+
+    it('E2E-FE-04: listHandovers populates batched progress across steps 1..4 for Leaders and omits progress for non-member Org Manager and follow-up-only viewers', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const leaderId = oid().toHexString();
+      const orgMgrId = oid().toHexString();
+      const followUpOnlyId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const successorId = oid().toHexString();
+      const task1 = oid();
+      const task2 = oid();
+
+      const rev2 = oid();
+      const rev3 = oid();
+      const rev4 = oid();
+      const h1 = oid();
+      const h2 = oid();
+      const h3 = oid();
+      const h4 = oid();
+      const base = {
+        schemaVersion: 2 as const,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: successorId,
+        targetCompletionDate: new Date('2026-12-01T00:00:00.000Z'),
+        version: 2,
+        draftVersion: 1,
+        assignmentVersion: 1,
+        selectedSources: [],
+        selectedTasks: [],
+        createdBy: leaderId,
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-11-01T00:00:00.000Z'),
+      };
+      const rows: StoredHandoverDoc[] = [
+        {
+          ...base,
+          _id: h1,
+          title: 'Step 1 Draft',
+          status: 'OPEN',
+          publishedRevisionId: null,
+        },
+        {
+          ...base,
+          _id: h2,
+          title: 'Step 2 Pending Accept',
+          status: 'OPEN',
+          publishedRevisionId: rev2,
+        },
+        {
+          ...base,
+          _id: h3,
+          title: 'Step 3 Pending Transfer',
+          status: 'OPEN',
+          publishedRevisionId: rev3,
+        },
+        {
+          ...base,
+          _id: h4,
+          title: 'Step 4 Ready/Done',
+          status: 'OPEN',
+          publishedRevisionId: rev4,
+        },
+      ];
+
+      const makeListWorkflow = (actor: HandoverProjectActorContext) => {
+        const repo = {
+          handovers: { find: jest.fn(() => makeQuery(rows)) },
+          followUps: {
+            find: jest.fn(() => makeQuery([{ handoverId: h2 }])),
+          },
+          revisions: {
+            find: jest.fn(() =>
+              makeQuery([
+                { _id: rev2, selectedTasks: [{ taskId: task1 }] },
+                {
+                  _id: rev3,
+                  selectedTasks: [{ taskId: task1 }, { taskId: task2 }],
+                },
+                { _id: rev4, selectedTasks: [{ taskId: task2 }] },
+              ]),
+            ),
+          },
+          acceptances: {
+            find: jest.fn(() =>
+              makeQuery([
+                {
+                  handoverId: h3,
+                  revisionId: rev3,
+                  successorUserId: successorId,
+                  assignmentVersion: 1,
+                },
+                {
+                  handoverId: h4,
+                  revisionId: rev4,
+                  successorUserId: successorId,
+                  assignmentVersion: 1,
+                },
+              ]),
+            ),
+          },
+          operations: {
+            find: jest.fn(() =>
+              makeQuery([
+                {
+                  handoverId: h3,
+                  revisionId: rev3,
+                  assignmentVersion: 1,
+                  successorUserId: successorId,
+                  taskIntent: { taskId: task1 },
+                  taskOutcome: { state: 'COMMITTED' },
+                },
+                {
+                  handoverId: h4,
+                  revisionId: rev4,
+                  assignmentVersion: 1,
+                  successorUserId: successorId,
+                  taskIntent: { taskId: task2 },
+                  taskOutcome: { state: 'COMMITTED' },
+                },
+              ]),
+            ),
+          },
+        };
+        const iamScope = {
+          authenticateActor: jest.fn().mockResolvedValue({ id: actor.userId }),
+          resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
+        };
+        const taskAssignment = {
+          inspectTasksCurrentState: jest.fn().mockResolvedValue(
+            new Map([
+              [
+                task1.toHexString(),
+                {
+                  exists: true,
+                  version: 2,
+                  assigneeId: successorId,
+                  status: 'IN_PROGRESS',
+                },
+              ],
+              [
+                task2.toHexString(),
+                {
+                  exists: true,
+                  version: 2,
+                  assigneeId: successorId,
+                  status: 'IN_PROGRESS',
+                },
+              ],
+            ]),
+          ),
+        };
+        return new HandoverWorkflowService(
+          repo as never,
+          iamScope as never,
+          {} as never,
+          taskAssignment as never,
+          {} as never,
+          {} as never,
+        );
+      };
+
+      const leaderRes = await makeListWorkflow({
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Leader',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      }).listHandovers(projObj.toHexString(), {}, {});
+
+      expect(leaderRes.body.data.map((d) => d.progress)).toEqual([
+        {
+          step: 1,
+          packageAccepted: false,
+          selectedTaskCount: 0,
+          verifiedTaskCount: 0,
+        },
+        {
+          step: 2,
+          packageAccepted: false,
+          selectedTaskCount: 1,
+          verifiedTaskCount: 0,
+        },
+        {
+          step: 3,
+          packageAccepted: true,
+          selectedTaskCount: 2,
+          verifiedTaskCount: 1,
+        },
+        {
+          step: 4,
+          packageAccepted: true,
+          selectedTaskCount: 1,
+          verifiedTaskCount: 1,
+        },
+      ]);
+
+      // Non-member Org Manager: progress omitted
+      const mgrRes = await makeListWorkflow({
+        userId: orgMgrId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Org Manager',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: false,
+        isProjectLeader: false,
+        canAdministerCoordinator: true,
+      }).listHandovers(projObj.toHexString(), {}, {});
+      expect(mgrRes.body.data.every((d) => d.progress === undefined)).toBe(
+        true,
+      );
+
+      // Follow-up-only member: progress omitted
+      const followUpRes = await makeListWorkflow({
+        userId: followUpOnlyId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'FollowUp Owner',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: false,
+        canAdministerCoordinator: false,
+      }).listHandovers(projObj.toHexString(), {}, {});
+      expect(followUpRes.body.data.every((d) => d.progress === undefined)).toBe(
+        true,
+      );
     });
   });
 

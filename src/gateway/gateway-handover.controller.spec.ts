@@ -187,4 +187,74 @@ describe('GatewayHandoverController forwarding', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
+
+  it('derives LLM-assisted route timeouts from SAG_LLM_TIMEOUT_MS + 15s headroom (including auto-bundle and jobs/*/retry) and forwards x-expected-organization-id', async () => {
+    const dynamicConfig = {
+      getOrThrow: (key: string) =>
+        key === 'HANDOVER_SERVICE_URL' ? 'http://127.0.0.1:3106' : 10_000,
+      get: (key: string) =>
+        key === 'SAG_LLM_TIMEOUT_MS' ? 120_000 : undefined,
+    };
+    const controller = new GatewayHandoverController(dynamicConfig as never);
+    const timeoutSpy = jest.spyOn(AbortSignal, 'timeout');
+    const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(() =>
+      Promise.resolve(
+        new globalThis.Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    );
+    const responseState = createResponse();
+
+    await controller.askHandoverQuestion(
+      {
+        method: 'POST',
+        originalUrl:
+          '/api/v1/handover/projects/111111111111111111111111/handovers/333333333333333333333333/questions',
+        headers: {
+          'x-expected-organization-id': '444444444444444444444444',
+        },
+        body: { question: 'Status?' },
+      } as unknown as Request,
+      responseState.response,
+    );
+    await controller.autoBundleHandover(
+      {
+        method: 'POST',
+        originalUrl:
+          '/api/v1/handover/projects/111111111111111111111111/handovers/333333333333333333333333/auto-bundle',
+        headers: {},
+        body: {},
+      } as Request,
+      responseState.response,
+    );
+    await controller.retryHandoverJob(
+      {
+        method: 'POST',
+        originalUrl:
+          '/api/v1/handover/projects/111111111111111111111111/handovers/333333333333333333333333/jobs/555555555555555555555555/retry',
+        headers: {},
+        body: {},
+      } as Request,
+      responseState.response,
+    );
+    await controller.listHandovers(
+      {
+        method: 'GET',
+        originalUrl:
+          '/api/v1/handover/projects/111111111111111111111111/handovers',
+        headers: {},
+      } as Request,
+      responseState.response,
+    );
+
+    expect(timeoutSpy).toHaveBeenNthCalledWith(1, 135_000);
+    expect(timeoutSpy).toHaveBeenNthCalledWith(2, 135_000);
+    expect(timeoutSpy).toHaveBeenNthCalledWith(3, 135_000);
+    expect(timeoutSpy).toHaveBeenNthCalledWith(4, 10_000);
+    expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
+      'x-expected-organization-id': '444444444444444444444444',
+    });
+  });
 });
