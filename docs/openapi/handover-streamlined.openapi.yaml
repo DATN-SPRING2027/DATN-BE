@@ -80,6 +80,13 @@ paths:
                     properties:
                       selectedCount: { type: integer, minimum: 0 }
                       verifiedCount: { type: integer, minimum: 0 }
+                  qaSourceScope:
+                    type: object
+                    description: Viewer-scoped counts of eligible, readable published revision sources matching Handover Q&A eligibility.
+                    required: [officialReadableCount, taskNoteReadableCount]
+                    properties:
+                      officialReadableCount: { type: integer, minimum: 0 }
+                      taskNoteReadableCount: { type: integer, minimum: 0 }
         '404':
           description: Handover outside readable scope.
   /api/v1/handover/projects/{projectId}/handovers/{handoverId}/auto-bundle:

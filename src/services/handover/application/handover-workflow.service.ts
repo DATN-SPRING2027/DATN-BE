@@ -951,6 +951,7 @@ export class HandoverWorkflowService {
       }
     >;
     viewerSourceMap: Map<string, EvaluatedHandoverSource>;
+    hasFullContentReadAccess: boolean;
   }> {
     const scope = {
       organizationId: input.handover.organizationId,
@@ -1202,6 +1203,7 @@ export class HandoverWorkflowService {
       children,
       liveTaskStateMap,
       viewerSourceMap,
+      hasFullContentReadAccess,
     };
   }
 
@@ -1421,6 +1423,7 @@ export class HandoverWorkflowService {
       | undefined;
     let preloadedViewerSources:
       Map<string, EvaluatedHandoverSource> | undefined;
+    let hasFullContentReadAccess = false;
 
     if (handover.publishedRevisionId) {
       const revDoc = await this.repository.revisions
@@ -1448,6 +1451,7 @@ export class HandoverWorkflowService {
         preloadedChildren = built.children;
         preloadedLiveTasks = built.liveTaskStateMap;
         preloadedViewerSources = built.viewerSourceMap;
+        hasFullContentReadAccess = built.hasFullContentReadAccess;
       }
     }
 
@@ -1482,6 +1486,21 @@ export class HandoverWorkflowService {
       preloadedLiveTasks,
       preloadedViewerSources,
     );
+    let qaSourceScope: HandoverDetailDto['qaSourceScope'];
+    if (currentRevision && hasFullContentReadAccess) {
+      let officialReadableCount = 0;
+      let taskNoteReadableCount = 0;
+      for (const ref of currentRevision.selectedSources) {
+        const evaluated = preloadedViewerSources?.get(sourceRefKey(ref));
+        if (!evaluated || !evaluated.eligible || !evaluated.readable) continue;
+        if (ref.kind === 'TASK_NOTE') {
+          taskNoteReadableCount += 1;
+        } else if (parseSourceVersionNumber(ref.version) && evaluated.title) {
+          officialReadableCount += 1;
+        }
+      }
+      qaSourceScope = { officialReadableCount, taskNoteReadableCount };
+    }
     return {
       body: {
         handover: this.toSummaryDto(handover),
@@ -1498,6 +1517,7 @@ export class HandoverWorkflowService {
               },
             }
           : {}),
+        ...(qaSourceScope ? { qaSourceScope } : {}),
       },
       etag: formatHandoverEtag(handover._id.toHexString(), handover.version),
     };
