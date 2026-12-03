@@ -85,11 +85,15 @@
     "migrate:work-note-workflows": "node scripts/migrations/20261024-work-note-workflows-v2.mjs",
     "test:migrations:integration": "node --test scripts/migrations/20261002-database-per-service-split.integration.test.mjs",
     "test:capture-drafts-ttl:integration": "node --test scripts/migrations/20261003-capture-drafts-ttl.mongodb.test.mjs",
-    "check": "npm run lint && npm run typecheck && npm run test:organization-role-reconciliation && npm run test:dev-db-smoke-safety && npm test -- --runInBand --json --outputFile=.worknote-agent-evals/check-unit.json && npm run test:e2e -- --runInBand --json --outputFile=.worknote-agent-evals/check-e2e.json && npm run build"
+    "check": "npm run lint && npm run typecheck && npm run test:organization-role-reconciliation && npm run test:dev-db-smoke-safety && npm test -- --runInBand --json --outputFile=.worknote-agent-evals/check-unit.json && npm run test:e2e -- --runInBand --json --outputFile=.worknote-agent-evals/check-e2e.json && npm run build",
+    "start:javis": "node dist/services/meeting/javis/main.js",
+    "test:meeting": "jest --runInBand --testPathPatterns=services/meeting"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1136.0",
     "@aws-sdk/s3-request-presigner": "^3.1136.0",
+    "@livekit/protocol": "1.55.0",
+    "@livekit/rtc-node": "1.2.3",
     "@nestjs/bullmq": "^11.0.5",
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.4",
@@ -112,6 +116,7 @@
     "helmet": "^8.3.0",
     "ioredis": "^5.11.1",
     "joi": "^18.2.9",
+    "livekit-server-sdk": "2.20.1",
     "mongoose": "^8.24.4",
     "nodemailer": "^10.1.0",
     "prom-client": "^15.1.3",

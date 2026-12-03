@@ -13,6 +13,7 @@ async function bootstrap() {
   // ConfigModule validates defaults while AppModule loads; set the monolith URL first.
   const { AppModule } = await import('./app.module.js');
   const app = await NestFactory.create(AppModule, {
+    rawBody: true,
     logger: ['error', 'warn', 'log'],
   });
   app.useWebSocketAdapter(new WsAdapter(app));
