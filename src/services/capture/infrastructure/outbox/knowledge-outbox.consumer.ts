@@ -43,6 +43,31 @@ export type KnowledgeEventName = (typeof KNOWLEDGE_EVENT_NAMES)[number];
 export type KnowledgeOutboxRunResult =
   'IDLE' | 'PUBLISHED' | 'SKIPPED' | 'RETRY' | 'FAILED';
 
+export type SagTypedEntityTargetKind =
+  'LOGICAL_SOURCE' | 'TASK' | 'KNOWLEDGE_UNIT' | 'DOCUMENT_VERSION';
+
+export type SagTypedEntityEdgeType =
+  | 'REFERENCES_DOC'
+  | 'ATTACHED_TO_TASK'
+  | 'REPORTED_IN'
+  | 'SUPERSEDES'
+  | 'MODIFIES_DOC';
+
+export interface SagTypedEntityLinkInput {
+  targetKind: SagTypedEntityTargetKind;
+  targetRefId: string;
+  edgeType: SagTypedEntityEdgeType;
+  weight?: number;
+  occurredAt?: string;
+}
+
+export interface SagKnowledgeUploadMetadata {
+  authorityTier: number;
+  effectiveFrom?: string;
+  scopeTags: string[];
+  typedLinks?: SagTypedEntityLinkInput[];
+}
+
 export interface SagProjectDocumentUploadInput {
   organizationId: string;
   projectId: string;
@@ -54,6 +79,176 @@ export interface SagProjectDocumentUploadInput {
   fileName: string;
   contentType: string;
   bytes: Buffer;
+  authorityTier?: number;
+  effectiveFrom?: string;
+  scopeTags?: string[];
+  typedLinks?: SagTypedEntityLinkInput[];
+}
+
+function normalizeSagScopeTag(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw
+    .normalize('NFC')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^\p{L}\p{N}_.:/-]+/gu, '')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function toSagIsoTimestamp(raw: unknown): string | undefined {
+  if (raw instanceof Date) {
+    if (!Number.isFinite(raw.getTime()) || raw.getUTCFullYear() >= 9999) {
+      return undefined;
+    }
+    return raw.toISOString();
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const parsed = new Date(trimmed);
+    if (!Number.isFinite(parsed.getTime()) || parsed.getUTCFullYear() >= 9999) {
+      return undefined;
+    }
+    return parsed.toISOString();
+  }
+  return undefined;
+}
+
+function toNonEmptyRefString(raw: unknown): string | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (
+    typeof raw === 'object' &&
+    'toHexString' in raw &&
+    typeof (raw as { toHexString?: unknown }).toHexString === 'function'
+  ) {
+    const hex = (raw as { toHexString: () => string }).toHexString().trim();
+    return hex.length > 0 ? hex : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Maps real Continuum MongoDB artifact attributes onto SAG upload metadata & typed links.
+ * Authority direction in SAG: 1 = highest (Chính thức), 4 = lowest (Nháp).
+ */
+export function buildSagKnowledgeUploadMetadata(
+  input:
+    | {
+        kind: 'PROJECT_DOCUMENT';
+        documentType?: unknown;
+        reviewedAt?: unknown;
+        updatedAt?: unknown;
+      }
+    | {
+        kind: 'WORK_REPORT';
+        reportScope?: unknown;
+        frequency?: unknown;
+        periodEnd?: unknown;
+        reviewedAt?: unknown;
+        updatedAt?: unknown;
+        documentIds?: unknown;
+      }
+    | {
+        kind: 'WORK_NOTE';
+        taskId?: unknown;
+        jiraIssueKey?: unknown;
+        approvedAt?: unknown;
+        updatedAt?: unknown;
+      },
+): SagKnowledgeUploadMetadata {
+  const uniqueTags = (candidates: Array<string | undefined>): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const candidate of candidates) {
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      out.push(candidate);
+      if (out.length >= 16) break;
+    }
+    return out;
+  };
+
+  if (input.kind === 'PROJECT_DOCUMENT') {
+    const effectiveFrom =
+      toSagIsoTimestamp(input.reviewedAt) ?? toSagIsoTimestamp(input.updatedAt);
+    return {
+      authorityTier: 2,
+      ...(effectiveFrom ? { effectiveFrom } : {}),
+      scopeTags: uniqueTags([
+        'project_document',
+        normalizeSagScopeTag(input.documentType),
+      ]),
+    };
+  }
+
+  if (input.kind === 'WORK_REPORT') {
+    const effectiveFrom =
+      toSagIsoTimestamp(input.periodEnd) ??
+      toSagIsoTimestamp(input.reviewedAt) ??
+      toSagIsoTimestamp(input.updatedAt);
+    let typedLinks: SagTypedEntityLinkInput[] | undefined;
+    if (Array.isArray(input.documentIds)) {
+      const seenDocIds = new Set<string>();
+      typedLinks = [];
+      for (const rawDocId of input.documentIds) {
+        const docId = toNonEmptyRefString(rawDocId);
+        if (!docId || seenDocIds.has(docId)) continue;
+        const targetRefId = `continuum:project_document:${docId}`;
+        if (targetRefId.length > 128) continue;
+        seenDocIds.add(docId);
+        typedLinks.push({
+          targetKind: 'LOGICAL_SOURCE',
+          targetRefId,
+          edgeType: 'REFERENCES_DOC',
+          weight: 1.0,
+          ...(effectiveFrom ? { occurredAt: effectiveFrom } : {}),
+        });
+        if (typedLinks.length >= 64) break;
+      }
+    }
+    return {
+      authorityTier: 3,
+      ...(effectiveFrom ? { effectiveFrom } : {}),
+      scopeTags: uniqueTags([
+        'work_report',
+        normalizeSagScopeTag(input.reportScope),
+        normalizeSagScopeTag(input.frequency),
+      ]),
+      ...(typedLinks !== undefined ? { typedLinks } : {}),
+    };
+  }
+
+  const effectiveFrom =
+    toSagIsoTimestamp(input.approvedAt) ?? toSagIsoTimestamp(input.updatedAt);
+  const taskRef = toNonEmptyRefString(input.taskId);
+  const typedLinks: SagTypedEntityLinkInput[] | undefined =
+    taskRef && taskRef.length <= 128
+      ? [
+          {
+            targetKind: 'TASK',
+            targetRefId: taskRef,
+            edgeType: 'ATTACHED_TO_TASK',
+            weight: 0.9,
+            ...(effectiveFrom ? { occurredAt: effectiveFrom } : {}),
+          },
+        ]
+      : undefined;
+  return {
+    authorityTier: 4,
+    ...(effectiveFrom ? { effectiveFrom } : {}),
+    scopeTags: uniqueTags([
+      'task_note',
+      normalizeSagScopeTag(input.jiraIssueKey),
+    ]),
+    ...(typedLinks !== undefined ? { typedLinks } : {}),
+  };
 }
 
 export interface SagProjectDocumentUploadReceipt {
@@ -285,11 +480,13 @@ interface LiveProjectDocument {
   organizationId: Types.ObjectId;
   projectId: Types.ObjectId;
   title?: string;
+  documentType?: string;
   status?: string;
   currentVersionNumber?: number;
   latestApprovedVersionNumber?: number;
   createdByUserId?: Types.ObjectId;
   updatedByUserId?: Types.ObjectId;
+  updatedAt?: Date | string;
   knowledgeSync?: Record<string, unknown>;
 }
 
@@ -301,7 +498,9 @@ interface LiveProjectDocumentVersion {
   content?: string;
   status?: string;
   reviewedByUserId?: Types.ObjectId;
+  reviewedAt?: Date | string;
   editedByUserId?: Types.ObjectId;
+  updatedAt?: Date | string;
   file?: {
     key?: string;
     name?: string;
@@ -331,6 +530,30 @@ export class HttpSagKnowledgeSyncTransport implements SagKnowledgeSyncTransport 
     });
     form.append('file', blob, input.fileName);
     form.append('logical_source_id', input.logicalSourceId);
+    if (
+      typeof input.authorityTier === 'number' &&
+      Number.isInteger(input.authorityTier) &&
+      input.authorityTier >= 1 &&
+      input.authorityTier <= 4
+    ) {
+      form.append('authority_tier', String(input.authorityTier));
+    }
+    if (input.effectiveFrom && input.effectiveFrom.trim()) {
+      form.append('effective_from', input.effectiveFrom.trim());
+    }
+    if (Array.isArray(input.scopeTags) && input.scopeTags.length > 0) {
+      form.append('scope_tags', JSON.stringify(input.scopeTags.slice(0, 16)));
+    }
+    if (Array.isArray(input.typedLinks)) {
+      const wireLinks = input.typedLinks.slice(0, 64).map((link) => ({
+        target_kind: link.targetKind,
+        target_ref_id: link.targetRefId,
+        edge_type: link.edgeType,
+        ...(typeof link.weight === 'number' ? { weight: link.weight } : {}),
+        ...(link.occurredAt ? { occurred_at: link.occurredAt } : {}),
+      }));
+      form.append('typed_links', JSON.stringify(wireLinks));
+    }
 
     const headers = this.scopeHeaders(
       serviceToken,
@@ -1200,6 +1423,12 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           liveDoc,
           targetVersionDoc,
         );
+        const sagMeta = buildSagKnowledgeUploadMetadata({
+          kind: 'PROJECT_DOCUMENT',
+          documentType: liveDoc.documentType,
+          reviewedAt: targetVersionDoc.reviewedAt,
+          updatedAt: targetVersionDoc.updatedAt ?? liveDoc.updatedAt,
+        });
         const receipt = await this.transport.uploadProjectDocument({
           organizationId,
           projectId,
@@ -1211,6 +1440,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           fileName,
           contentType,
           bytes,
+          ...sagMeta,
         });
 
         if (
@@ -1503,6 +1733,10 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
     sha256: string;
     sizeBytes: number;
     inlineBytes?: Buffer;
+    authorityTier?: number;
+    effectiveFrom?: string;
+    scopeTags?: string[];
+    typedLinks?: SagTypedEntityLinkInput[];
   }): Promise<SagProjectDocumentUploadReceipt> {
     // E2E-INT-001: Always upload bytes via POST /api/v1/projects/{projectId}/documents/upload
     // (never call SAG's deleted /documents/ingest-object endpoint).
@@ -1523,6 +1757,18 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       fileName: params.fileName,
       contentType: params.contentType,
       bytes,
+      ...(params.authorityTier !== undefined
+        ? { authorityTier: params.authorityTier }
+        : {}),
+      ...(params.effectiveFrom !== undefined
+        ? { effectiveFrom: params.effectiveFrom }
+        : {}),
+      ...(params.scopeTags !== undefined
+        ? { scopeTags: params.scopeTags }
+        : {}),
+      ...(params.typedLinks !== undefined
+        ? { typedLinks: params.typedLinks }
+        : {}),
     });
   }
 
@@ -1725,6 +1971,16 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       );
       const idempotencyKey = `continuum:work_report:${reportId}:v${version}`;
 
+      const sagMeta = buildSagKnowledgeUploadMetadata({
+        kind: 'WORK_REPORT',
+        reportScope: liveReport.reportScope,
+        frequency: liveReport.frequency,
+        periodEnd: liveReport.periodEnd,
+        reviewedAt: liveReport.reviewedAt,
+        updatedAt: liveReport.updatedAt,
+        documentIds: liveReport.documentIds,
+      });
+
       const receipt = await this.ingestArtifactToSag({
         organizationId,
         projectId,
@@ -1739,6 +1995,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         sha256,
         sizeBytes,
         inlineBytes,
+        ...sagMeta,
       });
 
       if (
@@ -2078,6 +2335,14 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       );
       const idempotencyKey = `continuum:work_note:${noteId}:v${version}`;
 
+      const sagMeta = buildSagKnowledgeUploadMetadata({
+        kind: 'WORK_NOTE',
+        taskId: liveNote.taskId,
+        jiraIssueKey: liveNote.jiraIssueKey,
+        approvedAt: reviewObj?.reviewedAt,
+        updatedAt: liveNote.updatedAt,
+      });
+
       const receipt = await this.ingestArtifactToSag({
         organizationId,
         projectId,
@@ -2092,6 +2357,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         sha256,
         sizeBytes,
         inlineBytes,
+        ...sagMeta,
       });
 
       if (

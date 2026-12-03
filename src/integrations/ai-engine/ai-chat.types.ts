@@ -94,12 +94,20 @@ export type AiChatProviderUsageDto = Readonly<{
   totalTokens: number;
 }>;
 
+export type AiChatCognitiveTier =
+  'tier0_instant' | 'tier1_fast_grounded' | 'tier2_deep_ooda';
+
 export type AiChatCompletedEventData = Readonly<{
   messageId: string;
   replyToMessageId?: string;
   regeneratedFromMessageId?: string;
   content: string;
   answerStatus: 'answered' | 'no_answer';
+  partial?: boolean;
+  noAnswerReason?: string;
+  degraded?: boolean;
+  degradedReason?: string;
+  cognitiveTier?: AiChatCognitiveTier;
   citations: readonly AiChatCitationDto[];
   sessionCitations: readonly AiChatSessionCitationDto[];
   retrievalSteps: readonly AiChatRetrievalStepDto[];

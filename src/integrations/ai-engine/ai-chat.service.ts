@@ -824,43 +824,51 @@ export class AiChatService {
               });
             }
           }
-          try {
-            const latestPage = await aiEngine.request<SagMessagePageResponse>({
-              path: `/api/v1/agents/${encodeURIComponent(agentId)}/threads/${encodeURIComponent(threadId)}/messages?limit=5`,
-              method: 'GET',
-              headers: bearerHeaders,
-            });
-            const rawItems = Array.isArray(latestPage.body?.items)
-              ? latestPage.body.items
-              : [];
-            const persisted = rawItems
-              .map(mapSagMessage)
-              .find((msg) => msg?.id === frame.data.messageId);
-            if (persisted) {
-              yield {
-                event: 'completed',
-                data: {
-                  ...frame.data,
-                  ...(persisted.replyToMessageId
-                    ? { replyToMessageId: persisted.replyToMessageId }
-                    : {}),
-                  ...(persisted.regeneratedFromMessageId
-                    ? {
-                        regeneratedFromMessageId:
-                          persisted.regeneratedFromMessageId,
-                      }
-                    : {}),
-                  sessionCitations: persisted.sessionCitations,
-                  retrievalSteps:
-                    persisted.retrievalSteps.length > 0
-                      ? persisted.retrievalSteps
-                      : frame.data.retrievalSteps,
+          const alreadyHydrated =
+            Boolean(frame.data.replyToMessageId) &&
+            (frame.data.retrievalSteps.length > 0 ||
+              frame.data.sessionCitations.length > 0);
+          if (!alreadyHydrated) {
+            try {
+              const latestPage = await aiEngine.request<SagMessagePageResponse>(
+                {
+                  path: `/api/v1/agents/${encodeURIComponent(agentId)}/threads/${encodeURIComponent(threadId)}/messages?limit=5`,
+                  method: 'GET',
+                  headers: bearerHeaders,
                 },
-              };
-              continue;
+              );
+              const rawItems = Array.isArray(latestPage.body?.items)
+                ? latestPage.body.items
+                : [];
+              const persisted = rawItems
+                .map(mapSagMessage)
+                .find((msg) => msg?.id === frame.data.messageId);
+              if (persisted) {
+                yield {
+                  event: 'completed',
+                  data: {
+                    ...frame.data,
+                    ...(persisted.replyToMessageId
+                      ? { replyToMessageId: persisted.replyToMessageId }
+                      : {}),
+                    ...(persisted.regeneratedFromMessageId
+                      ? {
+                          regeneratedFromMessageId:
+                            persisted.regeneratedFromMessageId,
+                        }
+                      : {}),
+                    sessionCitations: persisted.sessionCitations,
+                    retrievalSteps:
+                      persisted.retrievalSteps.length > 0
+                        ? persisted.retrievalSteps
+                        : frame.data.retrievalSteps,
+                  },
+                };
+                continue;
+              }
+            } catch {
+              // Best-effort ECCE hydration; preserve primary completed event if lookup fails.
             }
-          } catch {
-            // Best-effort ECCE hydration; preserve primary completed event if lookup fails.
           }
         }
         yield frame;
