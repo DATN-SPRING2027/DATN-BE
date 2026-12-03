@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   ForbiddenException,
   NotFoundException,
   UnprocessableEntityException,
@@ -326,5 +327,41 @@ describe('HandoverIamScopeService (C04)', () => {
         'token-1234567890123456',
       ),
     ).not.toThrow();
+  });
+
+  it('rejects mismatched x-expected-organization-id with 409 ORGANIZATION_CONTEXT_MISMATCH', async () => {
+    const svc = createDbMock();
+    try {
+      await svc.resolveProjectActorContext({
+        actor: {
+          id: leaderId.toHexString(),
+          email: 'leader@example.com',
+          name: 'Leader',
+          organizationId: orgId.toHexString(),
+          roles: ['MEMBER'],
+        },
+        projectId: projectId.toHexString(),
+        expectedOrganizationId: '651a2b3c4d5e6f7a8b9c0d99',
+      });
+      throw new Error('Expected ConflictException');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConflictException);
+      expect((err as ConflictException).getResponse()).toMatchObject({
+        code: 'ORGANIZATION_CONTEXT_MISMATCH',
+      });
+    }
+
+    const matchingCtx = await svc.resolveProjectActorContext({
+      actor: {
+        id: leaderId.toHexString(),
+        email: 'leader@example.com',
+        name: 'Leader',
+        organizationId: orgId.toHexString(),
+        roles: ['MEMBER'],
+      },
+      projectId: projectId.toHexString(),
+      expectedOrganizationId: orgId.toHexString().toUpperCase(),
+    });
+    expect(matchingCtx.organizationId).toBe(orgId.toHexString());
   });
 });

@@ -378,14 +378,57 @@ export class HandoverTransferService {
 
     const departingId = input.handover.departingUserId.toLowerCase();
     const successorId = successorUserId.toLowerCase();
-    const liveTasks =
+    const [liveTasks, priorCommittedChildren] = await Promise.all([
       taskIds.length > 0
-        ? await this.taskAssignmentService.inspectTasksCurrentState(
+        ? this.taskAssignmentService.inspectTasksCurrentState(
             input.actor.organizationId,
             input.actor.projectId,
             taskIds,
           )
-        : null;
+        : Promise.resolve(null),
+      quick && taskIds.length > 0
+        ? this.repository.operations
+            .find({
+              handoverId: input.handover._id,
+              organizationId: input.handover.organizationId,
+              projectId: input.handover.projectId,
+              kind: 'TASK_TRANSFER_CHILD',
+              state: 'COMMITTED',
+              revisionId: revision._id,
+              assignmentVersion: input.handover.assignmentVersion,
+            })
+            .lean<StoredOperationDoc[]>()
+            .exec()
+        : Promise.resolve([] as StoredOperationDoc[]),
+    ]);
+    // E2E-BE-05 / SEC-AUTH-009: Only allow quick-transfer retry to confirm an
+    // already-assigned task at its current live version when a durable COMMITTED
+    // transfer child receipt for THIS exact revision + epoch + successor proves
+    // that live.version was produced by this handover (unverified external drift
+    // still fails closed with CONFLICT against pinned.expectedVersion).
+    const priorCommittedVersionByTask = new Map<string, number>();
+    for (const child of priorCommittedChildren) {
+      if (
+        child.state !== 'COMMITTED' ||
+        child.taskOutcome?.state !== 'COMMITTED' ||
+        child.successorUserId?.toLowerCase() !== successorId
+      ) {
+        continue;
+      }
+      const childTaskId = child.taskIntent?.taskId?.toHexString().toLowerCase();
+      const committedVer = child.taskOutcome.taskVersion;
+      if (
+        childTaskId &&
+        typeof committedVer === 'number' &&
+        Number.isSafeInteger(committedVer) &&
+        committedVer >= 1
+      ) {
+        const prev = priorCommittedVersionByTask.get(childTaskId) ?? 0;
+        if (committedVer > prev) {
+          priorCommittedVersionByTask.set(childTaskId, committedVer);
+        }
+      }
+    }
     const requestedTasks = taskIds.map((taskId, index) => {
       const pinned = selectedByTaskId.get(taskId.toLowerCase())!;
       const priorOwner = pinned.expectedAssigneeId?.toLowerCase() ?? null;
@@ -399,17 +442,36 @@ export class HandoverTransferService {
         });
       }
       const alreadyAssigned = live?.assigneeId?.toLowerCase() === successorId;
+      const priorCommittedVer = priorCommittedVersionByTask.get(
+        taskId.toLowerCase(),
+      );
+      const verifiedRetryVersion =
+        quick &&
+        alreadyAssigned &&
+        live?.exists &&
+        live.version !== null &&
+        priorCommittedVer !== undefined &&
+        live.version === priorCommittedVer
+          ? live.version
+          : undefined;
       return {
         taskId,
         expectedTaskVersion:
-          legacy?.tasks[index].expectedTaskVersion ?? pinned.expectedVersion,
+          legacy?.tasks[index].expectedTaskVersion ??
+          verifiedRetryVersion ??
+          pinned.expectedVersion,
         expectedAssigneeId: alreadyAssigned ? successorId : priorOwner,
       };
     });
 
     // Phase 1: Durable intent creation inside Handover DB transaction
-    const { parentId, childDocs, nextVersion } =
-      await this.repository.withTransaction(async (session) => {
+    let phase1: {
+      parentId: Types.ObjectId;
+      childDocs: StoredOperationDoc[];
+      nextVersion: number;
+    };
+    try {
+      phase1 = await this.repository.withTransaction(async (session) => {
         const nextVer = input.expectedVersion + 1;
         const upd = await this.repository.handovers.updateOne(
           {
@@ -540,6 +602,44 @@ export class HandoverTransferService {
           nextVersion: nextVer,
         };
       });
+    } catch (err: unknown) {
+      const racedOp = await this.repository.findExistingOperation({
+        organizationId: input.actor.organizationId,
+        projectId: input.actor.projectId,
+        actorUserId: input.actor.userId,
+        namespace,
+        key: input.idempotencyKey,
+      });
+      if (racedOp) {
+        if (racedOp.fingerprint !== fingerprint) {
+          throw new ConflictException({
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            message:
+              'Idempotency-Key was already used with a different payload or version.',
+            details: {},
+          });
+        }
+        if (racedOp.kind === 'TASK_TRANSFER') {
+          const children = await this.repository.operations
+            .find({
+              parentOperationId: racedOp._id,
+              organizationId: input.handover.organizationId,
+              projectId: input.handover.projectId,
+              kind: 'TASK_TRANSFER_CHILD',
+            })
+            .sort({ _id: 1 })
+            .lean<StoredOperationDoc[]>()
+            .exec();
+          return {
+            transfer: this.buildTransferDto(racedOp, children),
+            version: racedOp.receipt?.resourceVersion ?? input.handover.version,
+            replayed: true,
+          };
+        }
+      }
+      throw err;
+    }
+    const { parentId, childDocs, nextVersion } = phase1;
 
     // Phase 2: Dispatch each durable child intent through the owning Task application service
     for (const child of childDocs) {
@@ -848,92 +948,119 @@ export class HandoverTransferService {
     const aggState = aggregateTaskTransferState(taskDtos);
     const storedState = this.mapAggregateToStoredState(aggState);
 
-    const committed = await this.repository.withTransaction(async (session) => {
-      const nextVer = input.expectedVersion + 1;
-      const upd = await this.repository.handovers.updateOne(
-        {
-          _id: input.handover._id,
-          organizationId: input.handover.organizationId,
-          projectId: input.handover.projectId,
-          status: 'OPEN',
-          version: input.expectedVersion,
-        },
-        { $set: { version: nextVer } },
-        { session },
-      );
-      if (upd.matchedCount !== 1) {
-        throw new ConflictException({
-          code: 'VERSION_CONFLICT',
-          message: 'Concurrent handover version update detected.',
-          details: {},
-        });
-      }
-
-      const updParent = await this.repository.operations
-        .findOneAndUpdate(
+    let committed: { parent: StoredOperationDoc; version: number };
+    try {
+      committed = await this.repository.withTransaction(async (session) => {
+        const nextVer = input.expectedVersion + 1;
+        const upd = await this.repository.handovers.updateOne(
           {
-            _id: parent._id,
+            _id: input.handover._id,
             organizationId: input.handover.organizationId,
             projectId: input.handover.projectId,
+            status: 'OPEN',
+            version: input.expectedVersion,
           },
-          {
-            $set: {
-              state: storedState,
-              receipt: {
-                resourceId: input.handover._id,
-                resourceVersion: nextVer,
-                transferId: parent._id,
-                outcome: aggState,
+          { $set: { version: nextVer } },
+          { session },
+        );
+        if (upd.matchedCount !== 1) {
+          throw new ConflictException({
+            code: 'VERSION_CONFLICT',
+            message: 'Concurrent handover version update detected.',
+            details: {},
+          });
+        }
+
+        const updParent = await this.repository.operations
+          .findOneAndUpdate(
+            {
+              _id: parent._id,
+              organizationId: input.handover.organizationId,
+              projectId: input.handover.projectId,
+            },
+            {
+              $set: {
+                state: storedState,
+                receipt: {
+                  resourceId: input.handover._id,
+                  resourceVersion: nextVer,
+                  transferId: parent._id,
+                  outcome: aggState,
+                },
               },
             },
-          },
-          { new: true, session },
-        )
-        .lean<StoredOperationDoc>()
-        .exec();
+            { new: true, session },
+          )
+          .lean<StoredOperationDoc>()
+          .exec();
 
-      await this.repository.createOrClaimCommandOperation(
-        {
-          organizationId: input.actor.organizationId,
-          projectId: input.actor.projectId,
-          handoverId: input.handover._id,
-          actorUserId: input.actor.userId,
-          namespace,
-          key: input.idempotencyKey,
-          fingerprint,
-          expectedVersion: input.expectedVersion,
-          receipt: {
-            resourceId: input.handover._id,
-            resourceVersion: nextVer,
-            transferId: parent._id,
-            outcome: aggState,
+        await this.repository.createOrClaimCommandOperation(
+          {
+            organizationId: input.actor.organizationId,
+            projectId: input.actor.projectId,
+            handoverId: input.handover._id,
+            actorUserId: input.actor.userId,
+            namespace,
+            key: input.idempotencyKey,
+            fingerprint,
+            expectedVersion: input.expectedVersion,
+            receipt: {
+              resourceId: input.handover._id,
+              resourceVersion: nextVer,
+              transferId: parent._id,
+              outcome: aggState,
+            },
           },
-        },
-        session,
-      );
+          session,
+        );
 
-      await this.repository.appendAuditAndOutbox(
-        {
-          organizationId: input.actor.organizationId,
-          projectId: input.actor.projectId,
-          actorUserId: input.actor.userId,
-          action: 'handover.task_transfer.reconciled',
-          targetResource: 'handover_transfer',
-          targetResourceId: parent._id.toHexString(),
-          metadata: {
-            handoverId: input.handover._id.toHexString(),
-            outcome: aggState,
+        await this.repository.appendAuditAndOutbox(
+          {
+            organizationId: input.actor.organizationId,
+            projectId: input.actor.projectId,
+            actorUserId: input.actor.userId,
+            action: 'handover.task_transfer.reconciled',
+            targetResource: 'handover_transfer',
+            targetResourceId: parent._id.toHexString(),
+            metadata: {
+              handoverId: input.handover._id.toHexString(),
+              outcome: aggState,
+            },
           },
-        },
-        null,
-        session,
-      );
+          null,
+          session,
+        );
 
-      return {
-        parent: updParent!,
-        version: nextVer,
-      };
-    });
+        return {
+          parent: updParent!,
+          version: nextVer,
+        };
+      });
+    } catch (err: unknown) {
+      const racedOp = await this.repository.findExistingOperation({
+        organizationId: input.actor.organizationId,
+        projectId: input.actor.projectId,
+        actorUserId: input.actor.userId,
+        namespace,
+        key: input.idempotencyKey,
+      });
+      if (
+        racedOp &&
+        this.repository.assertIdempotencyMatchOrReplay(racedOp, fingerprint) ===
+          'REPLAY_COMMITTED'
+      ) {
+        const transfer = await this.getTransfer({
+          handover: input.handover,
+          transferId: input.transferId,
+        });
+        return {
+          transfer,
+          version: racedOp.receipt?.resourceVersion ?? input.handover.version,
+          replayed: true,
+        };
+      }
+      throw err;
+    }
 
     return {
       transfer: this.buildTransferDto(committed.parent, refreshedChildren),
