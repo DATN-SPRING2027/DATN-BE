@@ -5,6 +5,7 @@ import {
   HttpException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
   ServiceUnavailableException,
@@ -32,6 +33,10 @@ import {
   PlatformRagTraceService,
   type TraceCaptureContext,
 } from './platform-rag-trace.service';
+import {
+  RUN_CAPABILITY_HEADER,
+  RunCapabilityStore,
+} from './run-capability.store';
 import {
   type AiChatFeedbackDto,
   type AiChatFeedbackInputDto,
@@ -83,6 +88,7 @@ const MAX_SAG_SESSION_CACHE_ENTRIES = 500;
 
 @Injectable()
 export class AiChatService {
+  private readonly logger = new Logger(AiChatService.name);
   private readonly sessionCache = new Map<string, CachedSagSession>();
   private readonly inflightSessions = new Map<
     string,
@@ -111,6 +117,7 @@ export class AiChatService {
     @Optional() private readonly tokenUsage?: AiTokenUsageService,
     @Optional() private readonly actorContext?: IamActorContextService,
     @Optional() private readonly ragTraces?: PlatformRagTraceService,
+    @Optional() private readonly runCapabilities?: RunCapabilityStore,
   ) {}
 
   invalidateActorSessions(userId: string): void {
@@ -323,6 +330,10 @@ export class AiChatService {
     agentId: string;
     bearerHeaders: Record<string, string>;
     cacheKey: string;
+    actorId: string;
+    organizationId: string;
+    resolvedProjectId: string;
+    allowedProjectIds: string[];
   }> {
     void options;
     const isAllProjects = this.isAllProjectsScope(projectId);
@@ -389,12 +400,20 @@ export class AiChatService {
       : resolvedProjectId;
     const cacheKey = `${actor.id}:${resolvedOrganizationId}:${cacheScopePart}:${displayName}`;
 
+    const scopedAllowedProjects = allowedProjectIds
+      ? [...allowedProjectIds]
+      : [resolvedProjectId];
+
     const cached = this.sessionCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return {
         agentId: cached.agentId,
         bearerHeaders: cached.bearerHeaders,
         cacheKey,
+        actorId: actor.id,
+        organizationId: resolvedOrganizationId,
+        resolvedProjectId,
+        allowedProjectIds: scopedAllowedProjects,
       };
     }
     this.sessionCache.delete(cacheKey);
@@ -462,6 +481,10 @@ export class AiChatService {
       agentId: resolved.agentId,
       bearerHeaders: resolved.bearerHeaders,
       cacheKey,
+      actorId: actor.id,
+      organizationId: resolvedOrganizationId,
+      resolvedProjectId,
+      allowedProjectIds: scopedAllowedProjects,
     };
   }
 
@@ -673,13 +696,14 @@ export class AiChatService {
     headers: AiChatRequestHeaders,
     projectId: string,
     threadId: string,
-    input: Readonly<{ query: string }>,
+    input: Readonly<{ query: string; disableOperationalCapability?: boolean }>,
     signal?: AbortSignal,
   ): Promise<AsyncGenerator<AiChatSseFrame>> {
-    const { agentId, bearerHeaders, cacheKey } = await this.resolveSagSession(
-      headers,
-      projectId,
-    );
+    const session = await this.resolveSagSession(headers, projectId);
+    const { agentId, bearerHeaders, cacheKey } = session;
+    const capabilityToken = input.disableOperationalCapability
+      ? null
+      : await this.mintRunCapabilityIfEnabled(session, headers, threadId);
     let upstream: Awaited<ReturnType<AiEngineClient['requestStream']>>;
     try {
       upstream = await this.aiEngine.requestStream({
@@ -688,6 +712,9 @@ export class AiChatService {
         headers: {
           ...bearerHeaders,
           'X-Continuum-Rag-Trace': '1',
+          ...(capabilityToken
+            ? { [RUN_CAPABILITY_HEADER]: capabilityToken }
+            : {}),
           ...(headers.requestId
             ? { [REQUEST_ID_HEADER]: headers.requestId }
             : {}),
@@ -700,6 +727,9 @@ export class AiChatService {
         signal,
       });
     } catch (error) {
+      if (capabilityToken) {
+        await this.runCapabilities?.revoke(capabilityToken);
+      }
       if (!signal?.aborted) {
         this.sessionCache.delete(cacheKey);
       }
@@ -724,7 +754,115 @@ export class AiChatService {
       { cacheKey, queryLength: input.query.length },
       captureContext,
     );
-    return this.ragTraces?.capture(enriched, captureContext) ?? enriched;
+    const captured =
+      this.ragTraces?.capture(enriched, captureContext) ?? enriched;
+    return this.withCapabilityRevocation(captured, capabilityToken, signal);
+  }
+
+  private async mintRunCapabilityIfEnabled(
+    session: {
+      actorId: string;
+      organizationId: string;
+      resolvedProjectId: string;
+      allowedProjectIds: string[];
+    },
+    headers: AiChatRequestHeaders,
+    threadId: string,
+  ): Promise<string | null> {
+    if (!this.runCapabilities || !this.runCapabilities.isEnabled()) {
+      return null;
+    }
+    try {
+      const minted = await this.runCapabilities.mint({
+        actorId: session.actorId,
+        organizationId: session.organizationId,
+        projectId: session.resolvedProjectId,
+        allowedProjectIds: session.allowedProjectIds,
+        threadId,
+        authorizationHeader: headers.authorization,
+        cookieHeader: headers.cookie,
+      });
+      return minted.capability;
+    } catch (error) {
+      // Do not silently swallow: log explicitly so operational degradation is observable
+      // while allowing SAG to serve knowledge chat with explicit degraded=true notice.
+      this.logger.warn(
+        `Failed to mint operational run capability: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return null;
+    }
+  }
+
+  private withCapabilityRevocation(
+    source: AsyncGenerator<AiChatSseFrame>,
+    capabilityToken: string | null,
+    signal?: AbortSignal,
+  ): AsyncGenerator<AiChatSseFrame> {
+    if (!capabilityToken || !this.runCapabilities) {
+      return source;
+    }
+    const store = this.runCapabilities;
+    const token = capabilityToken;
+    let revoked = false;
+    const revokeOnce = async (): Promise<void> => {
+      if (revoked) return;
+      revoked = true;
+      await store.revoke(token);
+    };
+
+    const onAbort = () => {
+      void revokeOnce();
+    };
+    if (signal?.aborted) {
+      void revokeOnce();
+    } else {
+      signal?.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = async (): Promise<void> => {
+      signal?.removeEventListener('abort', onAbort);
+      await revokeOnce();
+    };
+
+    // Wrap the AsyncGenerator protocol directly so .return()/.throw() on an
+    // unstarted (suspendedStart) generator STILL revokes the capability!
+    const wrapped: AsyncGenerator<AiChatSseFrame> = {
+      async next(...args) {
+        try {
+          const res = await source.next(...args);
+          if (res.done) {
+            await cleanup();
+          }
+          return res;
+        } catch (err) {
+          await cleanup();
+          throw err;
+        }
+      },
+      async return(value) {
+        try {
+          return await source.return(value);
+        } finally {
+          await cleanup();
+        }
+      },
+      async throw(err) {
+        try {
+          return await source.throw(err);
+        } finally {
+          await cleanup();
+        }
+      },
+      [Symbol.asyncIterator]() {
+        return wrapped;
+      },
+      async [Symbol.asyncDispose]() {
+        await cleanup();
+      },
+    };
+    return wrapped;
   }
 
   private enrichSagSseStream(
@@ -1103,10 +1241,14 @@ export class AiChatService {
     messageId: string,
     signal?: AbortSignal,
   ): Promise<AsyncGenerator<AiChatSseFrame>> {
-    const { agentId, bearerHeaders, cacheKey } = await this.resolveSagSession(
+    const session = await this.resolveSagSession(headers, projectId, {
+      requireActiveProject: true,
+    });
+    const { agentId, bearerHeaders, cacheKey } = session;
+    const capabilityToken = await this.mintRunCapabilityIfEnabled(
+      session,
       headers,
-      projectId,
-      { requireActiveProject: true },
+      threadId,
     );
     let upstream: Awaited<ReturnType<AiEngineClient['requestStream']>>;
     try {
@@ -1116,6 +1258,9 @@ export class AiChatService {
         headers: {
           ...bearerHeaders,
           'X-Continuum-Rag-Trace': '1',
+          ...(capabilityToken
+            ? { [RUN_CAPABILITY_HEADER]: capabilityToken }
+            : {}),
           ...(headers.requestId
             ? { [REQUEST_ID_HEADER]: headers.requestId }
             : {}),
@@ -1124,6 +1269,9 @@ export class AiChatService {
         signal,
       });
     } catch (error) {
+      if (capabilityToken) {
+        await this.runCapabilities?.revoke(capabilityToken);
+      }
       if (!signal?.aborted) {
         this.sessionCache.delete(cacheKey);
       }
@@ -1147,7 +1295,9 @@ export class AiChatService {
       { cacheKey },
       captureContext,
     );
-    return this.ragTraces?.capture(enriched, captureContext) ?? enriched;
+    const captured =
+      this.ragTraces?.capture(enriched, captureContext) ?? enriched;
+    return this.withCapabilityRevocation(captured, capabilityToken, signal);
   }
 
   async listPlatformFeedback(
@@ -1838,7 +1988,7 @@ export class AiChatService {
         headers,
         input.projectId,
         threadId,
-        { query: trimmedQuery },
+        { query: trimmedQuery, disableOperationalCapability: true },
         signal,
       );
 

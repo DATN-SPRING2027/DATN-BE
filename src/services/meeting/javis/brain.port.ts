@@ -1,21 +1,74 @@
 /** Kept provider-independent: the meeting transport never imports an AI provider. */
+export interface JavisRosterEntry {
+  actorId: string;
+  name: string;
+  role?: string;
+}
+
+export interface JavisRollingUtterance {
+  seq: number;
+  actorId: string;
+  speakerName: string;
+  timestampIso: string;
+  text: string;
+}
+
+export interface JavisPendingProposal {
+  proposalId: string;
+  actorId: string;
+  summary: string;
+}
+
 export interface JavisTextRequest {
   requestId: string;
   meetingId: string;
   actorId: string;
   scope: 'ROOM' | 'PRIVATE';
   text: string;
+  projectId?: string;
+  organizationId?: string;
+  speakerName?: string;
+  channelProfile?: 'meeting_voice' | 'meeting_private_text';
+  roster?: JavisRosterEntry[];
+  rollingContext?: JavisRollingUtterance[];
+  pendingProposal?: JavisPendingProposal | null;
 }
 
 export interface JavisAudioInput {
   participantIdentity: string;
+  participantName?: string;
   receivedAt: number;
   pcm: Int16Array;
   sampleRate: number;
   channels: number;
 }
 
-export type JavisTextEvent = { type: 'delta'; text: string } | { type: 'done' };
+export interface JavisCommandDataInput {
+  participantIdentity: string;
+  participantName?: string;
+  payload: Record<string, unknown>;
+}
+
+export type JavisTextEvent =
+  | {
+      type: 'status';
+      state: 'thinking' | 'tool_started' | 'verifying';
+      toolName?: string;
+    }
+  | { type: 'delta'; text: string }
+  | {
+      type: 'proposal';
+      proposalId: string;
+      actorId: string;
+      summary: string;
+      expiresAt: string;
+    }
+  | {
+      type: 'done';
+      fullText?: string;
+      citations?: Record<string, unknown>[];
+      degraded?: boolean;
+    };
 
 export interface JavisBrainPort {
   readonly connected: boolean;
@@ -25,6 +78,20 @@ export interface JavisBrainPort {
   ): AsyncIterable<JavisTextEvent>;
   /** Consume synchronously or copy only into a bounded processor-owned buffer. */
   receiveAudio(input: JavisAudioInput): void;
+  receiveDataCommand?(input: JavisCommandDataInput): void;
+  removeParticipant?(participantIdentity: string): void;
+  attachSessionTransport?(transport: {
+    sessionId: string;
+    speakFrames: (
+      frames: AsyncIterable<Int16Array>,
+      signal: AbortSignal,
+    ) => Promise<void>;
+    stopSpeaking: () => void;
+    publishVoiceData: (
+      payload: Record<string, unknown>,
+      destinationIdentities?: string[],
+    ) => Promise<void>;
+  }): void;
   close(): Promise<void>;
 }
 

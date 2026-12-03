@@ -77,6 +77,12 @@ export interface EnvironmentVariables {
   PROJECT_HARD_DELETE_ENABLED?: boolean;
   SAG_API_BASE_URL?: string;
   SAG_BFF_SERVICE_TOKEN?: string;
+  OPERATIONAL_IPC_ENABLED?: boolean;
+  OPERATIONAL_IPC_TRANSPORT?: 'uds' | 'tcp_loopback';
+  OPERATIONAL_IPC_SOCKET?: string;
+  OPERATIONAL_IPC_HOST?: string;
+  OPERATIONAL_IPC_PORT?: number;
+  OPERATIONAL_CAPABILITY_ENC_SECRET?: string;
   CONTINUUM_WEB_BASE_URL?: string;
   SAG_WEB_BASE_URL?: string;
   SWAGGER_ENABLED: boolean;
@@ -364,6 +370,23 @@ const environmentSchema = Joi.object<EnvironmentVariables>({
     .allow('')
     .optional(),
   SAG_BFF_SERVICE_TOKEN: Joi.string().trim().min(32).allow('').optional(),
+  OPERATIONAL_IPC_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  OPERATIONAL_IPC_TRANSPORT: Joi.string()
+    .valid('uds', 'tcp_loopback')
+    .default('uds'),
+  OPERATIONAL_IPC_SOCKET: Joi.string()
+    .trim()
+    .default('/run/continuum/ops.sock'),
+  OPERATIONAL_IPC_HOST: Joi.string().trim().default('127.0.0.1'),
+  OPERATIONAL_IPC_PORT: Joi.number().integer().min(1).max(65535).default(18940),
+  OPERATIONAL_CAPABILITY_ENC_SECRET: Joi.string()
+    .trim()
+    .min(16)
+    .allow('')
+    .optional(),
   CONTINUUM_WEB_BASE_URL: Joi.string()
     .trim()
     .uri({ scheme: ['http', 'https'] })

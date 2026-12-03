@@ -145,6 +145,7 @@ export class MeetingMedia {
     meetingId: string,
     roomName: string,
     sessionId: string,
+    hostActorId?: string,
   ): Promise<void> {
     this.config.assertWorker();
     const token = await this.token(roomName, JAVIS_IDENTITY, 'Javis', true);
@@ -153,6 +154,7 @@ export class MeetingMedia {
       roomName,
       token,
       serverUrl: this.config.serverUrl,
+      ...(hostActorId ? { hostActorId } : {}),
     });
   }
   async stopJavis(meetingId: string): Promise<void> {
