@@ -54,6 +54,50 @@ export class IamActorContextService {
     return this.connection.db;
   }
 
+  /** Revalidates a media participant without trusting a browser's saved session context. */
+  async isActiveMeetingMember(
+    userId: string,
+    organizationId: string,
+    projectId: string,
+  ): Promise<boolean> {
+    if (
+      ![userId, organizationId, projectId].every((id) => OBJECT_ID_RE.test(id))
+    )
+      return false;
+    const db = this.db();
+    const user = new Types.ObjectId(userId);
+    const organization = new Types.ObjectId(organizationId);
+    const project = new Types.ObjectId(projectId);
+    const [account, orgMembership, projectMembership, projectRow] =
+      await Promise.all([
+        db
+          .collection('users')
+          .findOne({ _id: user, status: 'ACTIVE' }, { projection: { _id: 1 } }),
+        db
+          .collection('organization_memberships')
+          .findOne(
+            { userId: user, organizationId: organization, status: 'ACTIVE' },
+            { projection: { _id: 1 } },
+          ),
+        db.collection('project_memberships').findOne(
+          {
+            userId: user,
+            organizationId: organization,
+            projectId: project,
+            status: 'ACTIVE',
+          },
+          { projection: { _id: 1 } },
+        ),
+        db
+          .collection('projects')
+          .findOne(
+            { _id: project, organizationId: organization, status: 'ACTIVE' },
+            { projection: { _id: 1 } },
+          ),
+      ]);
+    return Boolean(account && orgMembership && projectMembership && projectRow);
+  }
+
   async resolveProjectActorContext(input: {
     authorization?: string;
     cookie?: string;

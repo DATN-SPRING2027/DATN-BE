@@ -15,6 +15,7 @@ import helmet from 'helmet';
 import { requestIdMiddleware } from './common/http/request-id.middleware';
 import { mcpKeyRestMutationGuardMiddleware } from './common/http/mcp-key-rest-guard.middleware';
 import { StructuredExceptionFilter } from './common/http/structured-exception.filter';
+import { meetingWebhookBodyParser } from './services/meeting/meeting-webhook.middleware';
 
 const httpAccessLogger = new Logger('HttpAccess');
 
@@ -141,6 +142,7 @@ export function configureApplication(
   app.use(requestIdMiddleware);
   app.use(httpAccessLogMiddleware);
   app.use(mcpKeyRestMutationGuardMiddleware);
+  app.use(meetingWebhookBodyParser);
   app.use(mcpBodyParserMiddleware);
   app.use(
     helmet({
