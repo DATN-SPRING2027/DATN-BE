@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { RuntimeConfigModule } from './config/runtime-config.module';
 import { HealthModule } from './health/health.module';
 import { AiEngineModule } from './integrations/ai-engine/ai-engine.module';
+import { OperationalIpcModule } from './integrations/ai-engine/ipc/operational-ipc.module';
 import { CaptureModule } from './services/capture/capture.module';
 import { ChatModule } from './services/chat/chat.module';
 import { HandoverModule } from './services/handover/handover.module';
@@ -28,6 +29,7 @@ import { McpModule } from './mcp/mcp.module';
     TaskWorkspaceModule,
     AiEngineModule,
     McpModule,
+    OperationalIpcModule,
   ],
 })
 export class AppModule {}
