@@ -2471,10 +2471,22 @@ export class McpToolsService {
                 typeof item.projectId === 'string' &&
                 allowedSet.has(item.projectId.toLowerCase()),
             );
-            const unreadCount =
-              filteredItems.length !== res.items.length
-                ? filteredItems.filter((item) => !item.readAt).length
-                : res.unreadCount;
+            let unreadCount = res.unreadCount;
+            if (filteredItems.length !== res.items.length) {
+              if (res.nextCursor !== null) {
+                const scopedUnread =
+                  await this.notificationService.getUnreadCount(
+                    ctx.actor.id,
+                    ctx.actor.organizationId,
+                    allowedProjects,
+                  );
+                unreadCount = scopedUnread.count;
+              } else {
+                unreadCount = filteredItems.filter(
+                  (item) => !item.readAt,
+                ).length;
+              }
+            }
             return {
               ...res,
               items: filteredItems,

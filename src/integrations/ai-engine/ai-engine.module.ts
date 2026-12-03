@@ -13,6 +13,7 @@ import { AiTokenUsageController } from './ai-token-usage.controller';
 import { AiTokenUsageService } from './ai-token-usage.service';
 import { PlatformRagTraceController } from './platform-rag-trace.controller';
 import { PlatformRagTraceService } from './platform-rag-trace.service';
+import { RunCapabilityStore } from './run-capability.store';
 
 @Module({
   imports: [IamModule, CaptureModule],
@@ -30,7 +31,13 @@ import { PlatformRagTraceService } from './platform-rag-trace.service';
     AiChatService,
     AiTokenUsageService,
     PlatformRagTraceService,
+    RunCapabilityStore,
   ],
-  exports: [AI_ENGINE_CLIENT, AiChatService, AiTokenUsageService],
+  exports: [
+    AI_ENGINE_CLIENT,
+    AiChatService,
+    AiTokenUsageService,
+    RunCapabilityStore,
+  ],
 })
 export class AiEngineModule {}

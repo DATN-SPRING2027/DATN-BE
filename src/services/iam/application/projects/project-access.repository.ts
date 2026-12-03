@@ -53,6 +53,7 @@ export interface ProjectMembershipListQuery {
   page: number;
   pageSize: number;
   status?: ProjectMembershipRecord['status'];
+  search?: string;
 }
 
 export interface ProjectAccessRepository {

@@ -2083,6 +2083,8 @@ export class TaskWorkspaceRepository implements OnModuleInit {
       byStatus: Array<{ _id: string; n: number }>;
       byPriorityType: Array<{ _id: { p: string; t: string }; n: number }>;
       byAssignee: Array<{ _id: Types.ObjectId | null; n: number }>;
+      openByAssignee: Array<{ _id: Types.ObjectId | null; n: number }>;
+      unassignedOpen: Array<{ n: number }>;
       overdue: Array<{ n: number }>;
       dueNext7Days: Array<{ n: number }>;
       completedLast7Days: Array<{ n: number }>;
@@ -2106,6 +2108,21 @@ export class TaskWorkspaceRepository implements OnModuleInit {
               { $group: { _id: '$assigneeId', n: { $sum: 1 } } },
               { $sort: { n: -1, _id: 1 } },
               { $limit: 50 },
+            ],
+            openByAssignee: [
+              { $match: { status: { $in: openStatuses } } },
+              { $group: { _id: '$assigneeId', n: { $sum: 1 } } },
+              { $sort: { n: -1, _id: 1 } },
+              { $limit: 50 },
+            ],
+            unassignedOpen: [
+              {
+                $match: {
+                  status: { $in: openStatuses },
+                  assigneeId: null,
+                },
+              },
+              { $count: 'n' },
             ],
             overdue: [
               {
@@ -2150,6 +2167,8 @@ export class TaskWorkspaceRepository implements OnModuleInit {
     const byStatusRows = facet?.byStatus ?? [];
     const byPriorityTypeRows = facet?.byPriorityType ?? [];
     const byAssigneeRows = facet?.byAssignee ?? [];
+    const openByAssigneeRows = facet?.openByAssignee ?? [];
+    const unassignedOpen = facet?.unassignedOpen[0]?.n ?? 0;
     const overdue = facet?.overdue[0]?.n ?? 0;
     const dueNext7Days = facet?.dueNext7Days[0]?.n ?? 0;
     const completedLast7Days = facet?.completedLast7Days[0]?.n ?? 0;
@@ -2184,6 +2203,10 @@ export class TaskWorkspaceRepository implements OnModuleInit {
       key: row._id ? row._id.toHexString() : null,
       count: row.n,
     }));
+    const openByAssignee = openByAssigneeRows.map((row) => ({
+      key: row._id ? row._id.toHexString() : null,
+      count: row.n,
+    }));
 
     return {
       asOf: asOf.toISOString(),
@@ -2192,6 +2215,8 @@ export class TaskWorkspaceRepository implements OnModuleInit {
       byPriority,
       byType,
       byAssignee,
+      openByAssignee,
+      unassignedOpen,
       overdue,
       dueNext7Days,
       completedLast7Days,
