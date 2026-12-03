@@ -15,6 +15,7 @@ import { HandoverTransferService } from './handover-transfer.service';
 import { HandoverWorkflowService } from './handover-workflow.service';
 import { validateSubmitEvidence } from './handover.validation';
 import type {
+  StoredAcceptanceDoc,
   StoredFollowUpDoc,
   StoredHandoverDoc,
   StoredJobDoc,
@@ -2561,6 +2562,499 @@ describe('Handover Security & Performance Audit Regressions', () => {
       expect(followUpRes.body.data.every((d) => d.progress === undefined)).toBe(
         true,
       );
+    });
+  });
+
+  describe('Workspace Readiness & A-B Clarification Loop (Wave 1 P1)', () => {
+    it('shows pinned pre-transfer tasks with priority/note coverage to Successor B, hides third-party tasks (SEC-AUTH-010), and returns readinessSummary + source isCurrent', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const revObj = oid();
+      const item1Id = oid();
+      const item2Id = oid();
+      const pinnedTaskId = oid();
+      const thirdPartyTaskId = oid();
+      const docCurrentId = oid();
+      const docDriftedId = oid();
+      const leaderId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const successorId = oid().toHexString();
+      const thirdPartyId = oid().toHexString();
+
+      const handoverDoc: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: successorId,
+        title: 'Database Workspace Handover',
+        targetCompletionDate: new Date('2026-12-20T00:00:00.000Z'),
+        status: 'OPEN',
+        version: 2,
+        draftVersion: 1,
+        assignmentVersion: 1,
+        publishedRevisionId: revObj,
+        selectedSources: [],
+        selectedTasks: [],
+        createdBy: leaderId,
+        createdAt: new Date('2026-12-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-12-01T00:00:00.000Z'),
+      };
+      const depCurrent = {
+        kind: 'PROJECT_DOCUMENT' as const,
+        id: docCurrentId.toHexString(),
+        version: '1',
+      };
+      const depDrifted = {
+        kind: 'PROJECT_DOCUMENT' as const,
+        id: docDriftedId.toHexString(),
+        version: '1',
+      };
+      const revDoc: StoredRevisionDoc = {
+        _id: revObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        handoverId: handoverObj,
+        number: 1,
+        successorUserId: successorId,
+        assignmentVersion: 1,
+        publishedBy: leaderId,
+        publishedAt: new Date('2026-12-01T01:00:00.000Z'),
+        draftVersion: 1,
+        gaps: [],
+        sourceFingerprint: 'src-fp-1',
+        reviewNote: 'Reviewed',
+        createdAt: new Date('2026-12-01T01:00:00.000Z'),
+        selectedTasks: [
+          {
+            taskId: pinnedTaskId,
+            expectedVersion: 1,
+            expectedAssigneeId: departingId,
+          },
+          {
+            taskId: thirdPartyTaskId,
+            expectedVersion: 1,
+            expectedAssigneeId: departingId,
+          },
+        ],
+        selectedSources: [depCurrent, depDrifted],
+        items: [
+          {
+            itemId: item1Id,
+            contentVersion: 1,
+            title: 'Architecture Guide',
+            body: 'Body 1',
+            isRequired: true,
+            evidenceRequired: false,
+            requirement: 'Understand',
+            sources: [depCurrent],
+            citations: [],
+            dependencyFingerprint: 'fp-1',
+          },
+          {
+            itemId: item2Id,
+            contentVersion: 1,
+            title: 'Migration Runbook',
+            body: 'Body 2',
+            isRequired: false,
+            evidenceRequired: false,
+            requirement: 'Review',
+            sources: [depDrifted],
+            citations: [],
+            dependencyFingerprint: 'fp-2',
+          },
+        ],
+        reviews: [
+          {
+            itemId: item1Id,
+            contentVersion: 1,
+            decision: 'CONTENT_APPROVED',
+            impact: 'UNCHANGED',
+            reason: 'Approved',
+          },
+          {
+            itemId: item2Id,
+            contentVersion: 1,
+            decision: 'CONTENT_APPROVED',
+            impact: 'UNCHANGED',
+            reason: 'Approved',
+          },
+        ],
+      };
+
+      const clarifyAcceptance: StoredAcceptanceDoc = {
+        _id: oid(),
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        handoverId: handoverObj,
+        revisionId: revObj,
+        successorUserId: successorId,
+        assignmentVersion: 1,
+        kind: 'ITEM',
+        itemId: item2Id,
+        contentVersion: 1,
+        dependencyFingerprint: 'fp-2',
+        decision: 'NEEDS_CLARIFICATION',
+        note: 'Need rollback threshold details.',
+        commandId: oid(),
+        sequence: 1,
+        occurredAt: new Date('2026-12-02T00:00:00.000Z'),
+        createdAt: new Date('2026-12-02T00:00:00.000Z'),
+      };
+      // An isRequired: true clarification follow-up on optional item2 MUST NOT count as accepted optional exception.
+      const clarificationFollowUp: StoredFollowUpDoc = {
+        _id: oid(),
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        handoverId: handoverObj,
+        revisionId: revObj,
+        itemId: item2Id,
+        kind: 'KNOWLEDGE_GAP',
+        isRequired: true,
+        ownerUserId: departingId,
+        reason: 'Need rollback threshold details.',
+        dueAt: new Date('2026-12-20T00:00:00.000Z'),
+        status: 'OPEN',
+        version: 1,
+        createdBy: successorId,
+        resolvedAt: null,
+        createdAt: new Date('2026-12-02T00:00:00.000Z'),
+        updatedAt: new Date('2026-12-02T00:00:00.000Z'),
+      };
+
+      const sourceMap = new Map([
+        [
+          `${depCurrent.kind}:${depCurrent.id}:${depCurrent.version}`,
+          {
+            ...depCurrent,
+            eligible: true,
+            readable: true,
+            isCurrent: true,
+            title: 'Architecture Doc',
+            excerpts: [],
+          },
+        ],
+        [
+          `${depDrifted.kind}:${depDrifted.id}:${depDrifted.version}`,
+          {
+            ...depDrifted,
+            eligible: true,
+            readable: true,
+            isCurrent: false,
+            title: 'Migration Doc',
+            excerpts: [],
+          },
+        ],
+      ]);
+
+      const inspectTasksCurrentState = jest.fn().mockResolvedValue(
+        new Map([
+          [
+            pinnedTaskId.toHexString(),
+            {
+              exists: true,
+              status: 'BLOCKED',
+              version: 1,
+              key: 'DB-99',
+              title: 'Verify migration locks',
+              priority: 'HIGH',
+              dueDate: '2026-12-15T00:00:00.000Z',
+              assigneeId: departingId,
+            },
+          ],
+          [
+            thirdPartyTaskId.toHexString(),
+            {
+              exists: true,
+              status: 'IN_PROGRESS',
+              version: 2,
+              key: 'DB-100',
+              title: 'Secret Third-Party Task',
+              priority: 'URGENT',
+              dueDate: null,
+              assigneeId: thirdPartyId,
+            },
+          ],
+        ]),
+      );
+
+      const repo = {
+        handovers: { findOne: jest.fn(() => makeQuery(handoverDoc)) },
+        revisions: { findOne: jest.fn(() => makeQuery(revDoc)) },
+        acceptances: { find: jest.fn(() => makeQuery([clarifyAcceptance])) },
+        evidences: { find: jest.fn(() => makeQuery([])) },
+        evidenceReviews: { find: jest.fn(() => makeQuery([])) },
+        followUps: {
+          countDocuments: jest.fn().mockResolvedValue(0),
+          find: jest.fn(() => makeQuery([clarificationFollowUp])),
+        },
+        operations: { find: jest.fn(() => makeQuery([])) },
+      };
+
+      const successorActor: HandoverProjectActorContext = {
+        userId: successorId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        userName: 'Successor B',
+        projectVisibility: 'PRIVATE',
+        isProjectMember: true,
+        isProjectLeader: false,
+        canAdministerCoordinator: false,
+      };
+      const iamScope = {
+        authenticateActor: jest.fn().mockResolvedValue({
+          userId: successorId,
+          organizationId: orgObj.toHexString(),
+          userName: 'Successor B',
+        }),
+        assertValidCsrf: jest.fn(),
+        resolveProjectActorContext: jest.fn().mockResolvedValue(successorActor),
+        resolveActiveProjectMemberScope: jest.fn().mockResolvedValue({
+          isProjectMember: true,
+          isProjectLeader: false,
+        }),
+      };
+      const sourcesService = {
+        evaluateSourceRefsMapForViewers: jest
+          .fn()
+          .mockResolvedValue([sourceMap, sourceMap, sourceMap]),
+        evaluateSourceRefsMap: jest.fn(),
+        countConfirmedNotesByTaskIds: jest
+          .fn()
+          .mockResolvedValue(new Map([[pinnedTaskId.toHexString(), 2]])),
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        sourcesService as never,
+        { inspectTasksCurrentState } as never,
+        {} as never,
+        {
+          verifiedTaskDispositions: jest.fn().mockResolvedValue(new Map()),
+        } as never,
+      );
+
+      const res = await workflow.getHandover(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        {},
+      );
+      expect(res.body.participantView?.role).toBe('SUCCESSOR');
+      expect(res.body.participantView?.tasks).toEqual([
+        expect.objectContaining({
+          id: pinnedTaskId.toHexString(),
+          key: 'DB-99',
+          status: 'BLOCKED',
+          priority: 'HIGH',
+          disposition: 'DEPARTING',
+          hasNote: true,
+          noteCount: 2,
+          canAddNote: false,
+        }),
+      ]);
+      expect(JSON.stringify(res.body)).not.toContain('Secret Third-Party Task');
+      expect(res.body.participantView?.sources).toEqual([
+        expect.objectContaining({ id: depCurrent.id, isCurrent: true }),
+        expect.objectContaining({ id: depDrifted.id, isCurrent: false }),
+      ]);
+      expect(res.body.readinessSummary).toEqual({
+        selectedTaskCount: 2,
+        tasksWithNotesCount: 1,
+        verifiedTaskCount: 0,
+        totalItemCount: 2,
+        understoodItemCount: 0,
+        clarificationItemCount: 1,
+        pendingItemCount: 1,
+        openFollowUpCount: 1,
+        driftedSourceCount: 1,
+        revokedSourceCount: 0,
+      });
+      const item2 = res.body.publishedRevision?.items.find(
+        (it) => it.itemId === item2Id.toHexString(),
+      );
+      expect(item2).toMatchObject({
+        access: 'AVAILABLE',
+        acknowledgement: 'NEEDS_CLARIFICATION',
+        acknowledgementNote: 'Need rollback threshold details.',
+        optionalExceptionAccepted: false,
+      });
+      expect(inspectTasksCurrentState).toHaveBeenCalledTimes(1);
+    });
+
+    it('routes NEEDS_CLARIFICATION acknowledgement to an OPEN isRequired=true follow-up owned by active Departing A (or Leader D when A is inactive)', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const revObj = oid();
+      const itemId = oid();
+      const leaderId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const successorId = oid().toHexString();
+
+      const runCase = async (departingActive: boolean) => {
+        const createdFollowUps: Array<Record<string, unknown>> = [];
+        const handoverDoc: StoredHandoverDoc = {
+          _id: handoverObj,
+          schemaVersion: 2,
+          organizationId: orgObj,
+          projectId: projObj,
+          departingUserId: departingId,
+          assignedLeaderId: leaderId,
+          successorUserId: successorId,
+          title: 'Clarify Flow',
+          targetCompletionDate: new Date(Date.now() + 5 * 86400_000),
+          status: 'OPEN',
+          version: 2,
+          draftVersion: 1,
+          assignmentVersion: 1,
+          publishedRevisionId: revObj,
+          selectedSources: [],
+          selectedTasks: [],
+          createdBy: leaderId,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+        const revDoc: StoredRevisionDoc = {
+          _id: revObj,
+          schemaVersion: 2,
+          organizationId: orgObj,
+          projectId: projObj,
+          handoverId: handoverObj,
+          number: 1,
+          successorUserId: successorId,
+          assignmentVersion: 1,
+          publishedBy: leaderId,
+          publishedAt: new Date(),
+          draftVersion: 1,
+          gaps: [],
+          sourceFingerprint: 'src-fp-2',
+          reviewNote: 'Reviewed',
+          createdAt: new Date(),
+          selectedTasks: [],
+          selectedSources: [],
+          items: [
+            {
+              itemId,
+              contentVersion: 1,
+              title: 'Runbook Item',
+              body: 'Details',
+              isRequired: true,
+              evidenceRequired: false,
+              requirement: 'Understand',
+              sources: [],
+              citations: [],
+              dependencyFingerprint: 'fp-1',
+            },
+          ],
+          reviews: [
+            {
+              itemId,
+              contentVersion: 1,
+              decision: 'CONTENT_APPROVED',
+              impact: 'UNCHANGED',
+              reason: 'Approved',
+            },
+          ],
+        };
+        const repo = {
+          findExistingOperation: jest.fn().mockResolvedValue(null),
+          assertIdempotencyMatchOrReplay: jest.fn().mockReturnValue('NEW'),
+          nextSequence: jest.fn().mockResolvedValue(1),
+          createOrClaimCommandOperation: jest.fn().mockResolvedValue(undefined),
+          appendAuditAndOutbox: jest.fn().mockResolvedValue(undefined),
+          withTransaction: async <T>(fn: (s: null) => Promise<T>) => fn(null),
+          handovers: {
+            findOne: jest.fn(() => makeQuery(handoverDoc)),
+            updateOne: jest.fn().mockResolvedValue({ matchedCount: 1 }),
+          },
+          revisions: { findOne: jest.fn(() => makeQuery(revDoc)) },
+          acceptances: { create: jest.fn().mockResolvedValue([]) },
+          followUps: {
+            findOne: jest.fn(() => makeQuery(null)),
+            create: jest.fn((docs: Array<Record<string, unknown>>) => {
+              createdFollowUps.push(...docs);
+              return Promise.resolve(docs);
+            }),
+          },
+          operations: { find: jest.fn(() => makeQuery([])) },
+        };
+        const actor: HandoverProjectActorContext = {
+          userId: successorId,
+          organizationId: orgObj.toHexString(),
+          projectId: projObj.toHexString(),
+          userName: 'Successor B',
+          projectVisibility: 'PRIVATE',
+          isProjectMember: true,
+          isProjectLeader: false,
+          canAdministerCoordinator: false,
+        };
+        const iamScope = {
+          authenticateActor: jest.fn().mockResolvedValue({
+            userId: successorId,
+            organizationId: orgObj.toHexString(),
+            userName: 'Successor B',
+          }),
+          assertValidCsrf: jest.fn(),
+          resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
+          resolveActiveProjectMemberScope: jest.fn().mockResolvedValue({
+            isProjectMember: departingActive,
+            isProjectLeader: false,
+          }),
+        };
+        const workflow = new HandoverWorkflowService(
+          repo as never,
+          iamScope as never,
+          {
+            evaluateSourceRefsMap: jest.fn().mockResolvedValue(new Map()),
+          } as never,
+          {} as never,
+          {} as never,
+          {} as never,
+        );
+        await workflow.acknowledgeHandoverItem(
+          projObj.toHexString(),
+          handoverObj.toHexString(),
+          itemId.toHexString(),
+          {
+            revisionId: revObj.toHexString(),
+            contentVersion: 1,
+            assignmentVersion: 1,
+            decision: 'NEEDS_CLARIFICATION',
+            note: 'Where is the failover script stored?',
+          },
+          {
+            ifMatch: `"handover:${handoverObj.toHexString()}:2"`,
+            idempotencyKey: randomUUID(),
+            authorization: 'Bearer token',
+          },
+        );
+        return createdFollowUps;
+      };
+
+      const activeCase = await runCase(true);
+      expect(activeCase).toHaveLength(1);
+      expect(activeCase[0]).toMatchObject({
+        isRequired: true,
+        ownerUserId: departingId,
+        createdBy: successorId,
+        reason: 'Where is the failover script stored?',
+        status: 'OPEN',
+      });
+
+      const inactiveCase = await runCase(false);
+      expect(inactiveCase).toHaveLength(1);
+      expect(inactiveCase[0]).toMatchObject({
+        isRequired: true,
+        ownerUserId: leaderId,
+        status: 'OPEN',
+      });
     });
   });
 

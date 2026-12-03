@@ -44,6 +44,7 @@ interface HandoverTaskReadState {
   assigneeId: string | null;
   key?: string;
   title?: string;
+  priority?: string | null;
   dueDate?: string | null;
 }
 
@@ -233,6 +234,7 @@ export class HandoverTaskAssignmentService {
         version: row.version,
         key: row.key,
         title: row.title,
+        priority: row.priority ?? null,
         dueDate: row.dueDate?.toISOString() ?? null,
         assigneeId: row.assigneeId
           ? row.assigneeId.toHexString().toLowerCase()
