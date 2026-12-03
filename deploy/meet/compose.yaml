@@ -1,0 +1,28 @@
+name: continuum-meet-local
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        bind_addresses: ["0.0.0.0"]
+        rtc:
+          node_ip: "127.0.0.1"
+          use_external_ip: false
+          tcp_port: 7881
+          udp_port: 7882
+        room:
+          auto_create: false
+        keys:
+          "${LIVEKIT_API_KEY:?Generate a private deploy/meet/.env.local first}": "${LIVEKIT_API_SECRET:?Generate a private deploy/meet/.env.local first}"
+        webhook:
+          api_key: "${LIVEKIT_API_KEY:?Generate a private deploy/meet/.env.local first}"
+          urls:
+            - "http://host.docker.internal:3001/api/v1/meetings/webhook"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:7880:7880/tcp"
+      - "127.0.0.1:7881:7881/tcp"
+      - "127.0.0.1:7882:7882/udp"

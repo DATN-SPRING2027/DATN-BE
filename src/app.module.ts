@@ -12,6 +12,7 @@ import { LifecycleModule } from './services/lifecycle/lifecycle.module';
 import { NotificationModule } from './services/notification/notification.module';
 import { TaskWorkspaceModule } from './services/task/workspace/task-workspace.module';
 import { McpModule } from './mcp/mcp.module';
+import { MeetingModule } from './services/meeting/meeting.module';
 
 @Module({
   imports: [
@@ -28,6 +29,7 @@ import { McpModule } from './mcp/mcp.module';
     TaskWorkspaceModule,
     AiEngineModule,
     McpModule,
+    MeetingModule,
   ],
 })
 export class AppModule {}
