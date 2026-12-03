@@ -17,6 +17,7 @@ import {
   type VoiceCommandRequest,
 } from './coordinator/room-coordinator';
 import { AzureOrPiperTtsEngine } from './tts/speak-pipeline';
+import { projectTurnUiPayload } from './ui-projector';
 
 export interface VoiceTurnBackendRequest {
   sessionId: string;
@@ -34,6 +35,7 @@ export interface VoiceTurnBackendRequest {
     proposalId: string;
     summary: string;
     expiresAt?: string;
+    patchedWrites?: Array<{ name: string; args: Record<string, unknown> }>;
   } | null;
 }
 
@@ -352,6 +354,16 @@ export class LiveJavisBrain implements JavisBrainPort {
       }
       const replyWord =
         input.payload.action === 'confirm' ? 'xác nhận' : 'hủy bỏ';
+      const rawPatched = Array.isArray(input.payload.patchedWrites)
+        ? input.payload.patchedWrites.filter(
+            (w): w is { name: string; args: Record<string, unknown> } =>
+              Boolean(w) &&
+              typeof w === 'object' &&
+              typeof (w as { name?: unknown }).name === 'string' &&
+              Boolean((w as { args?: unknown }).args) &&
+              typeof (w as { args?: unknown }).args === 'object',
+          )
+        : undefined;
       this.coordinator.registerPendingProposal(null);
       await this.runTurn({
         actorId,
@@ -362,6 +374,9 @@ export class LiveJavisBrain implements JavisBrainPort {
           proposalId: pending.proposalId,
           summary: pending.summary,
           expiresAt: new Date(pending.expiresAtMs).toISOString(),
+          ...(rawPatched && rawPatched.length > 0
+            ? { patchedWrites: rawPatched }
+            : {}),
         },
       });
       return;
@@ -450,6 +465,7 @@ export class LiveJavisBrain implements JavisBrainPort {
         proposalId: string;
         summary: string;
         expiresAt?: string;
+        patchedWrites?: Array<{ name: string; args: Record<string, unknown> }>;
       } | null;
     },
     externalSignal?: AbortSignal,
@@ -499,6 +515,7 @@ export class LiveJavisBrain implements JavisBrainPort {
 
       let finalOutput = '';
       let finalCitations: unknown[] = [];
+      let finalSessionCitations: unknown[] = [];
       let finalSteps: Array<Record<string, unknown>> = [];
 
       for await (const ev of parseSseStream(stream, turnAbort.signal)) {
@@ -532,6 +549,9 @@ export class LiveJavisBrain implements JavisBrainPort {
             typeof payload.output === 'string' ? payload.output : '';
           finalCitations = Array.isArray(payload.citations)
             ? payload.citations
+            : [];
+          finalSessionCitations = Array.isArray(payload.session_citations)
+            ? payload.session_citations
             : [];
           finalSteps = Array.isArray(payload.steps)
             ? (payload.steps as Array<Record<string, unknown>>)
@@ -578,6 +598,12 @@ export class LiveJavisBrain implements JavisBrainPort {
               actorId: input.actorId,
               speakerName: input.speakerName,
               summary,
+              writes: Array.isArray(step.writes)
+                ? step.writes.slice(0, 10)
+                : [],
+              preflight: Array.isArray(step.preflight)
+                ? step.preflight.slice(0, 10)
+                : [],
               expiresAt: expiresIso,
               tsMs: Date.now(),
             },
@@ -586,18 +612,19 @@ export class LiveJavisBrain implements JavisBrainPort {
         }
       }
 
+      const projectedTurn = projectTurnUiPayload({
+        turnId,
+        scope: input.scope,
+        speakerId: input.actorId,
+        speakerName: input.speakerName,
+        output: finalOutput,
+        citations: finalCitations,
+        sessionCitations: finalSessionCitations,
+        steps: finalSteps,
+      });
+
       await this.transport.publishVoiceData(
-        {
-          v: 1,
-          type: 'javis.turn.final',
-          turnId,
-          scope: input.scope,
-          speakerId: input.actorId,
-          speakerName: input.speakerName,
-          output: finalOutput,
-          citations: finalCitations,
-          tsMs: Date.now(),
-        },
+        projectedTurn as unknown as Record<string, unknown>,
         dest,
       );
 

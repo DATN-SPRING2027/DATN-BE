@@ -47,6 +47,7 @@ export interface CommitProposalInput {
   actorId: string;
   organizationId: string;
   threadId?: string;
+  writesOverride?: StagedWriteOperation[];
   preflightFn: (writes: StagedWriteOperation[]) => Promise<{
     ok: boolean;
     items: Array<{ ok: boolean; error?: { code: string; message: string } }>;
@@ -260,8 +261,51 @@ export class ProposalStore {
         );
       }
 
+      let effectiveWrites = record.writes;
+      if (input.writesOverride !== undefined) {
+        if (
+          !Array.isArray(input.writesOverride) ||
+          input.writesOverride.length === 0 ||
+          input.writesOverride.length > record.writes.length
+        ) {
+          throw new ProposalStoreError(
+            'PROPOSAL_FORBIDDEN',
+            'Patched draft writes must be a non-empty subset of staged writes.',
+          );
+        }
+        // Match each override item in order against original staged writes (preventing tool swap & locking projectId)
+        let cursor = 0;
+        const mergedList: StagedWriteOperation[] = [];
+        for (const patch of input.writesOverride) {
+          while (
+            cursor < record.writes.length &&
+            record.writes[cursor].name !== patch.name
+          ) {
+            cursor++;
+          }
+          if (cursor >= record.writes.length) {
+            throw new ProposalStoreError(
+              'PROPOSAL_FORBIDDEN',
+              `Tool '${patch.name}' was not part of the original staged proposal.`,
+            );
+          }
+          const orig = record.writes[cursor++];
+          mergedList.push({
+            name: orig.name,
+            args: {
+              ...orig.args,
+              ...patch.args,
+              ...(typeof orig.args.projectId === 'string' || record.projectId
+                ? { projectId: orig.args.projectId ?? record.projectId }
+                : {}),
+            },
+          });
+        }
+        effectiveWrites = mergedList;
+      }
+
       // Mandatory live re-validation & preflight immediately before executing any write
-      const preflight = await input.preflightFn(record.writes);
+      const preflight = await input.preflightFn(effectiveWrites);
       if (!preflight.ok) {
         const firstErr = preflight.items.find((item) => !item.ok)?.error;
         throw new ProposalStoreError(
@@ -272,7 +316,7 @@ export class ProposalStore {
       }
 
       const results: ProposalExecutionResultItem[] = [];
-      for (const write of record.writes) {
+      for (const write of effectiveWrites) {
         try {
           const res = await input.executeFn(write);
           results.push({

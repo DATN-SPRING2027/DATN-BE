@@ -31,6 +31,7 @@ export interface MeetingJavisPendingProposalDto {
   proposalId: string;
   summary: string;
   expiresAt?: string;
+  patchedWrites?: Array<{ name: string; args: Record<string, unknown> }>;
 }
 
 export interface MeetingJavisAskBodyDto {
@@ -177,6 +178,15 @@ export class MeetingJavisVoiceService {
               ),
               summary: String(body.pendingProposal.summary ?? '').slice(0, 500),
               expires_at: body.pendingProposal.expiresAt ?? null,
+              ...(Array.isArray(body.pendingProposal.patchedWrites) &&
+              body.pendingProposal.patchedWrites.length > 0
+                ? {
+                    patched_writes: body.pendingProposal.patchedWrites.slice(
+                      0,
+                      20,
+                    ),
+                  }
+                : {}),
             },
           }
         : {}),

@@ -73,6 +73,7 @@ interface IpcRequestFrame {
   depth?: unknown;
   calls?: unknown;
   writes?: unknown;
+  writes_override?: unknown;
   thread_id?: unknown;
   summary?: unknown;
   proposal_id?: unknown;
@@ -820,14 +821,32 @@ export class OperationalIpcServer implements OnModuleInit, OnModuleDestroy {
           'proposal_id is required.',
         );
       }
+      let writesOverride: StagedWriteOperation[] | undefined;
+      if (req.writes_override !== undefined) {
+        const parsedOverride = this.parseWrites(req.writes_override);
+        if (!parsedOverride) {
+          return this.errResp(
+            id,
+            'INVALID_WRITES',
+            'writes_override must be a valid non-empty array of write operations.',
+          );
+        }
+        writesOverride = parsedOverride;
+      }
       try {
         const committed = await this.proposals.commit({
           proposalId,
           actorId: resolvedCap.actorId,
           organizationId: resolvedCap.organizationId,
           threadId: resolvedCap.threadId,
+          writesOverride,
           preflightFn: (writes) =>
-            this.preflightWrites(mcpCtx, resolvedCap.allowedProjectIds, writes),
+            this.preflightWrites(
+              mcpCtx,
+              resolvedCap.allowedProjectIds,
+              writes,
+              resolvedCap.voiceScope,
+            ),
           executeFn: async (write) => {
             const res = await this.mcpTools.callTool(
               mcpCtx,
