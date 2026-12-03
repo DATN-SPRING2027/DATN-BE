@@ -45,7 +45,7 @@ export interface MeetingView {
   endedAt: string | null;
   maxParticipants: number;
   canManage: boolean;
-  javis: { name: 'Javis'; state: JavisState; brainConnected: false };
+  javis: { name: 'Javis'; state: JavisState; brainConnected: boolean };
 }
 
 export interface MeetingRequestContext {
@@ -69,6 +69,7 @@ export interface MeetingPresence {
 export function meetingView(
   row: MeetingDocument,
   actorId: string,
+  brainEnabled = false,
 ): MeetingView {
   return {
     id: row._id.toHexString(),
@@ -82,6 +83,10 @@ export function meetingView(
     endedAt: row.endedAt?.toISOString() ?? null,
     maxParticipants: row.maxParticipants,
     canManage: row.createdBy.toHexString() === actorId,
-    javis: { name: 'Javis', state: row.javisState, brainConnected: false },
+    javis: {
+      name: 'Javis',
+      state: row.javisState,
+      brainConnected: Boolean(brainEnabled && row.javisState === 'CONNECTED'),
+    },
   };
 }

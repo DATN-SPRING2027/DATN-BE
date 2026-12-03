@@ -395,4 +395,54 @@ describe('OperationalIpcServer (real TCP loopback socket + MsgPack framing)', ()
     expect(first.data.createdAt).toBe('2026-12-02T10:00:00.000Z');
     expect('optionalNote' in first.data).toBe(false);
   });
+
+  it('O4.2: blocks personal continuum_notifications tool in shared ROOM voiceScope while allowing it in PRIVATE voiceScope', async () => {
+    const roomCap = await capStore.mint({
+      actorId: ACTOR_ID,
+      organizationId: ORG_ID,
+      projectId: PROJECT_OK,
+      allowedProjectIds: [PROJECT_OK],
+      threadId: 'meeting-voice:m1:a1',
+      authorizationHeader: 'Bearer valid-token',
+      voiceScope: 'ROOM',
+    });
+    const roomResp = await sendFrameOverTcp(port, {
+      v: 1,
+      id: 'rv1',
+      op: 'tools.call_batch',
+      cap: roomCap.capability,
+      depth: 0,
+      calls: [{ name: 'continuum_notifications', args: { action: 'LIST' } }],
+    });
+    expect(roomResp.ok).toBe(true);
+    const roomFirst = (
+      roomResp.results as Array<{ ok: boolean; error?: { code: string } }>
+    )[0];
+    expect(roomFirst.ok).toBe(false);
+    expect(roomFirst.error?.code).toBe('SCOPE_NOT_ALLOWED_IN_ROOM_VOICE');
+
+    mcpToolsMock.callTool.mockResolvedValueOnce({
+      content: [],
+      structuredContent: { items: [], unreadCount: 0 },
+    });
+    const privCap = await capStore.mint({
+      actorId: ACTOR_ID,
+      organizationId: ORG_ID,
+      projectId: PROJECT_OK,
+      allowedProjectIds: [PROJECT_OK],
+      threadId: 'meeting-voice:m1:a1',
+      authorizationHeader: 'Bearer valid-token',
+      voiceScope: 'PRIVATE',
+    });
+    const privResp = await sendFrameOverTcp(port, {
+      v: 1,
+      id: 'pv1',
+      op: 'tools.call_batch',
+      cap: privCap.capability,
+      depth: 0,
+      calls: [{ name: 'continuum_notifications', args: { action: 'LIST' } }],
+    });
+    const privFirst = (privResp.results as Array<{ ok: boolean }>)[0];
+    expect(privFirst.ok).toBe(true);
+  });
 });

@@ -10,6 +10,7 @@ export class MeetingConfig {
   readonly apiSecret = process.env.LIVEKIT_API_SECRET ?? '';
   readonly workerUrl = process.env.JAVIS_WORKER_URL ?? 'http://127.0.0.1:7890';
   readonly workerSecret = process.env.JAVIS_WORKER_SECRET ?? '';
+  readonly brainEnabled = process.env.JAVIS_BRAIN_ENABLED === 'true';
 
   assertEnabled(): void {
     if (!this.enabled)

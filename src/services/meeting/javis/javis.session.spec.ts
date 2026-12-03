@@ -15,6 +15,14 @@ jest.mock('dotenv/config', () => ({}));
 
 jest.mock('@livekit/rtc-node', () => ({
   Room: jest.fn(),
+  AudioFrame: jest.fn(
+    (
+      data: Int16Array,
+      sampleRate: number,
+      channels: number,
+      samplesPerChannel: number,
+    ) => ({ data, sampleRate, channels, samplesPerChannel }),
+  ),
   AudioSource: jest.fn(),
   LocalAudioTrack: { createAudioTrack: jest.fn() },
   TrackPublishOptions: jest.fn(),
@@ -24,6 +32,8 @@ jest.mock('@livekit/rtc-node', () => ({
     TrackPublished: 'trackPublished',
     TrackSubscribed: 'trackSubscribed',
     TrackUnsubscribed: 'trackUnsubscribed',
+    ParticipantDisconnected: 'participantDisconnected',
+    DataReceived: 'dataReceived',
     Disconnected: 'disconnected',
   },
 }));
@@ -41,6 +51,7 @@ function fixture() {
     localParticipant: {
       publishTrack: jest.fn().mockResolvedValue(undefined),
       unpublishTrack: jest.fn().mockResolvedValue(undefined),
+      publishData: jest.fn().mockResolvedValue(undefined),
     },
   };
   jest.mocked(Room).mockReturnValue(room as unknown as Room);
@@ -202,6 +213,45 @@ describe('Javis transport lifecycle', () => {
       await f.session.close();
     },
   );
+
+  it('O3.2 & O3.3 & O5.4: reuses one persistent LocalAudioTrack across utterances, primes after >5s idle, and sends snake_case destination_identities for PRIVATE data', async () => {
+    const f = fixture();
+    await f.session.connect();
+
+    async function* utterance() {
+      await Promise.resolve();
+      yield new Int16Array(960).fill(500);
+    }
+
+    // 1st utterance after cold idle -> 1 priming silence frame + 1 speech frame = 2 captureFrame calls, 1 publishTrack
+    await f.session.speakFrames(utterance(), new AbortController().signal);
+    expect(f.room.localParticipant.publishTrack).toHaveBeenCalledTimes(1);
+    expect(f.source.captureFrame).toHaveBeenCalledTimes(2);
+
+    // Immediate 2nd utterance (<5s idle) -> 0 priming frames + 1 speech frame = 3 total captureFrame calls, STILL 1 publishTrack!
+    await f.session.speakFrames(utterance(), new AbortController().signal);
+    expect(f.room.localParticipant.publishTrack).toHaveBeenCalledTimes(1);
+    expect(f.source.captureFrame).toHaveBeenCalledTimes(3);
+
+    // Private unicast DataChannel packet uses exact @livekit/rtc-node snake_case `destination_identities`
+    await f.session.publishVoiceData(
+      { type: 'turn', scope: 'PRIVATE', answer: 'Riêng tư' },
+      ['user:aaaaaaaaaaaaaaaaaaaaaaaa'],
+    );
+    expect(f.room.localParticipant.publishData).toHaveBeenCalledWith(
+      expect.any(Uint8Array),
+      expect.objectContaining({
+        reliable: true,
+        topic: 'javis.voice.v1',
+        destination_identities: ['user:aaaaaaaaaaaaaaaaaaaaaaaa'],
+      }),
+    );
+
+    await f.session.close();
+    expect(f.room.localParticipant.unpublishTrack).toHaveBeenCalledWith(
+      'track-id',
+    );
+  });
 });
 
 describe('Javis worker admission lifecycle', () => {

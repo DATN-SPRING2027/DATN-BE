@@ -120,7 +120,9 @@ export class MeetingService {
     );
     const data = rows.slice(0, page.limit);
     return {
-      data: data.map((row) => meetingView(row, scope.actor.id)),
+      data: data.map((row) =>
+        meetingView(row, scope.actor.id, Boolean(this.config.brainEnabled)),
+      ),
       nextCursor:
         rows.length > page.limit
           ? data[data.length - 1]._id.toHexString()
@@ -158,7 +160,7 @@ export class MeetingService {
       reservations: [],
     };
     await this.repository.insert(row);
-    return meetingView(row, scope.actor.id);
+    return meetingView(row, scope.actor.id, Boolean(this.config.brainEnabled));
   }
 
   async detail(context: MeetingRequestContext, id: string) {
@@ -178,7 +180,14 @@ export class MeetingService {
           current.status !== 'OPEN' ||
           !['CONNECTED', 'CONNECTING'].includes(current.javisState)
         )
-          return { ...meetingView(current, scope.actor.id), presence };
+          return {
+            ...meetingView(
+              current,
+              scope.actor.id,
+              Boolean(this.config.brainEnabled),
+            ),
+            presence,
+          };
         const updated =
           presence.state === 'AVAILABLE' &&
           !presence.participants.some(
@@ -186,11 +195,18 @@ export class MeetingService {
           )
             ? await save({ javisState: 'ERROR', javisLeaseUntil: null })
             : current;
-        return { ...meetingView(updated, scope.actor.id), presence };
+        return {
+          ...meetingView(
+            updated,
+            scope.actor.id,
+            Boolean(this.config.brainEnabled),
+          ),
+          presence,
+        };
       });
     }
     return {
-      ...meetingView(row, scope.actor.id),
+      ...meetingView(row, scope.actor.id, Boolean(this.config.brainEnabled)),
       presence: await this.presence(row),
     };
   }
@@ -273,7 +289,11 @@ export class MeetingService {
         serverUrl: this.config.serverUrl,
         token,
         participantIdentity: identity,
-        meeting: meetingView(updated, scope.actor.id),
+        meeting: meetingView(
+          updated,
+          scope.actor.id,
+          Boolean(this.config.brainEnabled),
+        ),
       };
     });
   }
@@ -310,7 +330,11 @@ export class MeetingService {
           );
         }
       }
-      return meetingView(ended, scope.actor.id);
+      return meetingView(
+        ended,
+        scope.actor.id,
+        Boolean(this.config.brainEnabled),
+      );
     });
   }
 
@@ -329,6 +353,7 @@ export class MeetingService {
             ? current
             : await save({ javisState: 'CONNECTED' }),
           scope.actor.id,
+          Boolean(this.config.brainEnabled),
         );
       if (current.javisSessionId) await this.media.stopJavis(id);
       await this.media.ensureRoom(current.roomName, current.maxParticipants);
@@ -339,7 +364,12 @@ export class MeetingService {
         javisLeaseUntil: new Date(Date.now() + 60_000),
       });
       try {
-        await this.media.startJavis(id, current.roomName, sessionId);
+        await this.media.startJavis(
+          id,
+          current.roomName,
+          sessionId,
+          current.createdBy.toHexString(),
+        );
         const actual = await this.media.participants(current.roomName);
         if (!actual.some((p) => p.identity === JAVIS_IDENTITY && p.isAgent))
           throw new ServiceUnavailableException({
@@ -349,6 +379,7 @@ export class MeetingService {
         return meetingView(
           await save({ javisState: 'CONNECTED' }),
           scope.actor.id,
+          Boolean(this.config.brainEnabled),
         );
       } catch (error) {
         await save({ javisState: 'ERROR', javisLeaseUntil: null });
@@ -376,6 +407,7 @@ export class MeetingService {
           javisLeaseUntil: null,
         }),
         scope.actor.id,
+        Boolean(this.config.brainEnabled),
       );
     });
   }

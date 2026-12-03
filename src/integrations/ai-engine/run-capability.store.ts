@@ -26,6 +26,7 @@ export interface MintRunCapabilityInput {
   threadId: string;
   authorizationHeader?: string;
   cookieHeader?: string;
+  voiceScope?: 'ROOM' | 'PRIVATE';
   ttlMs?: number;
 }
 
@@ -41,6 +42,7 @@ export interface ResolvedRunCapability {
   allowedProjectIds: string[];
   threadId: string;
   expiresAt: number;
+  voiceScope?: 'ROOM' | 'PRIVATE';
   authorizationHeader?: string;
   cookieHeader?: string;
 }
@@ -52,6 +54,7 @@ interface StoredCapabilityPayload {
   allowedProjectIds: string[];
   threadId: string;
   expiresAt: number;
+  voiceScope?: 'ROOM' | 'PRIVATE';
   authEnc?: string;
 }
 
@@ -200,6 +203,7 @@ export class RunCapabilityStore {
       allowedProjectIds: [...input.allowedProjectIds],
       threadId: input.threadId,
       expiresAt,
+      ...(input.voiceScope ? { voiceScope: input.voiceScope } : {}),
       authEnc: this.encryptAuth({
         authorizationHeader: input.authorizationHeader,
         cookieHeader: input.cookieHeader,
@@ -248,6 +252,9 @@ export class RunCapabilityStore {
         : [parsed.projectId],
       threadId: parsed.threadId,
       expiresAt: parsed.expiresAt,
+      ...(parsed.voiceScope === 'ROOM' || parsed.voiceScope === 'PRIVATE'
+        ? { voiceScope: parsed.voiceScope }
+        : {}),
       ...auth,
     };
   }

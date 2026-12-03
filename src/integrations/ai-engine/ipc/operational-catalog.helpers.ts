@@ -18,6 +18,14 @@ export const OPERATIONAL_TOOL_DENYLIST: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Tools accessing personal inbox/private cross-project state that MUST NOT execute
+ * when a Run Capability is minted in shared `ROOM` meeting voice mode (O4.2).
+ */
+export const ROOM_VOICE_PERSONAL_TOOL_DENYLIST: ReadonlySet<string> = new Set([
+  'continuum_notifications',
+]);
+
+/**
  * Narrow allowlist of low-blast-radius non-destructive single-record writes.
  */
 export const SAFE_WRITE_ALLOWLIST: ReadonlySet<string> = new Set([

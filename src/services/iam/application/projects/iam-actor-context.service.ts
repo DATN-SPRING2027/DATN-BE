@@ -9,6 +9,7 @@ import { InjectConnection } from '@nestjs/mongoose';
 import { Types, type Connection } from 'mongoose';
 import { memoizeInRequest } from '../../../../common/http/request-context';
 import { IAM_PERSISTENCE } from '../../infrastructure/persistence';
+import { AccessTokenService } from '../authentication/access-token.service';
 import {
   AuthenticationApplicationService,
   type AuthenticatedIdentity,
@@ -42,6 +43,8 @@ export class IamActorContextService {
     @Optional()
     @InjectConnection(IAM_PERSISTENCE.databaseName)
     private readonly connection?: Connection,
+    @Optional()
+    private readonly accessTokens?: AccessTokenService,
   ) {}
 
   private db() {
@@ -96,6 +99,102 @@ export class IamActorContextService {
           ),
       ]);
     return Boolean(account && orgMembership && projectMembership && projectRow);
+  }
+
+  /**
+   * Re-verifies active meeting member status and mints a short-lived organization
+   * Bearer token for Operational IPC + SAG BFF turns without trusting browser cookies.
+   */
+  async mintShortLivedMeetingActorBearer(
+    userId: string,
+    organizationId: string,
+    projectId: string,
+  ): Promise<{ bearerHeader: string; name: string } | null> {
+    if (
+      ![userId, organizationId, projectId].every((id) =>
+        OBJECT_ID_RE.test(id),
+      ) ||
+      !this.accessTokens
+    ) {
+      return null;
+    }
+    const db = this.db();
+    const user = new Types.ObjectId(userId);
+    const organization = new Types.ObjectId(organizationId);
+    const project = new Types.ObjectId(projectId);
+    const [account, orgMembership, projectMembership, projectRow] =
+      await Promise.all([
+        db.collection('users').findOne(
+          { _id: user, status: 'ACTIVE' },
+          {
+            projection: {
+              _id: 1,
+              email: 1,
+              fullName: 1,
+              name: 1,
+              securityFence: 1,
+              tokenFence: 1,
+            },
+          },
+        ),
+        db
+          .collection('organization_memberships')
+          .findOne(
+            { userId: user, organizationId: organization, status: 'ACTIVE' },
+            { projection: { _id: 1, role: 1, roles: 1 } },
+          ),
+        db.collection('project_memberships').findOne(
+          {
+            userId: user,
+            organizationId: organization,
+            projectId: project,
+            status: 'ACTIVE',
+          },
+          { projection: { _id: 1 } },
+        ),
+        db
+          .collection('projects')
+          .findOne(
+            { _id: project, organizationId: organization, status: 'ACTIVE' },
+            { projection: { _id: 1 } },
+          ),
+      ]);
+    if (!account || !orgMembership || !projectMembership || !projectRow) {
+      return null;
+    }
+    const email =
+      typeof account.email === 'string' && account.email.trim()
+        ? account.email.trim()
+        : `${userId}@continuum.local`;
+    const name =
+      (typeof account.fullName === 'string' && account.fullName.trim()) ||
+      (typeof account.name === 'string' && account.name.trim()) ||
+      email;
+    const rawRoles = Array.isArray(orgMembership.roles)
+      ? orgMembership.roles.filter(
+          (r: unknown): r is string => typeof r === 'string' && r.length > 0,
+        )
+      : typeof orgMembership.role === 'string' && orgMembership.role.length > 0
+        ? [orgMembership.role]
+        : ['MEMBER'];
+    const accountRec = account as Record<string, unknown>;
+    const fenceCandidate = accountRec.securityFence ?? accountRec.tokenFence;
+    const userFence =
+      typeof fenceCandidate === 'number' &&
+      Number.isSafeInteger(fenceCandidate) &&
+      fenceCandidate >= 0
+        ? fenceCandidate
+        : undefined;
+    const jwt = this.accessTokens.signAccessToken({
+      sub: userId.toLowerCase(),
+      email,
+      context: 'ORGANIZATION',
+      orgId: organizationId.toLowerCase(),
+      roles: rawRoles.length > 0 ? rawRoles : ['MEMBER'],
+      activeProjectId: projectId.toLowerCase(),
+      ...(userFence !== undefined ? { userFence } : {}),
+    });
+    return { bearerHeader: `Bearer ${jwt}`, name };
   }
 
   async resolveProjectActorContext(input: {

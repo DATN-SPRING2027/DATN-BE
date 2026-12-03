@@ -32,6 +32,7 @@ import {
   buildOperationalCatalogPayload,
   effectiveOperationalWritePolicy,
   OPERATIONAL_TOOL_DENYLIST,
+  ROOM_VOICE_PERSONAL_TOOL_DENYLIST,
 } from './operational-catalog.helpers';
 import {
   ProposalStore,
@@ -417,6 +418,7 @@ export class OperationalIpcServer implements OnModuleInit, OnModuleDestroy {
     mcpCtx: McpCallContext,
     allowedProjectIds: string[],
     writes: StagedWriteOperation[],
+    voiceScope?: 'ROOM' | 'PRIVATE',
   ): Promise<{
     ok: boolean;
     items: Array<{
@@ -434,6 +436,20 @@ export class OperationalIpcServer implements OnModuleInit, OnModuleDestroy {
     }> = [];
 
     for (const write of writes) {
+      if (
+        voiceScope === 'ROOM' &&
+        ROOM_VOICE_PERSONAL_TOOL_DENYLIST.has(write.name)
+      ) {
+        items.push({
+          name: write.name,
+          ok: false,
+          error: {
+            code: 'SCOPE_NOT_ALLOWED_IN_ROOM_VOICE',
+            message: `Tool '${write.name}' accesses private personal data and cannot run in shared ROOM voice mode.`,
+          },
+        });
+        continue;
+      }
       if (OPERATIONAL_TOOL_DENYLIST.has(write.name)) {
         items.push({
           name: write.name,
@@ -641,6 +657,18 @@ export class OperationalIpcServer implements OnModuleInit, OnModuleDestroy {
           const toolName = rawCall.name.trim();
           const toolArgs = isPlainObject(rawCall.args) ? rawCall.args : {};
 
+          if (
+            resolvedCap.voiceScope === 'ROOM' &&
+            ROOM_VOICE_PERSONAL_TOOL_DENYLIST.has(toolName)
+          ) {
+            return {
+              ok: false,
+              error: {
+                code: 'SCOPE_NOT_ALLOWED_IN_ROOM_VOICE',
+                message: `Tool '${toolName}' accesses private personal data and cannot run in shared ROOM voice mode.`,
+              },
+            };
+          }
           if (OPERATIONAL_TOOL_DENYLIST.has(toolName)) {
             return {
               ok: false,
@@ -715,6 +743,7 @@ export class OperationalIpcServer implements OnModuleInit, OnModuleDestroy {
         mcpCtx,
         resolvedCap.allowedProjectIds,
         writes,
+        resolvedCap.voiceScope,
       );
       return {
         v: 1,
@@ -738,6 +767,7 @@ export class OperationalIpcServer implements OnModuleInit, OnModuleDestroy {
         mcpCtx,
         resolvedCap.allowedProjectIds,
         writes,
+        resolvedCap.voiceScope,
       );
       if (!preflight.ok) {
         return this.errResp(
