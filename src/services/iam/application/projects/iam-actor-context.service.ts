@@ -122,44 +122,87 @@ export class IamActorContextService {
     const user = new Types.ObjectId(userId);
     const organization = new Types.ObjectId(organizationId);
     const project = new Types.ObjectId(projectId);
-    const [account, orgMembership, projectMembership, projectRow] =
-      await Promise.all([
-        db.collection('users').findOne(
-          { _id: user, status: 'ACTIVE' },
-          {
-            projection: {
-              _id: 1,
-              email: 1,
-              fullName: 1,
-              name: 1,
-              securityFence: 1,
-              tokenFence: 1,
-            },
+    const [
+      account,
+      orgMembership,
+      projectMembership,
+      projectRow,
+      activeSession,
+    ] = await Promise.all([
+      db.collection('users').findOne(
+        { _id: user, status: 'ACTIVE' },
+        {
+          projection: {
+            _id: 1,
+            email: 1,
+            fullName: 1,
+            name: 1,
+            mutationFence: 1,
+            securityFence: 1,
+            tokenFence: 1,
           },
+        },
+      ),
+      db
+        .collection('organization_memberships')
+        .findOne(
+          { userId: user, organizationId: organization, status: 'ACTIVE' },
+          { projection: { _id: 1, role: 1, roles: 1 } },
         ),
-        db
-          .collection('organization_memberships')
-          .findOne(
-            { userId: user, organizationId: organization, status: 'ACTIVE' },
-            { projection: { _id: 1, role: 1, roles: 1 } },
-          ),
-        db.collection('project_memberships').findOne(
-          {
-            userId: user,
-            organizationId: organization,
-            projectId: project,
-            status: 'ACTIVE',
-          },
+      db.collection('project_memberships').findOne(
+        {
+          userId: user,
+          organizationId: organization,
+          projectId: project,
+          status: 'ACTIVE',
+        },
+        { projection: { _id: 1 } },
+      ),
+      db
+        .collection('projects')
+        .findOne(
+          { _id: project, organizationId: organization, status: 'ACTIVE' },
           { projection: { _id: 1 } },
         ),
-        db
-          .collection('projects')
-          .findOne(
-            { _id: project, organizationId: organization, status: 'ACTIVE' },
-            { projection: { _id: 1 } },
-          ),
-      ]);
-    if (!account || !orgMembership || !projectMembership || !projectRow) {
+      db.collection('refresh_sessions').findOne(
+        {
+          userId: user,
+          isRevoked: false,
+          expiresAt: { $gt: new Date() },
+          $or: [
+            { context: 'ORGANIZATION', organizationId: organization },
+            { context: { $exists: false }, organizationId: organization },
+          ],
+        },
+        {
+          sort: { expiresAt: -1, _id: -1 },
+          projection: { _id: 1, sessionId: 1, userFence: 1 },
+        },
+      ),
+    ]);
+    if (
+      !account ||
+      !orgMembership ||
+      !projectMembership ||
+      !projectRow ||
+      !activeSession
+    ) {
+      return null;
+    }
+    const rawSid: unknown = (activeSession as Record<string, unknown>)
+      .sessionId;
+    const rawSessionObjId: unknown = (activeSession as Record<string, unknown>)
+      ._id;
+    const sid =
+      typeof rawSid === 'string' && rawSid.trim().length > 0
+        ? rawSid.trim()
+        : rawSessionObjId instanceof Types.ObjectId
+          ? rawSessionObjId.toHexString()
+          : typeof rawSessionObjId === 'string' &&
+              OBJECT_ID_RE.test(rawSessionObjId)
+            ? rawSessionObjId
+            : null;
+    if (!sid) {
       return null;
     }
     const email =
@@ -178,13 +221,22 @@ export class IamActorContextService {
         ? [orgMembership.role]
         : ['MEMBER'];
     const accountRec = account as Record<string, unknown>;
-    const fenceCandidate = accountRec.securityFence ?? accountRec.tokenFence;
+    const fenceCandidate =
+      accountRec.mutationFence ??
+      accountRec.securityFence ??
+      accountRec.tokenFence;
     const userFence =
       typeof fenceCandidate === 'number' &&
       Number.isSafeInteger(fenceCandidate) &&
       fenceCandidate >= 0
         ? fenceCandidate
-        : undefined;
+        : 0;
+    if (
+      typeof activeSession.userFence === 'number' &&
+      activeSession.userFence !== userFence
+    ) {
+      return null;
+    }
     const jwt = this.accessTokens.signAccessToken({
       sub: userId.toLowerCase(),
       email,
@@ -192,7 +244,8 @@ export class IamActorContextService {
       orgId: organizationId.toLowerCase(),
       roles: rawRoles.length > 0 ? rawRoles : ['MEMBER'],
       activeProjectId: projectId.toLowerCase(),
-      ...(userFence !== undefined ? { userFence } : {}),
+      sid,
+      userFence,
     });
     return { bearerHeader: `Bearer ${jwt}`, name };
   }

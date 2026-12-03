@@ -245,4 +245,180 @@ describe('Phase V4 Voice ACL Gate, RunCapability voiceScope & LiveJavisBrain (O4
 
     await brain.close();
   });
+
+  it('PR #167 P1: rejects stale proposalId clicks and keeps PRIVATE proposal decisions isolated from ROOM', async () => {
+    const receivedReqs: Array<{
+      scope: 'ROOM' | 'PRIVATE';
+      query: string;
+      proposalId?: string;
+    }> = [];
+    const dataEvents: Array<{
+      payload: Record<string, unknown>;
+      dest?: string[];
+    }> = [];
+    const spokenBatches: number[] = [];
+
+    let turnCount = 0;
+    const sseFor = (output: string, proposalId?: string) =>
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          const enc = new TextEncoder();
+          const steps = proposalId
+            ? [
+                {
+                  kind: 'operational_proposal',
+                  status: 'pending',
+                  proposal_id: proposalId,
+                  summary: `draft-${proposalId}`,
+                  expires_at: new Date(Date.now() + 300_000).toISOString(),
+                },
+              ]
+            : [];
+          ctrl.enqueue(
+            enc.encode(
+              `event: run.completed\ndata: ${JSON.stringify({
+                payload: { output, citations: [], steps },
+              })}\n\n`,
+            ),
+          );
+          ctrl.close();
+        },
+      });
+
+    const brain = new LiveJavisBrain({
+      meetingId: MEETING_ID,
+      hostActorId: HOST_ID,
+      askBackendStream: (req) => {
+        turnCount++;
+        receivedReqs.push({
+          scope: req.scope,
+          query: req.query,
+          proposalId: req.pendingProposal?.proposalId,
+        });
+        if (turnCount === 1) {
+          return Promise.resolve(sseFor('Draft A ready', 'prop-A'));
+        }
+        if (turnCount === 2) {
+          return Promise.resolve(sseFor('Draft B ready', 'prop-B'));
+        }
+        if (turnCount === 3) {
+          return Promise.resolve(sseFor('Private draft P ready', 'prop-P'));
+        }
+        return Promise.resolve(sseFor('Executed cleanly [R1]'));
+      },
+      ttsSynthesize: async function* () {
+        await Promise.resolve();
+        yield new Int16Array(960).fill(500);
+      },
+      fillerLoader: () => [],
+    });
+
+    brain.attachSessionTransport({
+      sessionId: SESSION_ID,
+      speakFrames: async (frames) => {
+        let count = 0;
+        for await (const f of frames) {
+          if (f.length > 0) count++;
+        }
+        spokenBatches.push(count);
+      },
+      stopSpeaking: jest.fn(),
+      publishVoiceData: (payload, dest) => {
+        dataEvents.push({ payload, dest });
+        return Promise.resolve();
+      },
+    });
+
+    // Stage ROOM draft A, then replace it with ROOM draft B
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${HOST_ID}`,
+      participantName: 'Host',
+      payload: { v: 1, type: 'javis.cmd.ask', scope: 'ROOM', text: 'Draft A' },
+    });
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${HOST_ID}`,
+      participantName: 'Host',
+      payload: { v: 1, type: 'javis.cmd.ask', scope: 'ROOM', text: 'Draft B' },
+    });
+
+    // Stale click for prop-A MUST be rejected and MUST NOT execute or clear prop-B!
+    const beforeStale = receivedReqs.length;
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${HOST_ID}`,
+      participantName: 'Host',
+      payload: {
+        v: 1,
+        type: 'javis.cmd.proposal_action',
+        scope: 'ROOM',
+        proposalId: 'prop-A',
+        action: 'confirm',
+      },
+    });
+    expect(receivedReqs).toHaveLength(beforeStale);
+
+    // Stage a PRIVATE draft P for SPEAKER_B
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${SPEAKER_B_ID}`,
+      participantName: 'Minh',
+      payload: {
+        v: 1,
+        type: 'javis.cmd.ask',
+        scope: 'PRIVATE',
+        text: 'Private draft P',
+      },
+    });
+
+    // Attempt to confirm prop-P over ROOM scope MUST be rejected!
+    const beforeWrongScope = receivedReqs.length;
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${SPEAKER_B_ID}`,
+      participantName: 'Minh',
+      payload: {
+        v: 1,
+        type: 'javis.cmd.proposal_action',
+        scope: 'ROOM',
+        proposalId: 'prop-P',
+        action: 'confirm',
+      },
+    });
+    expect(receivedReqs).toHaveLength(beforeWrongScope);
+
+    // Confirm prop-P over PRIVATE scope executes strictly in PRIVATE with 0 room audio!
+    spokenBatches.length = 0;
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${SPEAKER_B_ID}`,
+      participantName: 'Minh',
+      payload: {
+        v: 1,
+        type: 'javis.cmd.proposal_action',
+        scope: 'PRIVATE',
+        proposalId: 'prop-P',
+        action: 'confirm',
+      },
+    });
+    expect(receivedReqs.at(-1)).toMatchObject({
+      scope: 'PRIVATE',
+      proposalId: 'prop-P',
+    });
+    expect(spokenBatches).toEqual([]);
+
+    // prop-B is STILL intact and confirms cleanly with its matching ID!
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${HOST_ID}`,
+      participantName: 'Host',
+      payload: {
+        v: 1,
+        type: 'javis.cmd.proposal_action',
+        scope: 'ROOM',
+        proposalId: 'prop-B',
+        action: 'confirm',
+      },
+    });
+    expect(receivedReqs.at(-1)).toMatchObject({
+      scope: 'ROOM',
+      proposalId: 'prop-B',
+    });
+
+    await brain.close();
+  });
 });

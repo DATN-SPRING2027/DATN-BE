@@ -343,6 +343,7 @@ export class AzureCommandRefiner {
 export interface PendingVoiceProposal {
   proposalId: string;
   actorId: string;
+  scope?: 'ROOM' | 'PRIVATE';
   summary: string;
   expiresAtMs: number;
 }
@@ -389,6 +390,10 @@ export class RoomVoiceCoordinator {
   private readonly awakeByIdentity = new Map<string, AwakeCollectionState>();
   private readonly roster = new Map<string, string>();
   private pendingProposal: PendingVoiceProposal | null = null;
+  private readonly pendingPrivateProposals = new Map<
+    string,
+    PendingVoiceProposal
+  >();
   private hijackWarnedForProposalId: string | null = null;
   private hijackBlocked = 0;
 
@@ -411,7 +416,27 @@ export class RoomVoiceCoordinator {
   }
 
   registerPendingProposal(proposal: PendingVoiceProposal | null): void {
-    this.pendingProposal = proposal;
+    if (proposal === null) {
+      this.pendingProposal = null;
+      this.hijackWarnedForProposalId = null;
+      return;
+    }
+    const normalized: PendingVoiceProposal = {
+      ...proposal,
+      scope: proposal.scope ?? 'ROOM',
+    };
+    if (normalized.scope === 'PRIVATE') {
+      // Keep private proposals isolated from shared room spoken confirmations
+      // and per-actor so different participants do not overwrite each other.
+      for (const [id, existing] of this.pendingPrivateProposals.entries()) {
+        if (existing.actorId === normalized.actorId) {
+          this.pendingPrivateProposals.delete(id);
+        }
+      }
+      this.pendingPrivateProposals.set(normalized.proposalId, normalized);
+      return;
+    }
+    this.pendingProposal = normalized;
     this.hijackWarnedForProposalId = null;
   }
 
@@ -421,6 +446,40 @@ export class RoomVoiceCoordinator {
       this.hijackWarnedProposalReset();
     }
     return this.pendingProposal;
+  }
+
+  getPendingProposalById(
+    proposalId: string,
+    nowMs = Date.now(),
+  ): PendingVoiceProposal | null {
+    const trimmed = proposalId.trim();
+    if (!trimmed) return null;
+    const roomProp = this.getPendingProposal(nowMs);
+    if (roomProp && roomProp.proposalId === trimmed) {
+      return roomProp;
+    }
+    const priv = this.pendingPrivateProposals.get(trimmed);
+    if (!priv) return null;
+    if (priv.expiresAtMs <= nowMs) {
+      this.pendingPrivateProposals.delete(trimmed);
+      return null;
+    }
+    return priv;
+  }
+
+  consumePendingProposal(
+    proposalId: string,
+    nowMs = Date.now(),
+  ): PendingVoiceProposal | null {
+    const matched = this.getPendingProposalById(proposalId, nowMs);
+    if (!matched) return null;
+    if (matched.scope === 'PRIVATE') {
+      this.pendingPrivateProposals.delete(matched.proposalId);
+    } else if (this.pendingProposal?.proposalId === matched.proposalId) {
+      this.pendingProposal = null;
+      this.hijackWarnedProposalReset();
+    }
+    return matched;
   }
 
   private hijackWarnedProposalReset(): void {
@@ -524,12 +583,12 @@ export class RoomVoiceCoordinator {
       return;
     }
 
-    // 4. Check pending voice confirmation (Anti-Hijacking gate!)
+    // 4. Check pending ROOM voice confirmation (Anti-Hijacking gate; NEVER confirms PRIVATE drafts!)
     const activeProp = this.getPendingProposal();
     const confirmIntent = classifySpokenConfirmation(
       wake.matched && wake.body ? wake.body : text,
     );
-    if (activeProp && confirmIntent) {
+    if (activeProp && activeProp.scope !== 'PRIVATE' && confirmIntent) {
       if (actorId !== activeProp.actorId) {
         this.hijackBlocked++;
         if (this.hijackWarnedForProposalId !== activeProp.proposalId) {
@@ -538,12 +597,17 @@ export class RoomVoiceCoordinator {
         }
         return;
       }
+      // Consume immediately on BOTH confirm AND cancel so spoken cancellation is final
+      // and a subsequent spoken "yes" can never re-execute a cancelled proposal.
+      const consumed = this.consumePendingProposal(activeProp.proposalId);
+      if (!consumed) return;
       const canonicalReply = confirmIntent === 'confirm' ? 'xác nhận' : 'hủy';
       await this.dispatchCommand(
         actorId,
         input.speakerName,
         canonicalReply,
         input.samples16k,
+        consumed,
       );
       return;
     }
@@ -620,6 +684,7 @@ export class RoomVoiceCoordinator {
     speakerName: string,
     rawCommandText: string,
     samples16k: Float32Array,
+    explicitPendingProposal?: PendingVoiceProposal | null,
   ): Promise<void> {
     let finalCommand = rawCommandText;
     if (
@@ -650,7 +715,10 @@ export class RoomVoiceCoordinator {
       text: finalCommand,
       samples16k,
       rollingContext: this.rolling.snapshot(),
-      pendingProposal: this.getPendingProposal(),
+      pendingProposal:
+        explicitPendingProposal !== undefined
+          ? explicitPendingProposal
+          : this.getPendingProposal(),
     };
 
     if (this.activeAbort) {

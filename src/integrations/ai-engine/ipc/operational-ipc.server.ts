@@ -840,6 +840,15 @@ export class OperationalIpcServer implements OnModuleInit, OnModuleDestroy {
           organizationId: resolvedCap.organizationId,
           threadId: resolvedCap.threadId,
           writesOverride,
+          supportsIdempotencyKeyFn: (toolName) => {
+            const def = this.toolMap.get(toolName);
+            const props = def?.inputSchema?.properties;
+            return Boolean(
+              props &&
+              typeof props === 'object' &&
+              Object.prototype.hasOwnProperty.call(props, 'idempotencyKey'),
+            );
+          },
           preflightFn: (writes) =>
             this.preflightWrites(
               mcpCtx,
@@ -881,6 +890,38 @@ export class OperationalIpcServer implements OnModuleInit, OnModuleDestroy {
           proposal_id: committed.proposalId,
           already_committed: committed.alreadyCommitted,
           results: committed.results,
+        };
+      } catch (error) {
+        if (error instanceof ProposalStoreError) {
+          return this.errResp(id, error.code, error.message);
+        }
+        throw error;
+      }
+    }
+
+    if (req.op === 'proposals.cancel') {
+      const proposalId =
+        typeof req.proposal_id === 'string' ? req.proposal_id.trim() : '';
+      if (!proposalId) {
+        return this.errResp(
+          id,
+          'INVALID_PROPOSAL_ID',
+          'proposal_id is required.',
+        );
+      }
+      try {
+        const cancelled = await this.proposals.cancel({
+          proposalId,
+          actorId: resolvedCap.actorId,
+          organizationId: resolvedCap.organizationId,
+          threadId: resolvedCap.threadId,
+        });
+        return {
+          v: 1,
+          id,
+          ok: true,
+          proposal_id: cancelled.proposalId,
+          already_cancelled: cancelled.alreadyCancelled,
         };
       } catch (error) {
         if (error instanceof ProposalStoreError) {

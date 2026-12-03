@@ -297,4 +297,80 @@ describe('Phase V2 Wake-Word, Echo Filter, Rolling Context & Room Arbiter (O2.1 
     expect(rolling.snapshot()).toHaveLength(1);
     coord.dispose();
   });
+
+  it('PR #167 P1: spoken cancel consumes pending proposal immediately and spoken confirm never triggers PRIVATE drafts', async () => {
+    const executed: Array<{
+      actorId: string;
+      text: string;
+      proposalId?: string;
+    }> = [];
+    const coord = new RoomVoiceCoordinator({
+      meetingId: '660000000000000000000001',
+      hostActorId: HOST_ID,
+      onExecuteCommand: (cmd) => {
+        executed.push({
+          actorId: cmd.actorId,
+          text: cmd.text,
+          proposalId: cmd.pendingProposal?.proposalId,
+        });
+        return Promise.resolve();
+      },
+    });
+
+    // 1. PRIVATE proposal must NEVER be confirmed by spoken room speech!
+    coord.registerPendingProposal({
+      proposalId: 'prop-priv-1',
+      actorId: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+      scope: 'PRIVATE',
+      summary: 'Private note',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    await coord.handleUtterance({
+      participantIdentity: USER_A,
+      speakerName: 'A',
+      text: 'xác nhận đi',
+      samples16k: new Float32Array(4000),
+      startedAt: 1000,
+      endedAt: 1500,
+    });
+    expect(executed).toHaveLength(0);
+    expect(coord.getPendingProposalById('prop-priv-1')).not.toBeNull();
+
+    // 2. Spoken cancel on ROOM proposal consumes it immediately so a later spoken "xác nhận" does nothing!
+    coord.registerPendingProposal({
+      proposalId: 'prop-room-1',
+      actorId: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+      scope: 'ROOM',
+      summary: 'Room task',
+      expiresAtMs: Date.now() + 60_000,
+    });
+    await coord.handleUtterance({
+      participantIdentity: USER_A,
+      speakerName: 'A',
+      text: 'hủy bỏ đi',
+      samples16k: new Float32Array(4000),
+      startedAt: 2000,
+      endedAt: 2500,
+    });
+    expect(executed).toEqual([
+      {
+        actorId: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+        text: 'hủy',
+        proposalId: 'prop-room-1',
+      },
+    ]);
+    expect(coord.getPendingProposal()).toBeNull();
+
+    // Subsequent spoken "xác nhận" from same owner must NOT execute the cancelled proposal!
+    await coord.handleUtterance({
+      participantIdentity: USER_A,
+      speakerName: 'A',
+      text: 'xác nhận đi',
+      samples16k: new Float32Array(4000),
+      startedAt: 3000,
+      endedAt: 3500,
+    });
+    expect(executed).toHaveLength(1);
+    coord.dispose();
+  });
 });

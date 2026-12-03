@@ -48,6 +48,7 @@ export interface CommitProposalInput {
   organizationId: string;
   threadId?: string;
   writesOverride?: StagedWriteOperation[];
+  supportsIdempotencyKeyFn?: (toolName: string) => boolean;
   preflightFn: (writes: StagedWriteOperation[]) => Promise<{
     ok: boolean;
     items: Array<{ ok: boolean; error?: { code: string; message: string } }>;
@@ -57,6 +58,18 @@ export interface CommitProposalInput {
     data?: unknown;
     error?: { code: string; message: string };
   }>;
+}
+
+export interface CancelProposalInput {
+  proposalId: string;
+  actorId: string;
+  organizationId: string;
+  threadId?: string;
+}
+
+export interface CancelProposalOutput {
+  proposalId: string;
+  alreadyCancelled: boolean;
 }
 
 export interface CommitProposalOutput {
@@ -73,11 +86,14 @@ interface StoredProposalRecord {
   threadId: string;
   summary: string;
   writes: StagedWriteOperation[];
+  effectiveWrites?: StagedWriteOperation[];
+  partialResults?: Array<ProposalExecutionResultItem | null>;
   createdAt: string;
   expiresAtMs: number;
-  status: 'pending' | 'committed';
+  status: 'pending' | 'committing' | 'committed' | 'cancelled';
   commitResults?: ProposalExecutionResultItem[];
   committedAt?: string;
+  cancelledAt?: string;
 }
 
 export class ProposalStoreError extends Error {
@@ -87,7 +103,9 @@ export class ProposalStoreError extends Error {
       | 'PROPOSAL_EXPIRED'
       | 'PROPOSAL_FORBIDDEN'
       | 'PROPOSAL_IN_PROGRESS'
-      | 'PROPOSAL_PREFLIGHT_FAILED',
+      | 'PROPOSAL_PREFLIGHT_FAILED'
+      | 'PROPOSAL_CANCELLED'
+      | 'PROPOSAL_ALREADY_COMMITTED',
     message: string,
   ) {
     super(message);
@@ -253,7 +271,13 @@ export class ProposalStore {
           results: record.commitResults ?? [],
         };
       }
-      if (Date.now() >= record.expiresAtMs) {
+      if (record.status === 'cancelled') {
+        throw new ProposalStoreError(
+          'PROPOSAL_CANCELLED',
+          `Proposal ${record.proposalId} was cancelled and cannot be committed.`,
+        );
+      }
+      if (Date.now() >= record.expiresAtMs && record.status !== 'committing') {
         await this.kv.del(this.key(record.proposalId)).catch(() => undefined);
         throw new ProposalStoreError(
           'PROPOSAL_EXPIRED',
@@ -261,74 +285,147 @@ export class ProposalStore {
         );
       }
 
-      let effectiveWrites = record.writes;
-      if (input.writesOverride !== undefined) {
-        if (
-          !Array.isArray(input.writesOverride) ||
-          input.writesOverride.length === 0 ||
-          input.writesOverride.length > record.writes.length
-        ) {
-          throw new ProposalStoreError(
-            'PROPOSAL_FORBIDDEN',
-            'Patched draft writes must be a non-empty subset of staged writes.',
-          );
-        }
-        // Match each override item in order against original staged writes (preventing tool swap & locking projectId)
-        let cursor = 0;
-        const mergedList: StagedWriteOperation[] = [];
-        for (const patch of input.writesOverride) {
-          while (
-            cursor < record.writes.length &&
-            record.writes[cursor].name !== patch.name
+      const persistProgress = async (
+        nextRecord: StoredProposalRecord,
+      ): Promise<void> => {
+        const remainingTtl = Math.max(
+          60_000,
+          nextRecord.expiresAtMs - Date.now(),
+        );
+        await this.kv.setPx(
+          this.key(nextRecord.proposalId),
+          JSON.stringify(nextRecord),
+          remainingTtl,
+        );
+      };
+
+      const isResuming =
+        record.status === 'committing' && Array.isArray(record.effectiveWrites);
+
+      let effectiveWrites: StagedWriteOperation[];
+      let results: Array<ProposalExecutionResultItem | null>;
+
+      if (isResuming) {
+        // Resume the frozen write list & per-write checkpoint after a slow batch or crash.
+        effectiveWrites = record.effectiveWrites!;
+        results =
+          Array.isArray(record.partialResults) &&
+          record.partialResults.length === effectiveWrites.length
+            ? [...record.partialResults]
+            : new Array<ProposalExecutionResultItem | null>(
+                effectiveWrites.length,
+              ).fill(null);
+      } else {
+        effectiveWrites = record.writes;
+        if (input.writesOverride !== undefined) {
+          if (
+            !Array.isArray(input.writesOverride) ||
+            input.writesOverride.length === 0 ||
+            input.writesOverride.length > record.writes.length
           ) {
-            cursor++;
-          }
-          if (cursor >= record.writes.length) {
             throw new ProposalStoreError(
               'PROPOSAL_FORBIDDEN',
-              `Tool '${patch.name}' was not part of the original staged proposal.`,
+              'Patched draft writes must be a non-empty subset of staged writes.',
             );
           }
-          const orig = record.writes[cursor++];
-          mergedList.push({
-            name: orig.name,
-            args: {
-              ...orig.args,
-              ...patch.args,
-              ...(typeof orig.args.projectId === 'string' || record.projectId
-                ? { projectId: orig.args.projectId ?? record.projectId }
-                : {}),
-            },
-          });
+          // Match each override item in order against original staged writes (preventing tool swap & locking projectId)
+          let cursor = 0;
+          const mergedList: StagedWriteOperation[] = [];
+          for (const patch of input.writesOverride) {
+            while (
+              cursor < record.writes.length &&
+              record.writes[cursor].name !== patch.name
+            ) {
+              cursor++;
+            }
+            if (cursor >= record.writes.length) {
+              throw new ProposalStoreError(
+                'PROPOSAL_FORBIDDEN',
+                `Tool '${patch.name}' was not part of the original staged proposal.`,
+              );
+            }
+            const orig = record.writes[cursor++];
+            mergedList.push({
+              name: orig.name,
+              args: {
+                ...orig.args,
+                ...patch.args,
+                ...(typeof orig.args.projectId === 'string' || record.projectId
+                  ? { projectId: orig.args.projectId ?? record.projectId }
+                  : {}),
+              },
+            });
+          }
+          effectiveWrites = mergedList;
         }
-        effectiveWrites = mergedList;
+
+        // Attach a deterministic per-write idempotencyKey for every tool supporting one,
+        // so retries after a crash mid-write cannot create duplicate records.
+        effectiveWrites = effectiveWrites.map((write, idx) => {
+          const supportsKey = input.supportsIdempotencyKeyFn?.(write.name);
+          if (
+            !supportsKey ||
+            (typeof write.args.idempotencyKey === 'string' &&
+              write.args.idempotencyKey.trim().length > 0)
+          ) {
+            return write;
+          }
+          return {
+            name: write.name,
+            args: {
+              ...write.args,
+              idempotencyKey: `${record.proposalId}:w${idx}`,
+            },
+          };
+        });
+
+        // Mandatory live re-validation & preflight immediately before executing any write
+        const preflight = await input.preflightFn(effectiveWrites);
+        if (!preflight.ok) {
+          const firstErr = preflight.items.find((item) => !item.ok)?.error;
+          throw new ProposalStoreError(
+            'PROPOSAL_PREFLIGHT_FAILED',
+            firstErr?.message ??
+              'Live preflight permission/validation check failed before commit.',
+          );
+        }
+
+        results = new Array<ProposalExecutionResultItem | null>(
+          effectiveWrites.length,
+        ).fill(null);
+
+        // Freeze effectiveWrites and persist 'committing' checkpoint before write 0 runs.
+        await persistProgress({
+          ...record,
+          status: 'committing',
+          effectiveWrites,
+          partialResults: results,
+        });
       }
 
-      // Mandatory live re-validation & preflight immediately before executing any write
-      const preflight = await input.preflightFn(effectiveWrites);
-      if (!preflight.ok) {
-        const firstErr = preflight.items.find((item) => !item.ok)?.error;
-        throw new ProposalStoreError(
-          'PROPOSAL_PREFLIGHT_FAILED',
-          firstErr?.message ??
-            'Live preflight permission/validation check failed before commit.',
-        );
-      }
+      for (let idx = 0; idx < effectiveWrites.length; idx++) {
+        // Never re-execute an already-completed write on retry/resume.
+        if (results[idx] !== null) {
+          continue;
+        }
+        // Keep the commit lock alive across slow multi-write batches.
+        await this.kv
+          .setPx(this.lockKey(input.proposalId), lockToken, COMMIT_LOCK_TTL_MS)
+          .catch(() => undefined);
 
-      const results: ProposalExecutionResultItem[] = [];
-      for (const write of effectiveWrites) {
+        const write = effectiveWrites[idx];
         try {
           const res = await input.executeFn(write);
-          results.push({
+          results[idx] = {
             name: write.name,
             ok: res.ok,
             ...(res.data !== undefined ? { data: res.data } : {}),
             ...(res.error ? { error: res.error } : {}),
-          });
+          };
         } catch (error) {
           // Record failure without aborting commit state persistence so prior
           // already-executed writes are NEVER re-executed on a retry!
-          results.push({
+          results[idx] = {
             name: write.name,
             ok: false,
             error: {
@@ -338,22 +435,30 @@ export class ProposalStore {
                   ? error.message
                   : 'Unexpected tool execution error.',
             },
-          });
+          };
         }
+
+        // Persist per-write progress immediately so crash/lock-expiry resume skips idx.
+        await persistProgress({
+          ...record,
+          status: 'committing',
+          effectiveWrites,
+          partialResults: results,
+        });
       }
 
+      const finalResults = results.filter(
+        (item): item is ProposalExecutionResultItem => item !== null,
+      );
       const updated: StoredProposalRecord = {
         ...record,
         status: 'committed',
-        commitResults: results,
+        effectiveWrites,
+        partialResults: finalResults,
+        commitResults: finalResults,
         committedAt: new Date().toISOString(),
       };
-      const remainingTtl = Math.max(60_000, record.expiresAtMs - Date.now());
-      await this.kv.setPx(
-        this.key(record.proposalId),
-        JSON.stringify(updated),
-        remainingTtl,
-      );
+      await persistProgress(updated);
 
       this.logger.log(
         JSON.stringify({
@@ -362,16 +467,95 @@ export class ProposalStore {
           actorId: record.actorId,
           organizationId: record.organizationId,
           projectId: record.projectId,
-          writeCount: record.writes.length,
-          succeeded: results.filter((r) => r.ok).length,
+          writeCount: effectiveWrites.length,
+          succeeded: finalResults.filter((r) => r.ok).length,
         }),
       );
 
       return {
         proposalId: record.proposalId,
         alreadyCommitted: false,
-        results,
+        results: finalResults,
       };
+    } finally {
+      const lKey = this.lockKey(input.proposalId);
+      if (this.kv.delIfMatch) {
+        await this.kv.delIfMatch(lKey, lockToken).catch(() => undefined);
+      } else {
+        await this.kv.del(lKey).catch(() => undefined);
+      }
+    }
+  }
+
+  async cancel(input: CancelProposalInput): Promise<CancelProposalOutput> {
+    const lockToken = `${input.actorId}:${randomBytes(8).toString('hex')}`;
+    const lockAcquired = await this.kv.setNxPx(
+      this.lockKey(input.proposalId),
+      lockToken,
+      COMMIT_LOCK_TTL_MS,
+    );
+    if (!lockAcquired) {
+      throw new ProposalStoreError(
+        'PROPOSAL_IN_PROGRESS',
+        `Proposal ${input.proposalId} is currently being committed.`,
+      );
+    }
+
+    try {
+      const raw = await this.kv.get(this.key(input.proposalId));
+      if (!raw) {
+        throw new ProposalStoreError(
+          'PROPOSAL_EXPIRED',
+          `Proposal ${input.proposalId} does not exist or has expired.`,
+        );
+      }
+      const record = JSON.parse(raw) as StoredProposalRecord;
+      if (
+        record.actorId !== input.actorId ||
+        record.organizationId !== input.organizationId
+      ) {
+        throw new ProposalStoreError(
+          'PROPOSAL_FORBIDDEN',
+          'Proposal is bound to a different actor or organization.',
+        );
+      }
+      if (
+        input.threadId &&
+        record.threadId &&
+        record.threadId !== input.threadId
+      ) {
+        throw new ProposalStoreError(
+          'PROPOSAL_FORBIDDEN',
+          'Proposal is bound to a different conversation thread.',
+        );
+      }
+      if (record.status === 'cancelled') {
+        return { proposalId: record.proposalId, alreadyCancelled: true };
+      }
+      if (record.status === 'committed') {
+        throw new ProposalStoreError(
+          'PROPOSAL_ALREADY_COMMITTED',
+          `Proposal ${record.proposalId} was already committed and cannot be cancelled.`,
+        );
+      }
+      if (record.status === 'committing') {
+        throw new ProposalStoreError(
+          'PROPOSAL_IN_PROGRESS',
+          `Proposal ${record.proposalId} is currently being committed.`,
+        );
+      }
+      const updated: StoredProposalRecord = {
+        ...record,
+        status: 'cancelled',
+        cancelledAt: new Date().toISOString(),
+      };
+      const remainingTtl = Math.max(60_000, record.expiresAtMs - Date.now());
+      await this.kv.setPx(
+        this.key(record.proposalId),
+        JSON.stringify(updated),
+        remainingTtl,
+      );
+      return { proposalId: record.proposalId, alreadyCancelled: false };
     } finally {
       const lKey = this.lockKey(input.proposalId);
       if (this.kv.delIfMatch) {

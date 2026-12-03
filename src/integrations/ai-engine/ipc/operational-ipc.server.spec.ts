@@ -1,5 +1,9 @@
 import * as net from 'net';
 import { ConfigService } from '@nestjs/config';
+import { Types } from 'mongoose';
+import { AccessTokenService } from '../../../services/iam/application/authentication/access-token.service';
+import { AuthenticationApplicationService } from '../../../services/iam/application/authentication/authentication.application.service';
+import { IamActorContextService } from '../../../services/iam/application/projects/iam-actor-context.service';
 import {
   RunCapabilityStore,
   type CapabilityKvBackend,
@@ -444,5 +448,383 @@ describe('OperationalIpcServer (real TCP loopback socket + MsgPack framing)', ()
     });
     const privFirst = (privResp.results as Array<{ ok: boolean }>)[0];
     expect(privFirst.ok).toBe(true);
+  });
+
+  it('PR #167 P1: blocks role-restricted reads (work reports, handovers, member candidates) in ROOM scope while allowing them in PRIVATE scope', async () => {
+    const roomCap = await capStore.mint({
+      actorId: ACTOR_ID,
+      organizationId: ORG_ID,
+      projectId: PROJECT_OK,
+      allowedProjectIds: [PROJECT_OK],
+      threadId: 'meeting-voice:m1:a1',
+      authorizationHeader: 'Bearer valid-token',
+      voiceScope: 'ROOM',
+    });
+    const roomResp = await sendFrameOverTcp(port, {
+      v: 1,
+      id: 'rr-room',
+      op: 'tools.call_batch',
+      cap: roomCap.capability,
+      depth: 0,
+      calls: [
+        {
+          name: 'continuum_list_work_reports',
+          args: { projectId: PROJECT_OK, scope: 'LEADER' },
+        },
+        {
+          name: 'continuum_list_handovers',
+          args: { projectId: PROJECT_OK },
+        },
+        {
+          name: 'continuum_manage_project_members',
+          args: { projectId: PROJECT_OK, action: 'LIST_CANDIDATES' },
+        },
+      ],
+    });
+    expect(roomResp.ok).toBe(true);
+    const results = roomResp.results as Array<{
+      ok: boolean;
+      error?: { code: string };
+    }>;
+    expect(results).toHaveLength(3);
+    for (const r of results) {
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('SCOPE_NOT_ALLOWED_IN_ROOM_VOICE');
+    }
+
+    // Same work-reports read succeeds in PRIVATE voiceScope
+    mcpToolsMock.callTool.mockResolvedValueOnce({
+      content: [],
+      structuredContent: { data: [{ id: 'wr-1', status: 'APPROVED' }] },
+    });
+    const privCap = await capStore.mint({
+      actorId: ACTOR_ID,
+      organizationId: ORG_ID,
+      projectId: PROJECT_OK,
+      allowedProjectIds: [PROJECT_OK],
+      threadId: 'meeting-voice:m1:a1',
+      authorizationHeader: 'Bearer valid-token',
+      voiceScope: 'PRIVATE',
+    });
+    const privResp = await sendFrameOverTcp(port, {
+      v: 1,
+      id: 'rr-priv',
+      op: 'tools.call_batch',
+      cap: privCap.capability,
+      depth: 0,
+      calls: [
+        {
+          name: 'continuum_list_work_reports',
+          args: { projectId: PROJECT_OK, scope: 'LEADER' },
+        },
+      ],
+    });
+    expect((privResp.results as Array<{ ok: boolean }>)[0].ok).toBe(true);
+  });
+
+  it('PR #167 P1: proposals.cancel permanently invalidates a staged proposal so later commit is rejected', async () => {
+    const created = await sendFrameOverTcp(port, {
+      v: 1,
+      id: 'can-create',
+      op: 'proposals.create',
+      cap: validCap,
+      depth: 0,
+      thread_id: 'thread-1',
+      summary: 'Create task to cancel',
+      writes: [
+        {
+          name: 'continuum_create_task',
+          args: { projectId: PROJECT_OK, title: 'Cancelled task' },
+        },
+      ],
+    });
+    expect(created.ok).toBe(true);
+    const proposalId = created.proposal_id as string;
+
+    const cancelled = await sendFrameOverTcp(port, {
+      v: 1,
+      id: 'can-exec',
+      op: 'proposals.cancel',
+      cap: validCap,
+      depth: 0,
+      proposal_id: proposalId,
+    });
+    expect(cancelled.ok).toBe(true);
+    expect(cancelled.already_cancelled).toBe(false);
+
+    // Subsequent commit MUST fail with PROPOSAL_CANCELLED and zero tool executions
+    mcpToolsMock.callTool.mockClear();
+    const commitAfterCancel = await sendFrameOverTcp(port, {
+      v: 1,
+      id: 'can-commit',
+      op: 'proposals.commit',
+      cap: validCap,
+      depth: 0,
+      proposal_id: proposalId,
+    });
+    expect(commitAfterCancel.ok).toBe(false);
+    expect((commitAfterCancel.error as { code: string }).code).toBe(
+      'PROPOSAL_CANCELLED',
+    );
+    expect(mcpToolsMock.callTool).not.toHaveBeenCalled();
+  });
+
+  it('PR #167 P1: ProposalStore persists per-write progress & deterministic idempotencyKey so retries never re-run completed writes', async () => {
+    const kvMap = new Map<string, string>();
+    const kv = {
+      get: (k: string) => Promise.resolve(kvMap.get(k) ?? null),
+      setPx: (k: string, v: string) => {
+        kvMap.set(k, v);
+        return Promise.resolve();
+      },
+      setNxPx: (k: string, v: string) => {
+        if (kvMap.has(k)) return Promise.resolve(false);
+        kvMap.set(k, v);
+        return Promise.resolve(true);
+      },
+      del: (k: string) => {
+        kvMap.delete(k);
+        return Promise.resolve();
+      },
+    };
+    const store = new ProposalStore(new ConfigService({}), kv);
+    const created = await store.create({
+      actorId: ACTOR_ID,
+      organizationId: ORG_ID,
+      projectId: PROJECT_OK,
+      threadId: 'thread-batch',
+      summary: '2 tasks',
+      writes: [
+        {
+          name: 'continuum_create_task',
+          args: { projectId: PROJECT_OK, title: 'Task 1' },
+        },
+        {
+          name: 'continuum_create_task',
+          args: { projectId: PROJECT_OK, title: 'Task 2' },
+        },
+      ],
+    });
+
+    const executedCalls: Array<{ title: unknown; idempotencyKey: unknown }> =
+      [];
+    // Simulate a process crash right after write 0 persists, before write 1 finishes:
+    // we inject a crash on kv.setPx during write 1 by aborting on the 2nd executeFn call
+    // after write 0 already persisted its checkpoint.
+    let firstAttempt = true;
+    await expect(
+      store.commit({
+        proposalId: created.proposalId,
+        actorId: ACTOR_ID,
+        organizationId: ORG_ID,
+        threadId: 'thread-batch',
+        supportsIdempotencyKeyFn: (name) => name === 'continuum_create_task',
+        preflightFn: () =>
+          Promise.resolve({ ok: true, items: [{ ok: true }, { ok: true }] }),
+        executeFn: (write) => {
+          executedCalls.push({
+            title: write.args.title,
+            idempotencyKey: write.args.idempotencyKey,
+          });
+          if (write.args.title === 'Task 2' && firstAttempt) {
+            firstAttempt = false;
+            // Simulate hard process exit (release lock externally and reject before write 1 persists)
+            kvMap.delete(`continuum:ai:op-proposal-lock:${created.proposalId}`);
+            throw new Error('SIMULATED_CRASH');
+          }
+          return Promise.resolve({
+            ok: true,
+            data: { title: write.args.title },
+          });
+        },
+      }),
+    ).resolves.toBeDefined();
+
+    // Now test genuine mid-batch crash recovery where status='committing' and partialResults=[done, null]
+    const created2 = await store.create({
+      actorId: ACTOR_ID,
+      organizationId: ORG_ID,
+      projectId: PROJECT_OK,
+      threadId: 'thread-batch-2',
+      summary: '2 tasks resume',
+      writes: [
+        {
+          name: 'continuum_create_task',
+          args: { projectId: PROJECT_OK, title: 'Already Done' },
+        },
+        {
+          name: 'continuum_create_task',
+          args: { projectId: PROJECT_OK, title: 'Pending Second' },
+        },
+      ],
+    });
+    const rawKey = `continuum:ai:op-proposal:${created2.proposalId}`;
+    const stored = JSON.parse(kvMap.get(rawKey)!) as Record<string, unknown>;
+    stored.status = 'committing';
+    stored.effectiveWrites = [
+      {
+        name: 'continuum_create_task',
+        args: {
+          projectId: PROJECT_OK,
+          title: 'Already Done',
+          idempotencyKey: `${created2.proposalId}:w0`,
+        },
+      },
+      {
+        name: 'continuum_create_task',
+        args: {
+          projectId: PROJECT_OK,
+          title: 'Pending Second',
+          idempotencyKey: `${created2.proposalId}:w1`,
+        },
+      },
+    ];
+    stored.partialResults = [
+      { name: 'continuum_create_task', ok: true, data: { key: 'BE-1' } },
+      null,
+    ];
+    kvMap.set(rawKey, JSON.stringify(stored));
+
+    const resumedCalls: Array<{ title: unknown; idempotencyKey: unknown }> = [];
+    const resumed = await store.commit({
+      proposalId: created2.proposalId,
+      actorId: ACTOR_ID,
+      organizationId: ORG_ID,
+      threadId: 'thread-batch-2',
+      supportsIdempotencyKeyFn: (name) => name === 'continuum_create_task',
+      preflightFn: () => Promise.resolve({ ok: true, items: [] }),
+      executeFn: (write) => {
+        resumedCalls.push({
+          title: write.args.title,
+          idempotencyKey: write.args.idempotencyKey,
+        });
+        return Promise.resolve({ ok: true, data: { key: 'BE-2' } });
+      },
+    });
+    // Write 0 MUST NOT re-execute! Only Write 1 runs, with stable deterministic idempotencyKey.
+    expect(resumedCalls).toEqual([
+      {
+        title: 'Pending Second',
+        idempotencyKey: `${created2.proposalId}:w1`,
+      },
+    ]);
+    expect(resumed.results).toHaveLength(2);
+    expect(resumed.results[0].data).toEqual({ key: 'BE-1' });
+    expect(resumed.results[1].data).toEqual({ key: 'BE-2' });
+    // First batch also attached deterministic idempotencyKey per write index!
+    expect(executedCalls[0].idempotencyKey).toBe(`${created.proposalId}:w0`);
+    expect(executedCalls[1].idempotencyKey).toBe(`${created.proposalId}:w1`);
+  });
+
+  it('PR #167 P1: mintShortLivedMeetingActorBearer mints a session-bound JWT accepted by real AuthenticationApplicationService.getCurrentIdentity', async () => {
+    const jwtSecret =
+      'test-meeting-voice-jwt-secret-must-be-at-least-32-chars!!';
+    const tokenConfig = new ConfigService({ JWT_SECRET: jwtSecret });
+    const realAccessTokens = new AccessTokenService(tokenConfig);
+    const activeSid = '550e8400-e29b-41d4-a716-446655440000';
+
+    let sessionActive = true;
+    const fakeDb = {
+      collection: (name: string) => ({
+        findOne: jest.fn(() => {
+          if (name === 'users') {
+            return Promise.resolve({
+              _id: new Types.ObjectId(ACTOR_ID),
+              email: 'an@continuum.vn',
+              fullName: 'Nguyen An',
+              status: 'ACTIVE',
+              mutationFence: 2,
+            });
+          }
+          if (name === 'organization_memberships') {
+            return Promise.resolve({
+              _id: new Types.ObjectId(),
+              roles: ['PROJECT_LEADER'],
+            });
+          }
+          if (name === 'project_memberships' || name === 'projects') {
+            return Promise.resolve({ _id: new Types.ObjectId() });
+          }
+          if (name === 'refresh_sessions') {
+            return Promise.resolve(
+              sessionActive
+                ? {
+                    _id: new Types.ObjectId(),
+                    sessionId: activeSid,
+                    userFence: 2,
+                  }
+                : null,
+            );
+          }
+          return Promise.resolve(null);
+        }),
+      }),
+    };
+
+    const realAuth = new AuthenticationApplicationService(
+      {
+        findProfileById: jest.fn().mockResolvedValue({
+          id: ACTOR_ID,
+          name: 'Nguyen An',
+          status: 'ACTIVE',
+          mutationFence: 2,
+        }),
+        findActiveOrganizationMembershipIds: jest
+          .fn()
+          .mockResolvedValue([ORG_ID]),
+        hasActiveRefreshSession: jest
+          .fn()
+          .mockImplementation((_sub: string, sid: string) =>
+            Promise.resolve(sessionActive && sid === activeSid),
+          ),
+      } as never,
+      {} as never,
+      {
+        resolveForUser: jest.fn().mockResolvedValue({
+          outcome: 'RESOLVED',
+          context: { orgId: ORG_ID, roles: ['PROJECT_LEADER'] },
+        }),
+      },
+      {} as never,
+      realAccessTokens,
+      {
+        isTokenRevoked: jest.fn().mockResolvedValue(false),
+      } as never,
+      {} as never,
+      {} as never,
+    );
+
+    const iamCtx = new IamActorContextService(
+      realAuth,
+      { db: fakeDb } as never,
+      realAccessTokens,
+    );
+
+    const minted = await iamCtx.mintShortLivedMeetingActorBearer(
+      ACTOR_ID,
+      ORG_ID,
+      PROJECT_OK,
+    );
+    expect(minted).not.toBeNull();
+
+    // Real AuthenticationApplicationService.getCurrentIdentity MUST accept the minted meeting bearer!
+    const verified = await realAuth.getCurrentIdentity(
+      minted!.bearerHeader,
+      undefined,
+    );
+    expect(verified).toMatchObject({
+      id: ACTOR_ID,
+      organizationId: ORG_ID,
+      roles: ['PROJECT_LEADER'],
+    });
+
+    // When the participant logs out (no active refresh session), both minting & verification fail closed!
+    sessionActive = false;
+    await expect(
+      iamCtx.mintShortLivedMeetingActorBearer(ACTOR_ID, ORG_ID, PROJECT_OK),
+    ).resolves.toBeNull();
+    await expect(
+      realAuth.getCurrentIdentity(minted!.bearerHeader, undefined),
+    ).rejects.toThrow();
   });
 });

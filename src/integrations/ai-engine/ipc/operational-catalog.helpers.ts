@@ -18,11 +18,21 @@ export const OPERATIONAL_TOOL_DENYLIST: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Tools accessing personal inbox/private cross-project state that MUST NOT execute
- * when a Run Capability is minted in shared `ROOM` meeting voice mode (O4.2).
+ * Tools accessing personal inbox, cross-project listings, or role/participant-restricted
+ * records (leader work reports, handovers, org-wide member candidates, actor context)
+ * that ordinary project listeners in a shared meeting room may not be permitted to see.
+ * These MUST NOT execute when a Run Capability is minted in shared `ROOM` voice mode;
+ * route them strictly to `PRIVATE` mode instead.
  */
 export const ROOM_VOICE_PERSONAL_TOOL_DENYLIST: ReadonlySet<string> = new Set([
   'continuum_notifications',
+  'continuum_list_work_reports',
+  'continuum_list_handovers',
+  'continuum_get_handover',
+  'continuum_preview_departing_handover',
+  'continuum_manage_project_members',
+  'continuum_get_context',
+  'continuum_list_projects',
 ]);
 
 /**

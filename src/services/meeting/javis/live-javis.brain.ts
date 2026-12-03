@@ -333,8 +333,32 @@ export class LiveJavisBrain implements JavisBrainPort {
       rawType === 'javis.cmd.proposal_action' &&
       (input.payload.action === 'confirm' || input.payload.action === 'cancel')
     ) {
-      const pending = this.coordinator.getPendingProposal();
-      if (!pending || pending.actorId !== actorId) {
+      const requestedProposalId =
+        typeof input.payload.proposalId === 'string'
+          ? input.payload.proposalId.trim()
+          : '';
+      const pending = requestedProposalId
+        ? this.coordinator.getPendingProposalById(requestedProposalId)
+        : null;
+      if (!pending) {
+        await this.transport.publishVoiceData(
+          {
+            v: 1,
+            type: 'javis.turn.final',
+            turnId: randomUUID(),
+            scope: 'PRIVATE',
+            speakerId: actorId,
+            speakerName,
+            output:
+              'Đề xuất thao tác này không còn hiệu lực hoặc đã được thay thế bởi bản nháp mới hơn.',
+            citations: [],
+            tsMs: Date.now(),
+          },
+          [input.participantIdentity],
+        );
+        return;
+      }
+      if (pending.actorId !== actorId) {
         await this.transport.publishVoiceData(
           {
             v: 1,
@@ -345,6 +369,25 @@ export class LiveJavisBrain implements JavisBrainPort {
             speakerName,
             output:
               'Chỉ thành viên khởi tạo đề xuất mới có quyền xác nhận hoặc hủy thao tác này.',
+            citations: [],
+            tsMs: Date.now(),
+          },
+          [input.participantIdentity],
+        );
+        return;
+      }
+      const pendingScope: 'ROOM' | 'PRIVATE' = pending.scope ?? 'ROOM';
+      if (pendingScope === 'PRIVATE' && scope !== 'PRIVATE') {
+        await this.transport.publishVoiceData(
+          {
+            v: 1,
+            type: 'javis.turn.final',
+            turnId: randomUUID(),
+            scope: 'PRIVATE',
+            speakerId: actorId,
+            speakerName,
+            output:
+              'Bản nháp riêng tư chỉ có thể được xác nhận hoặc hủy từ kênh riêng của bạn.',
             citations: [],
             tsMs: Date.now(),
           },
@@ -364,16 +407,19 @@ export class LiveJavisBrain implements JavisBrainPort {
               typeof (w as { args?: unknown }).args === 'object',
           )
         : undefined;
-      this.coordinator.registerPendingProposal(null);
+      const consumed = this.coordinator.consumePendingProposal(
+        pending.proposalId,
+      );
+      if (!consumed) return;
       await this.runTurn({
         actorId,
         speakerName,
-        scope,
+        scope: pendingScope,
         query: replyWord,
         pendingProposal: {
-          proposalId: pending.proposalId,
-          summary: pending.summary,
-          expiresAt: new Date(pending.expiresAtMs).toISOString(),
+          proposalId: consumed.proposalId,
+          summary: consumed.summary,
+          expiresAt: new Date(consumed.expiresAtMs).toISOString(),
           ...(rawPatched && rawPatched.length > 0
             ? { patchedWrites: rawPatched }
             : {}),
@@ -585,6 +631,7 @@ export class LiveJavisBrain implements JavisBrainPort {
           this.coordinator.registerPendingProposal({
             proposalId: step.proposal_id,
             actorId: input.actorId,
+            scope: input.scope,
             summary,
             expiresAtMs: Date.parse(expiresIso) || Date.now() + 600_000,
           });
