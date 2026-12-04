@@ -3883,19 +3883,46 @@ export class HandoverWorkflowService {
       }
     }
 
-    let clarificationOwnerId = handover.assignedLeaderId;
-    if (
-      dto.decision === 'NEEDS_CLARIFICATION' &&
-      typeof this.iamScope?.resolveActiveProjectMemberScope === 'function'
-    ) {
-      const departingScope =
-        await this.iamScope.resolveActiveProjectMemberScope(
+    let clarificationOwnerId: string | undefined;
+    if (dto.decision === 'NEEDS_CLARIFICATION') {
+      for (const userId of new Set([
+        handover.departingUserId,
+        handover.assignedLeaderId,
+      ])) {
+        const member = await this.iamScope.resolveActiveProjectMemberScope(
           actor.organizationId,
           actor.projectId,
-          handover.departingUserId,
+          userId,
         );
-      if (departingScope.isProjectMember) {
-        clarificationOwnerId = handover.departingUserId;
+        if (!member.isProjectMember) continue;
+
+        const evaluations = await this.sourcesService.evaluateSourceRefsMap(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            userId,
+            ...member,
+          },
+          deps,
+        );
+        if (
+          deps.every((dep) => {
+            const evaluation = evaluations.get(sourceRefKey(dep));
+            return evaluation?.eligible && evaluation.readable;
+          })
+        ) {
+          clarificationOwnerId = userId;
+          break;
+        }
+      }
+
+      if (!clarificationOwnerId) {
+        throw new ConflictException({
+          code: 'CLARIFICATION_OWNER_UNAVAILABLE',
+          message:
+            'No assigned participant can read the sources needed to answer. Ask the project leader to review source access.',
+          details: {},
+        });
       }
     }
 
@@ -3928,6 +3955,56 @@ export class HandoverWorkflowService {
                   'Concurrent handover version or assignment epoch update detected.',
                 details: {},
               });
+            }
+
+            if (clarificationOwnerId) {
+              const existingFollow = await this.repository.followUps
+                .findOne({
+                  schemaVersion: 2,
+                  ...scope,
+                  handoverId: handover._id,
+                  revisionId: revision._id,
+                  itemId: targetItem.itemId,
+                })
+                .session(session)
+                .lean<StoredFollowUpDoc>()
+                .exec();
+              if (existingFollow) {
+                throw new ConflictException({
+                  code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
+                  message:
+                    'This item already has a follow-up. Review it with the project leader before requesting clarification.',
+                  details: { itemId: cleanItemId },
+                });
+              }
+
+              const now = Date.now();
+              const dueAt =
+                handover.targetCompletionDate.getTime() > now
+                  ? handover.targetCompletionDate
+                  : new Date(now + 7 * 24 * 60 * 60 * 1000);
+              await this.repository.followUps.create(
+                [
+                  {
+                    _id: new Types.ObjectId(),
+                    schemaVersion: 2,
+                    ...scope,
+                    handoverId: handover._id,
+                    revisionId: revision._id,
+                    itemId: targetItem.itemId,
+                    kind: 'KNOWLEDGE_GAP',
+                    isRequired: true,
+                    ownerUserId: clarificationOwnerId,
+                    reason: dto.note,
+                    dueAt,
+                    status: 'OPEN',
+                    version: 1,
+                    createdBy: actor.userId,
+                    resolvedAt: null,
+                  },
+                ],
+                { session },
+              );
             }
 
             const seq = await this.repository.nextSequence(
@@ -3967,81 +4044,6 @@ export class HandoverWorkflowService {
               ],
               { session },
             );
-
-            // Route B's clarification request into a trackable A-B follow-up (isRequired: true
-            // so it never falsely counts as a Leader-approved optional gap exception).
-            if (
-              dto.decision === 'NEEDS_CLARIFICATION' &&
-              typeof this.repository.followUps?.findOne === 'function' &&
-              typeof this.repository.followUps?.create === 'function'
-            ) {
-              const existingFollow = await this.repository.followUps
-                .findOne({
-                  schemaVersion: 2,
-                  ...scope,
-                  handoverId: handover._id,
-                  revisionId: revision._id,
-                  itemId: targetItem.itemId,
-                })
-                .session(session)
-                .lean<StoredFollowUpDoc>()
-                .exec();
-              const dueAt =
-                handover.targetCompletionDate.getTime() > Date.now()
-                  ? handover.targetCompletionDate
-                  : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-              if (!existingFollow) {
-                await this.repository.followUps.create(
-                  [
-                    {
-                      _id: new Types.ObjectId(),
-                      schemaVersion: 2,
-                      organizationId: handover.organizationId,
-                      projectId: handover.projectId,
-                      handoverId: handover._id,
-                      revisionId: revision._id,
-                      itemId: targetItem.itemId,
-                      kind: 'KNOWLEDGE_GAP',
-                      isRequired: true,
-                      ownerUserId: clarificationOwnerId,
-                      reason: dto.note.trim(),
-                      dueAt,
-                      status: 'OPEN',
-                      version: 1,
-                      createdBy: actor.userId,
-                      resolvedAt: null,
-                    },
-                  ],
-                  { session },
-                );
-              } else if (
-                existingFollow.isRequired &&
-                typeof this.repository.followUps?.findOneAndUpdate ===
-                  'function'
-              ) {
-                await this.repository.followUps
-                  .findOneAndUpdate(
-                    { _id: existingFollow._id, ...scope },
-                    {
-                      $set: {
-                        ownerUserId: clarificationOwnerId,
-                        reason: dto.note.trim(),
-                        dueAt,
-                        status: 'OPEN',
-                        resolvedAt: null,
-                      },
-                      $unset: {
-                        resolvedBy: 1,
-                        resolutionNote: 1,
-                        resolutionEvidenceId: 1,
-                      },
-                      $inc: { version: 1 },
-                    },
-                    { new: true, session },
-                  )
-                  .exec();
-              }
-            }
 
             await this.repository.createOrClaimCommandOperation(
               {
@@ -5047,6 +5049,15 @@ export class HandoverWorkflowService {
           .session(session)
           .lean<StoredFollowUpDoc>()
           .exec();
+
+        if (existingFollow?.isRequired) {
+          throw new ConflictException({
+            code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
+            message:
+              'This item has a knowledge follow-up. Review it before applying an optional gap exception.',
+            details: { itemId: cleanItemId },
+          });
+        }
 
         let followDoc: StoredFollowUpDoc;
         if (existingFollow) {

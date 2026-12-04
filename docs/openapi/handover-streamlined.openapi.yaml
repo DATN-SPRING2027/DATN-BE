@@ -96,6 +96,8 @@ paths:
                     properties:
                       progress:
                         $ref: '#/components/schemas/HandoverSummaryProgress'
+                  readinessSummary:
+                    $ref: '#/components/schemas/HandoverReadinessSummary'
                   participantView:
                     oneOf:
                       - $ref: '#/components/schemas/ParticipantView'

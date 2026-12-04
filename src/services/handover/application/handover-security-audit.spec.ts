@@ -13,7 +13,10 @@ import type { HandoverProjectActorContext } from '../../iam/application/projects
 import { HandoverAiService } from './handover-ai.service';
 import { HandoverTransferService } from './handover-transfer.service';
 import { HandoverWorkflowService } from './handover-workflow.service';
-import { validateSubmitEvidence } from './handover.validation';
+import {
+  validateAcknowledgeRequest,
+  validateSubmitEvidence,
+} from './handover.validation';
 import type {
   StoredAcceptanceDoc,
   StoredFollowUpDoc,
@@ -2888,7 +2891,24 @@ describe('Handover Security & Performance Audit Regressions', () => {
       expect(inspectTasksCurrentState).toHaveBeenCalledTimes(1);
     });
 
-    it('routes NEEDS_CLARIFICATION acknowledgement to an OPEN isRequired=true follow-up owned by active Departing A (or Leader D when A is inactive)', async () => {
+    it('rejects a blank clarification question before writing the item acknowledgement', () => {
+      const request = {
+        revisionId: oid().toHexString(),
+        contentVersion: 1,
+        assignmentVersion: 1,
+        decision: 'NEEDS_CLARIFICATION',
+        note: '   ',
+      };
+      expect(() => validateAcknowledgeRequest(request)).toThrow(
+        BadRequestException,
+      );
+      expect(
+        validateAcknowledgeRequest({ ...request, note: '  Where is it?  ' })
+          .note,
+      ).toBe('Where is it?');
+    });
+
+    it('routes clarifications to a readable owner and preserves existing follow-ups', async () => {
       const orgObj = oid();
       const projObj = oid();
       const handoverObj = oid();
@@ -2898,7 +2918,21 @@ describe('Handover Security & Performance Audit Regressions', () => {
       const departingId = oid().toHexString();
       const successorId = oid().toHexString();
 
-      const runCase = async (departingActive: boolean) => {
+      const sourceId = oid().toHexString();
+      const runCase = async ({
+        departingActive = true,
+        departingCanRead = true,
+        leaderCanRead = true,
+        existingFollowUp = null,
+      }: {
+        departingActive?: boolean;
+        departingCanRead?: boolean;
+        leaderCanRead?: boolean;
+        existingFollowUp?: {
+          isRequired: boolean;
+          status: 'OPEN' | 'RESOLVED';
+        } | null;
+      } = {}) => {
         const createdFollowUps: Array<Record<string, unknown>> = [];
         const handoverDoc: StoredHandoverDoc = {
           _id: handoverObj,
@@ -2948,7 +2982,9 @@ describe('Handover Security & Performance Audit Regressions', () => {
               isRequired: true,
               evidenceRequired: false,
               requirement: 'Understand',
-              sources: [],
+              sources: [
+                { kind: 'PROJECT_DOCUMENT', id: sourceId, version: '1' },
+              ],
               citations: [],
               dependencyFingerprint: 'fp-1',
             },
@@ -2977,7 +3013,7 @@ describe('Handover Security & Performance Audit Regressions', () => {
           revisions: { findOne: jest.fn(() => makeQuery(revDoc)) },
           acceptances: { create: jest.fn().mockResolvedValue([]) },
           followUps: {
-            findOne: jest.fn(() => makeQuery(null)),
+            findOne: jest.fn(() => makeQuery(existingFollowUp)),
             create: jest.fn((docs: Array<Record<string, unknown>>) => {
               createdFollowUps.push(...docs);
               return Promise.resolve(docs);
@@ -3003,22 +3039,42 @@ describe('Handover Security & Performance Audit Regressions', () => {
           }),
           assertValidCsrf: jest.fn(),
           resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
-          resolveActiveProjectMemberScope: jest.fn().mockResolvedValue({
-            isProjectMember: departingActive,
-            isProjectLeader: false,
-          }),
+          resolveActiveProjectMemberScope: jest.fn(
+            (_orgId: string, _projectId: string, userId: string) =>
+              Promise.resolve({
+                isProjectMember: userId === leaderId || departingActive,
+                isProjectLeader: userId === leaderId,
+              }),
+          ),
         };
         const workflow = new HandoverWorkflowService(
           repo as never,
           iamScope as never,
           {
-            evaluateSourceRefsMap: jest.fn().mockResolvedValue(new Map()),
+            evaluateSourceRefsMap: jest.fn(({ userId }: { userId: string }) =>
+              Promise.resolve(
+                new Map([
+                  [
+                    `PROJECT_DOCUMENT:${sourceId}:1`,
+                    {
+                      eligible: true,
+                      readable:
+                        userId === departingId
+                          ? departingCanRead
+                          : userId === leaderId
+                            ? leaderCanRead
+                            : true,
+                    },
+                  ],
+                ]),
+              ),
+            ),
           } as never,
           {} as never,
           {} as never,
           {} as never,
         );
-        await workflow.acknowledgeHandoverItem(
+        const result = workflow.acknowledgeHandoverItem(
           projObj.toHexString(),
           handoverObj.toHexString(),
           itemId.toHexString(),
@@ -3035,10 +3091,23 @@ describe('Handover Security & Performance Audit Regressions', () => {
             authorization: 'Bearer token',
           },
         );
+        if (existingFollowUp || !leaderCanRead) {
+          await expect(result).rejects.toMatchObject({
+            response: {
+              code: existingFollowUp
+                ? 'ITEM_FOLLOW_UP_ALREADY_EXISTS'
+                : 'CLARIFICATION_OWNER_UNAVAILABLE',
+            },
+          });
+          expect(repo.acceptances.create).not.toHaveBeenCalled();
+          expect(repo.followUps.create).not.toHaveBeenCalled();
+        } else {
+          await result;
+        }
         return createdFollowUps;
       };
 
-      const activeCase = await runCase(true);
+      const activeCase = await runCase();
       expect(activeCase).toHaveLength(1);
       expect(activeCase[0]).toMatchObject({
         isRequired: true,
@@ -3048,12 +3117,23 @@ describe('Handover Security & Performance Audit Regressions', () => {
         status: 'OPEN',
       });
 
-      const inactiveCase = await runCase(false);
+      const inactiveCase = await runCase({ departingActive: false });
       expect(inactiveCase).toHaveLength(1);
       expect(inactiveCase[0]).toMatchObject({
         isRequired: true,
         ownerUserId: leaderId,
         status: 'OPEN',
+      });
+
+      const unreadableCase = await runCase({ departingCanRead: false });
+      expect(unreadableCase[0]).toMatchObject({ ownerUserId: leaderId });
+
+      await runCase({ departingCanRead: false, leaderCanRead: false });
+      await runCase({
+        existingFollowUp: { isRequired: false, status: 'OPEN' },
+      });
+      await runCase({
+        existingFollowUp: { isRequired: true, status: 'RESOLVED' },
       });
     });
   });
