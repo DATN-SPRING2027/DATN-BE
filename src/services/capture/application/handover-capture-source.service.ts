@@ -1182,4 +1182,60 @@ export class HandoverCaptureSourceService {
       content: para.slice(0, 8000),
     }));
   }
+
+  async countConfirmedNotesByTaskIds(
+    organizationId: string,
+    projectId: string,
+    taskIds: readonly string[],
+  ): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    if (
+      !this.connection?.db ||
+      !OBJECT_ID_RE.test(organizationId) ||
+      !OBJECT_ID_RE.test(projectId)
+    ) {
+      return out;
+    }
+    const normalized = [
+      ...new Set(
+        taskIds
+          .map((id) => id.trim().toLowerCase())
+          .filter((id) => OBJECT_ID_RE.test(id)),
+      ),
+    ];
+    if (normalized.length === 0) {
+      return out;
+    }
+    const db = this.db();
+    const orgObjId = new Types.ObjectId(organizationId.toLowerCase());
+    const projObjId = new Types.ObjectId(projectId.toLowerCase());
+    const taskObjIds = normalized.map((id) => new Types.ObjectId(id));
+    const rows = await db
+      .collection('work_notes')
+      .find(
+        {
+          organizationId: orgObjId,
+          projectId: projObjId,
+          status: 'CONFIRMED',
+          deletedAt: { $in: [null, undefined] },
+          $or: [
+            { taskId: { $in: taskObjIds } },
+            { taskId: { $in: normalized } },
+          ],
+        },
+        { projection: { taskId: 1 } },
+      )
+      .toArray();
+    for (const row of rows) {
+      const taskHex =
+        row.taskId instanceof Types.ObjectId
+          ? row.taskId.toHexString().toLowerCase()
+          : typeof row.taskId === 'string'
+            ? row.taskId.toLowerCase()
+            : '';
+      if (!taskHex) continue;
+      out.set(taskHex, (out.get(taskHex) ?? 0) + 1);
+    }
+    return out;
+  }
 }

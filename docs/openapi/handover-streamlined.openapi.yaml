@@ -96,6 +96,8 @@ paths:
                     properties:
                       progress:
                         $ref: '#/components/schemas/HandoverSummaryProgress'
+                  readinessSummary:
+                    $ref: '#/components/schemas/HandoverReadinessSummary'
                   participantView:
                     oneOf:
                       - $ref: '#/components/schemas/ParticipantView'
@@ -338,6 +340,31 @@ components:
               committedTaskVersion: { type: [integer, 'null'] }
               disposition: { type: string, enum: [TRANSFERRED, ALREADY_ASSIGNED] }
               safeErrorCode: { type: [string, 'null'] }
+    HandoverReadinessSummary:
+      type: object
+      description: Viewer-scoped readiness counters for A (notes coverage), B (item understanding & open clarifications), and D (overall readiness & source drift). Omitted for non-member Org Managers and follow-up-only viewers.
+      required:
+        - selectedTaskCount
+        - tasksWithNotesCount
+        - verifiedTaskCount
+        - totalItemCount
+        - understoodItemCount
+        - clarificationItemCount
+        - pendingItemCount
+        - openFollowUpCount
+        - driftedSourceCount
+        - revokedSourceCount
+      properties:
+        selectedTaskCount: { type: integer, minimum: 0 }
+        tasksWithNotesCount: { type: integer, minimum: 0 }
+        verifiedTaskCount: { type: integer, minimum: 0 }
+        totalItemCount: { type: integer, minimum: 0 }
+        understoodItemCount: { type: integer, minimum: 0 }
+        clarificationItemCount: { type: integer, minimum: 0 }
+        pendingItemCount: { type: integer, minimum: 0 }
+        openFollowUpCount: { type: integer, minimum: 0 }
+        driftedSourceCount: { type: integer, minimum: 0 }
+        revokedSourceCount: { type: integer, minimum: 0 }
     ParticipantView:
       type: object
       required: [role, packageAccepted, canQuickAccept, tasks, sources]
@@ -355,9 +382,12 @@ components:
               key: { type: string }
               title: { type: string }
               status: { type: string }
+              priority: { type: [string, 'null'] }
               dueDate: { type: [string, 'null'], format: date-time }
               disposition: { type: string, enum: [DEPARTING, TRANSFERRED, ALREADY_ASSIGNED] }
               canAddNote: { type: boolean }
+              hasNote: { type: boolean }
+              noteCount: { type: integer, minimum: 0 }
         sources:
           type: array
           items:
@@ -367,3 +397,4 @@ components:
                 required: [title]
                 properties:
                   title: { type: string }
+                  isCurrent: { type: boolean }

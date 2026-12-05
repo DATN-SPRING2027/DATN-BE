@@ -52,6 +52,7 @@ import type {
   HandoverDetailDto,
   HandoverListDto,
   HandoverParticipantView,
+  HandoverReadinessSummaryDto,
   HandoverRequestHeaders,
   HandoverSummaryDto,
   HandoverSummaryProgressDto,
@@ -759,7 +760,10 @@ export class HandoverWorkflowService {
       reason: doc.reason,
       status: doc.status,
       version: doc.version,
+      createdBy: doc.createdBy,
       resolvedAt: doc.resolvedAt ? doc.resolvedAt.toISOString() : null,
+      resolvedBy: doc.resolvedBy ?? null,
+      resolutionNote: doc.resolutionNote ?? null,
     };
   }
 
@@ -1313,6 +1317,7 @@ export class HandoverWorkflowService {
     canComplete: boolean;
     packageAccepted: boolean;
     children: StoredOperationDoc[];
+    followUps: StoredFollowUpDoc[];
     liveTaskStateMap?: Map<
       string,
       {
@@ -1322,6 +1327,7 @@ export class HandoverWorkflowService {
         status: string | null;
         key?: string | null;
         title?: string | null;
+        priority?: string | null;
         dueDate?: string | null;
       }
     >;
@@ -1588,6 +1594,7 @@ export class HandoverWorkflowService {
         provenance.unverified.size === 0,
       packageAccepted: readiness.packageAccepted,
       children,
+      followUps,
       liveTaskStateMap,
       viewerSourceMap,
       hasFullContentReadAccess,
@@ -1609,15 +1616,18 @@ export class HandoverWorkflowService {
         status: string | null;
         key?: string | null;
         title?: string | null;
+        priority?: string | null;
         dueDate?: string | null;
       }
     >,
     preloadedSourceMap?: Map<string, EvaluatedHandoverSource>,
+    preloadedNoteCounts?: Map<string, number>,
   ): Promise<HandoverParticipantView | undefined> {
     if (!actor.isProjectMember) return;
     const actorLower = actor.userId.toLowerCase();
+    const departingLower = handover.departingUserId.toLowerCase();
     const isSuccessor = handover.successorUserId?.toLowerCase() === actorLower;
-    if (!isSuccessor && handover.departingUserId.toLowerCase() !== actorLower) {
+    if (!isSuccessor && departingLower !== actorLower) {
       return;
     }
     const role = isSuccessor ? 'SUCCESSOR' : 'DEPARTING';
@@ -1653,13 +1663,23 @@ export class HandoverWorkflowService {
         : Promise.resolve(new Map<string, EvaluatedHandoverSource>()),
     ]);
     const taskIds = isSuccessor
-      ? [...verified.keys()]
+      ? [
+          ...new Set([
+            ...verified.keys(),
+            ...(revision?.selectedTasks.map((task) =>
+              task.taskId.toHexString(),
+            ) ?? []),
+          ]),
+        ]
       : (revision?.selectedTasks.map((task) => task.taskId.toHexString()) ??
         departingTasks.map((task) => task.id));
     const hasAllLiveTasks =
       Boolean(preloadedLiveTasks) &&
       taskIds.every((id) => preloadedLiveTasks!.has(id));
-    const [liveTasks, draftSources] = await Promise.all([
+    const hasAllNoteCounts =
+      Boolean(preloadedNoteCounts) &&
+      taskIds.every((id) => preloadedNoteCounts!.has(id.toLowerCase()));
+    const [liveTasks, draftSources, noteCounts] = await Promise.all([
       taskIds.length === 0
         ? Promise.resolve(
             new Map<
@@ -1671,6 +1691,7 @@ export class HandoverWorkflowService {
                 status: string | null;
                 key?: string | null;
                 title?: string | null;
+                priority?: string | null;
                 dueDate?: string | null;
               }
             >(),
@@ -1692,8 +1713,21 @@ export class HandoverWorkflowService {
                 id,
                 version,
                 title,
+                isCurrent: true,
               })),
             ),
+      taskIds.length === 0
+        ? Promise.resolve(new Map<string, number>())
+        : hasAllNoteCounts
+          ? Promise.resolve(preloadedNoteCounts!)
+          : typeof this.sourcesService.countConfirmedNotesByTaskIds ===
+              'function'
+            ? this.sourcesService.countConfirmedNotesByTaskIds(
+                actor.organizationId,
+                actor.projectId,
+                taskIds,
+              )
+            : Promise.resolve(new Map<string, number>()),
     ]);
     const tasks: HandoverParticipantView['tasks'] = taskIds.flatMap((id) => {
       const task = liveTasks.get(id);
@@ -1702,30 +1736,40 @@ export class HandoverWorkflowService {
       const departingCanReadTask =
         actor.isProjectMember &&
         (actor.isProjectLeader || taskAssigneeLower === actorLower);
+      const successorCanPreviewTask =
+        actor.isProjectMember &&
+        (taskAssigneeLower === actorLower ||
+          taskAssigneeLower === departingLower);
       if (
         !task?.exists ||
         !task.status ||
         !task.title ||
-        (isSuccessor && taskAssigneeLower !== actorLower) ||
+        (isSuccessor && !successorCanPreviewTask) ||
         (!isSuccessor &&
           (!departingCanReadTask ||
             task.status === 'DONE' ||
             task.status === 'CANCELLED'))
       )
         return [];
+      const noteCount = noteCounts.get(id.toLowerCase()) ?? 0;
       return [
         {
           id,
           key: task.key ?? id.slice(-6).toUpperCase(),
           title: task.title,
           status: task.status,
+          priority: task.priority ?? null,
           dueDate: task.dueDate ?? null,
           disposition:
-            (isSuccessor ? verified.get(id) : undefined) ?? 'DEPARTING',
+            (isSuccessor && taskAssigneeLower === actorLower
+              ? verified.get(id)
+              : undefined) ?? 'DEPARTING',
           canAddNote:
             !isSuccessor &&
             handover.status === 'OPEN' &&
             taskAssigneeLower === actorLower,
+          hasNote: noteCount > 0,
+          noteCount,
         },
       ];
     });
@@ -1733,7 +1777,7 @@ export class HandoverWorkflowService {
       revision?.selectedSources.flatMap((ref) => {
         const source = sourceMap.get(sourceRefKey(ref));
         return source?.eligible && source.readable
-          ? [{ ...ref, title: source.title }]
+          ? [{ ...ref, title: source.title, isCurrent: source.isCurrent }]
           : [];
       }) ?? draftSources;
     return {
@@ -1802,6 +1846,7 @@ export class HandoverWorkflowService {
     let canComplete = false;
     let packageAccepted = false;
     let preloadedChildren: StoredOperationDoc[] | undefined;
+    let preloadedFollowUps: StoredFollowUpDoc[] = [];
     let preloadedLiveTasks:
       | Map<
           string,
@@ -1812,6 +1857,7 @@ export class HandoverWorkflowService {
             status: string | null;
             key?: string | null;
             title?: string | null;
+            priority?: string | null;
             dueDate?: string | null;
           }
         >
@@ -1849,6 +1895,7 @@ export class HandoverWorkflowService {
         canComplete = built.canComplete;
         packageAccepted = built.packageAccepted;
         preloadedChildren = built.children;
+        preloadedFollowUps = built.followUps;
         preloadedLiveTasks = built.liveTaskStateMap;
         preloadedViewerSources = built.viewerSourceMap;
         hasFullContentReadAccess = built.hasFullContentReadAccess;
@@ -1877,6 +1924,18 @@ export class HandoverWorkflowService {
             preloadedLiveTasks,
           )
         : new Map<string, 'TRANSFERRED' | 'ALREADY_ASSIGNED'>();
+    const revisionTaskIds =
+      currentRevision?.selectedTasks.map((t) => t.taskId.toHexString()) ?? [];
+    const preloadedNoteCounts =
+      hasFullContentReadAccess &&
+      revisionTaskIds.length > 0 &&
+      typeof this.sourcesService.countConfirmedNotesByTaskIds === 'function'
+        ? await this.sourcesService.countConfirmedNotesByTaskIds(
+            actor.organizationId,
+            actor.projectId,
+            revisionTaskIds,
+          )
+        : undefined;
     const participantView = await this.getParticipantView(
       actor,
       handover,
@@ -1885,6 +1944,7 @@ export class HandoverWorkflowService {
       verified,
       preloadedLiveTasks,
       preloadedViewerSources,
+      preloadedNoteCounts,
     );
     let qaSourceScope: HandoverDetailDto['qaSourceScope'];
     if (currentRevision && hasFullContentReadAccess) {
@@ -1951,6 +2011,61 @@ export class HandoverWorkflowService {
         verifiedTaskCount,
       });
     }
+    let readinessSummary: HandoverReadinessSummaryDto | undefined;
+    if (hasFullContentReadAccess) {
+      const selectedTaskCount = currentRevision
+        ? currentRevision.selectedTasks.length
+        : (participantView?.tasks.length ?? 0);
+      const tasksWithNotesCount = currentRevision
+        ? revisionTaskIds.filter(
+            (id) => (preloadedNoteCounts?.get(id.toLowerCase()) ?? 0) > 0,
+          ).length
+        : (participantView?.tasks.filter((t) => t.hasNote).length ?? 0);
+      const availableItems = (publishedRevision?.items ?? []).filter(
+        (it) => it.access === 'AVAILABLE',
+      );
+      const understoodItemCount = availableItems.filter(
+        (it) => it.acknowledgement === 'UNDERSTOOD',
+      ).length;
+      const clarificationItemCount = availableItems.filter(
+        (it) => it.acknowledgement === 'NEEDS_CLARIFICATION',
+      ).length;
+      const pendingItemCount = availableItems.filter(
+        (it) => it.acknowledgement === 'PENDING',
+      ).length;
+      const isLeaderOrSucc =
+        actor.isProjectLeader ||
+        handover.successorUserId?.toLowerCase() === actorLower;
+      const openFollowUpCount = preloadedFollowUps.filter(
+        (f) =>
+          f.status === 'OPEN' &&
+          (isLeaderOrSucc || f.ownerUserId.toLowerCase() === actorLower),
+      ).length;
+      let driftedSourceCount = 0;
+      let revokedSourceCount = 0;
+      if (currentRevision && preloadedViewerSources) {
+        for (const ref of currentRevision.selectedSources) {
+          const ev = preloadedViewerSources.get(sourceRefKey(ref));
+          if (!ev || !ev.eligible || !ev.readable) {
+            revokedSourceCount += 1;
+          } else if (!ev.isCurrent) {
+            driftedSourceCount += 1;
+          }
+        }
+      }
+      readinessSummary = {
+        selectedTaskCount,
+        tasksWithNotesCount,
+        verifiedTaskCount: summaryProgress?.verifiedTaskCount ?? 0,
+        totalItemCount: availableItems.length,
+        understoodItemCount,
+        clarificationItemCount,
+        pendingItemCount,
+        openFollowUpCount,
+        driftedSourceCount,
+        revokedSourceCount,
+      };
+    }
     const etagVer = etagVersionOverride ?? handover.version;
     return {
       body: {
@@ -1969,6 +2084,7 @@ export class HandoverWorkflowService {
             }
           : {}),
         ...(qaSourceScope ? { qaSourceScope } : {}),
+        ...(readinessSummary ? { readinessSummary } : {}),
       },
       etag: formatHandoverEtag(handover._id.toHexString(), etagVer),
     };
@@ -3767,6 +3883,49 @@ export class HandoverWorkflowService {
       }
     }
 
+    let clarificationOwnerId: string | undefined;
+    if (dto.decision === 'NEEDS_CLARIFICATION') {
+      for (const userId of new Set([
+        handover.departingUserId,
+        handover.assignedLeaderId,
+      ])) {
+        const member = await this.iamScope.resolveActiveProjectMemberScope(
+          actor.organizationId,
+          actor.projectId,
+          userId,
+        );
+        if (!member.isProjectMember) continue;
+
+        const evaluations = await this.sourcesService.evaluateSourceRefsMap(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            userId,
+            ...member,
+          },
+          deps,
+        );
+        if (
+          deps.every((dep) => {
+            const evaluation = evaluations.get(sourceRefKey(dep));
+            return evaluation?.eligible && evaluation.readable;
+          })
+        ) {
+          clarificationOwnerId = userId;
+          break;
+        }
+      }
+
+      if (!clarificationOwnerId) {
+        throw new ConflictException({
+          code: 'CLARIFICATION_OWNER_UNAVAILABLE',
+          message:
+            'No assigned participant can read the sources needed to answer. Ask the project leader to review source access.',
+          details: {},
+        });
+      }
+    }
+
     return this.runWithHandoverReceiptReplay({
       actor,
       handover,
@@ -3796,6 +3955,56 @@ export class HandoverWorkflowService {
                   'Concurrent handover version or assignment epoch update detected.',
                 details: {},
               });
+            }
+
+            if (clarificationOwnerId) {
+              const existingFollow = await this.repository.followUps
+                .findOne({
+                  schemaVersion: 2,
+                  ...scope,
+                  handoverId: handover._id,
+                  revisionId: revision._id,
+                  itemId: targetItem.itemId,
+                })
+                .session(session)
+                .lean<StoredFollowUpDoc>()
+                .exec();
+              if (existingFollow) {
+                throw new ConflictException({
+                  code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
+                  message:
+                    'This item already has a follow-up. Review it with the project leader before requesting clarification.',
+                  details: { itemId: cleanItemId },
+                });
+              }
+
+              const now = Date.now();
+              const dueAt =
+                handover.targetCompletionDate.getTime() > now
+                  ? handover.targetCompletionDate
+                  : new Date(now + 7 * 24 * 60 * 60 * 1000);
+              await this.repository.followUps.create(
+                [
+                  {
+                    _id: new Types.ObjectId(),
+                    schemaVersion: 2,
+                    ...scope,
+                    handoverId: handover._id,
+                    revisionId: revision._id,
+                    itemId: targetItem.itemId,
+                    kind: 'KNOWLEDGE_GAP',
+                    isRequired: true,
+                    ownerUserId: clarificationOwnerId,
+                    reason: dto.note,
+                    dueAt,
+                    status: 'OPEN',
+                    version: 1,
+                    createdBy: actor.userId,
+                    resolvedAt: null,
+                  },
+                ],
+                { session },
+              );
             }
 
             const seq = await this.repository.nextSequence(
@@ -4841,6 +5050,15 @@ export class HandoverWorkflowService {
           .lean<StoredFollowUpDoc>()
           .exec();
 
+        if (existingFollow?.isRequired) {
+          throw new ConflictException({
+            code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
+            message:
+              'This item has a knowledge follow-up. Review it before applying an optional gap exception.',
+            details: { itemId: cleanItemId },
+          });
+        }
+
         let followDoc: StoredFollowUpDoc;
         if (existingFollow) {
           const updated = await this.repository.followUps
@@ -4848,6 +5066,7 @@ export class HandoverWorkflowService {
               { _id: existingFollow._id, ...scope },
               {
                 $set: {
+                  isRequired: false,
                   ownerUserId: dto.ownerUserId,
                   reason: dto.reason.trim(),
                   dueAt: new Date(dto.dueAt),

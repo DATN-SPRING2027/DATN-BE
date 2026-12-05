@@ -819,12 +819,16 @@ export function validateAcknowledgeRequest(
   if (obj.decision !== 'UNDERSTOOD' && obj.decision !== 'NEEDS_CLARIFICATION') {
     badRequest('Invalid decision in AcknowledgeRequest.', 'decision');
   }
+  const note = assertString(obj.note, 'note', 0, 2000);
+  if (obj.decision === 'NEEDS_CLARIFICATION' && !note.trim()) {
+    badRequest('A clarification question is required.', 'note');
+  }
   return {
     revisionId: assertHexId(obj.revisionId, 'revisionId'),
     contentVersion: assertInt(obj.contentVersion, 'contentVersion', 1),
     assignmentVersion: assertInt(obj.assignmentVersion, 'assignmentVersion', 1),
     decision: obj.decision,
-    note: assertString(obj.note, 'note', 0, 2000),
+    note: obj.decision === 'NEEDS_CLARIFICATION' ? note.trim() : note,
   };
 }
 
