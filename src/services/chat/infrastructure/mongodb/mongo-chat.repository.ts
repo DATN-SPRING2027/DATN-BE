@@ -5,7 +5,6 @@ import {
   ForbiddenException,
   NotFoundException,
   Injectable,
-  UnprocessableEntityException,
 } from '@nestjs/common';
 import type { ClientSession, Connection, Model, PipelineStage } from 'mongoose';
 import { Types } from 'mongoose';
@@ -1435,14 +1434,7 @@ export class MongoChatRepository
     const conversationObjectId = new Types.ObjectId(conversationId);
     const organizationObjectId = new Types.ObjectId(actor.organizationId);
     await this.requireMember(actor, conversationObjectId);
-    const conversation = await this.assertCanSend(actor, conversationId);
-    if (assistantMention && conversation.type !== 'DIRECT') {
-      throw new UnprocessableEntityException({
-        code: 'CHAT_ASSISTANT_DIRECT_ONLY',
-        message:
-          'Continuum AI assistant is only available in 1-on-1 direct conversations.',
-      });
-    }
+    await this.assertCanSend(actor, conversationId);
     let message: MessageDocument | null = null;
     let assistantStatusEvent: AssistantStatusEvent | undefined;
 
@@ -1477,18 +1469,8 @@ export class MongoChatRepository
           await session.withTransaction(
             async () => {
               if (assistantMention) {
-                const txConversation = await this.assertCanSend(
-                  actor,
-                  conversationId,
-                  session,
-                );
-                if (txConversation.type !== 'DIRECT') {
-                  throw new UnprocessableEntityException({
-                    code: 'CHAT_ASSISTANT_DIRECT_ONLY',
-                    message:
-                      'Continuum AI assistant is only available in 1-on-1 direct conversations.',
-                  });
-                }
+                await this.requireMember(actor, conversationObjectId, session);
+                await this.assertCanSend(actor, conversationId, session);
               }
               const uploads = attachmentIds.length
                 ? await this.uploads
@@ -2734,13 +2716,15 @@ export class MongoChatRepository
   protected async requireMember(
     actor: ChatActor,
     conversationId: Types.ObjectId,
+    session?: ClientSession,
   ): Promise<void> {
-    const member = await this.members.exists({
+    const query = this.members.exists({
       organizationId: new Types.ObjectId(actor.organizationId),
       conversationId,
       userId: actor.id,
       status: ACTIVE,
     });
+    const member = session ? await query.session(session) : await query;
     if (!member) throw this.conversationNotFound();
   }
 

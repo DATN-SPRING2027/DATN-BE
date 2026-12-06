@@ -151,7 +151,7 @@ describe('Chat DM @continuumAI — Service Guards, Capabilities, Query Parser, S
     };
   }
 
-  it('exposes capabilities.dmAssistantEnabled ONLY for DIRECT when enabled+configured (independent of WORKER_ENABLED for split-pod)', async () => {
+  it('exposes capabilities.dmAssistantEnabled for both DIRECT and ROOM when enabled+configured (independent of WORKER_ENABLED for split-pod)', async () => {
     const { chatService, featuresService, listConversations, getConversation } =
       makeServices({
         CHAT_DM_ASSISTANT_ENABLED: true,
@@ -181,7 +181,7 @@ describe('Chat DM @continuumAI — Service Guards, Capabilities, Query Parser, S
     const listed = await chatService.listConversations({}, {});
     expect(listed.capabilities).toEqual({ dmAssistantEnabled: true });
     expect(listed.data[0].capabilities).toEqual({ dmAssistantEnabled: true });
-    expect(listed.data[1].capabilities).toEqual({ dmAssistantEnabled: false });
+    expect(listed.data[1].capabilities).toEqual({ dmAssistantEnabled: true });
 
     getConversation.mockResolvedValueOnce(directConv);
     const directDetail = await featuresService.conversation({}, convDirectId);
@@ -189,12 +189,12 @@ describe('Chat DM @continuumAI — Service Guards, Capabilities, Query Parser, S
 
     getConversation.mockResolvedValueOnce(roomConv);
     const roomDetail = await featuresService.conversation({}, convRoomId);
-    expect(roomDetail.capabilities).toEqual({ dmAssistantEnabled: false });
+    expect(roomDetail.capabilities).toEqual({ dmAssistantEnabled: true });
 
-    // Disabled flag OR missing SAG token -> false everywhere
+    // Disabled flag OR missing SAG token -> false everywhere (both DIRECT and ROOM)
     const disabled = makeServices({ CHAT_DM_ASSISTANT_ENABLED: false });
     disabled.listConversations.mockResolvedValue({
-      data: [directConv],
+      data: [directConv, roomConv],
       hasMore: false,
       nextCursor: null,
     });
@@ -203,15 +203,24 @@ describe('Chat DM @continuumAI — Service Guards, Capabilities, Query Parser, S
     expect(disabledList.data[0].capabilities).toEqual({
       dmAssistantEnabled: false,
     });
+    expect(disabledList.data[1].capabilities).toEqual({
+      dmAssistantEnabled: false,
+    });
 
     const unconfiguredSag = makeServices({
       CHAT_DM_ASSISTANT_ENABLED: true,
       SAG_BFF_SERVICE_TOKEN: '',
     });
-    unconfiguredSag.getConversation.mockResolvedValue(directConv);
+    unconfiguredSag.getConversation.mockResolvedValueOnce(directConv);
     const unconfiguredDetail =
       await unconfiguredSag.featuresService.conversation({}, convDirectId);
     expect(unconfiguredDetail.capabilities).toEqual({
+      dmAssistantEnabled: false,
+    });
+    unconfiguredSag.getConversation.mockResolvedValueOnce(roomConv);
+    const unconfiguredRoomDetail =
+      await unconfiguredSag.featuresService.conversation({}, convRoomId);
+    expect(unconfiguredRoomDetail.capabilities).toEqual({
       dmAssistantEnabled: false,
     });
   });
@@ -468,6 +477,37 @@ describe('Chat DM @continuumAI — Service Guards, Capabilities, Query Parser, S
     expect(q6.queryMode).toBe('HYBRID');
     expect(q6.timeWindow).not.toBeNull();
     expect(q6.codes).toContain('pay-123');
+    expect(q6.broadRecap).toBe(false);
+
+    // Group chat time-window query ("nhóm" / "phòng" / "mọi người" do not force keyword filter)
+    const qGroupTime = parseAssistantQuery(
+      'Hôm nay nhóm chốt những gì?',
+      'Asia/Ho_Chi_Minh',
+      refNow,
+    );
+    expect(qGroupTime.queryMode).toBe('TIME_WINDOW');
+    expect(qGroupTime.timeWindow?.label).toBe('hom_nay');
+    expect(qGroupTime.broadRecap).toBe(false);
+
+    // Broad recap summary without explicit date -> broadRecap=true (loads recent history)
+    const qGroupRecap = parseAssistantQuery(
+      'Tóm tắt các nội dung chính trong phòng này giúp mình',
+      'Asia/Ho_Chi_Minh',
+      refNow,
+    );
+    expect(qGroupRecap.broadRecap).toBe(true);
+    expect(qGroupRecap.timeWindow).toBeNull();
+
+    // Unrelated specific topic or gibberish must NOT trigger broadRecap
+    const qSpecific = parseAssistantQuery(
+      'Mật khẩu server staging là gì?',
+      'Asia/Ho_Chi_Minh',
+      refNow,
+    );
+    expect(qSpecific.broadRecap).toBe(false);
+    expect(
+      parseAssistantQuery('???', 'Asia/Ho_Chi_Minh', refNow).broadRecap,
+    ).toBe(false);
 
     // Extract query strips handle cleanly
     expect(extractAssistantQuery('@continuumAI: Deadline PAY-123?')).toBe(

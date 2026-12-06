@@ -474,7 +474,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (CHAT_VALIDATION_FAILED), @continuumAI called in ROOM (CHAT_ASSISTANT_DIRECT_ONLY), or invalid assistant question (CHAT_ASSISTANT_QUERY_INVALID).",
+            "description": "Validation failed (CHAT_VALIDATION_FAILED) or invalid assistant question (CHAT_ASSISTANT_QUERY_INVALID).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/NoStore"
@@ -4141,7 +4141,7 @@
         "properties": {
           "dmAssistantEnabled": {
             "type": "boolean",
-            "description": "True when @continuumAI is enabled and configured (and for item-level capabilities, the conversation type is DIRECT)."
+            "description": "True when @continuumAI is enabled and configured for this conversation (DIRECT or ROOM)."
           }
         }
       },
