@@ -489,25 +489,58 @@ describe('Chat DM @continuumAI — Service Guards, Capabilities, Query Parser, S
     expect(qGroupTime.timeWindow?.label).toBe('hom_nay');
     expect(qGroupTime.broadRecap).toBe(false);
 
-    // Broad recap summary without explicit date -> broadRecap=true (loads recent history)
-    const qGroupRecap = parseAssistantQuery(
-      'Tóm tắt các nội dung chính trong phòng này giúp mình',
+    // Group chat hybrid query with explicit ticket code
+    const qGroupHybrid = parseAssistantQuery(
+      'Hôm nay nhóm chốt gì về PULSE-9?',
       'Asia/Ho_Chi_Minh',
       refNow,
     );
-    expect(qGroupRecap.broadRecap).toBe(true);
-    expect(qGroupRecap.timeWindow).toBeNull();
+    expect(qGroupHybrid.queryMode).toBe('HYBRID');
+    expect(qGroupHybrid.timeWindow?.label).toBe('hom_nay');
+    expect(qGroupHybrid.codes).toContain('pulse-9');
+    expect(qGroupHybrid.broadRecap).toBe(false);
 
-    // Unrelated specific topic or gibberish must NOT trigger broadRecap
-    const qSpecific = parseAssistantQuery(
-      'Mật khẩu server staging là gì?',
+    // Standalone Vietnamese "họp" (meeting) must remain a substantive topic keyword (HYBRID, not TIME_WINDOW)
+    const qMeeting = parseAssistantQuery(
+      'Hôm nay nhóm họp mấy giờ?',
       'Asia/Ho_Chi_Minh',
       refNow,
     );
-    expect(qSpecific.broadRecap).toBe(false);
-    expect(
-      parseAssistantQuery('???', 'Asia/Ho_Chi_Minh', refNow).broadRecap,
-    ).toBe(false);
+    expect(qMeeting.queryMode).toBe('HYBRID');
+    expect(qMeeting.keywords).toContain('hop');
+    expect(qMeeting.broadRecap).toBe(false);
+
+    // Broad recap summary prompts without explicit date -> broadRecap=true (RECENT_SUMMARY)
+    for (const recapPrompt of [
+      'Tóm tắt các nội dung chính trong phòng này giúp mình',
+      'Tổng hợp phòng này',
+      'What happened in this room?',
+      'Summarize this conversation',
+    ]) {
+      const parsedRecap = parseAssistantQuery(
+        recapPrompt,
+        'Asia/Ho_Chi_Minh',
+        refNow,
+      );
+      expect(parsedRecap.broadRecap).toBe(true);
+      expect(parsedRecap.timeWindow).toBeNull();
+      expect(parsedRecap.queryMode).toBe('KEYWORD');
+    }
+
+    // Specific topic with recap verb or unrelated topic / gibberish must NOT trigger broadRecap
+    for (const specificPrompt of [
+      'Mật khẩu server staging là gì?',
+      'Tổng hợp mật khẩu server staging giúp mình',
+      'Summarize the payment webhook architecture',
+      '???',
+    ]) {
+      const parsedSpecific = parseAssistantQuery(
+        specificPrompt,
+        'Asia/Ho_Chi_Minh',
+        refNow,
+      );
+      expect(parsedSpecific.broadRecap).toBe(false);
+    }
 
     // Extract query strips handle cleanly
     expect(extractAssistantQuery('@continuumAI: Deadline PAY-123?')).toBe(

@@ -102,6 +102,7 @@ const STOPWORDS = new Set([
   'chuyen',
   'hoi',
   'thoai',
+  'doan',
   'nhom',
   'phong',
   'moi',
@@ -163,6 +164,13 @@ const STOPWORDS = new Set([
   'talked',
   'discuss',
   'discussed',
+  'discussion',
+  'discussions',
+  'conversation',
+  'conversations',
+  'message',
+  'messages',
+  'thread',
   'please',
   'tell',
   'me',
@@ -180,6 +188,10 @@ const STOPWORDS = new Set([
 
 const BROAD_RECAP_INTENT_RE =
   /\b(?:tom tat|tong hop|summary|summarize|recap|overview|chot|thong nhat|thao luan|trao doi|ban gi|noi gi|dang ban|key points|action items|what happened|what did|catch up)\b/;
+const BROAD_RECAP_INTENT_STRIP_RE = new RegExp(
+  BROAD_RECAP_INTENT_RE.source,
+  'g',
+);
 
 const TIME_WINDOW_GENERIC_WORDS = new Set([
   'thong',
@@ -205,6 +217,14 @@ const TIME_WINDOW_GENERIC_WORDS = new Set([
   'topics',
   'action',
   'items',
+  'happened',
+  'happen',
+  'happening',
+  'history',
+  'recent',
+  'latest',
+  'all',
+  'up',
 ]);
 
 export interface ParsedTimeWindow {
@@ -551,13 +571,25 @@ export function parseAssistantQuery(
     .filter((token) => token.length >= 2 && !STOPWORDS.has(token));
 
   const keywords = [...new Set([...rawCodes, ...rawTokens])];
-  const topicKeywordsForWindow = rawTokens.filter(
-    (token) => !TIME_WINDOW_GENERIC_WORDS.has(token),
-  );
+  const hasRecapIntent = BROAD_RECAP_INTENT_RE.test(normalized);
+  const strippedWithoutRecap = hasRecapIntent
+    ? stripped
+        .replace(BROAD_RECAP_INTENT_STRIP_RE, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    : stripped;
+  const topicKeywordsForWindow = strippedWithoutRecap
+    .split(/[^a-z0-9_-]+/g)
+    .map((token) => token.replace(/^[-_]+|[-_]+$/g, ''))
+    .filter(
+      (token) =>
+        token.length >= 2 &&
+        !STOPWORDS.has(token) &&
+        !TIME_WINDOW_GENERIC_WORDS.has(token),
+    );
   const hasTopicKeywords =
     rawCodes.length > 0 || topicKeywordsForWindow.length > 0;
-  const broadRecap =
-    !timeWindow && !hasTopicKeywords && BROAD_RECAP_INTENT_RE.test(normalized);
+  const broadRecap = !timeWindow && !hasTopicKeywords && hasRecapIntent;
 
   let queryMode: ChatAssistantQueryMode;
   if (timeWindow && !hasTopicKeywords) {

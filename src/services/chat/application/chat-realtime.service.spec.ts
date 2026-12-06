@@ -707,4 +707,243 @@ describe('ChatRealtimeService & ChatRealtimeGateway', () => {
     expect(userD.close).toHaveBeenCalledWith(1008, 'Session revoked');
     realtime.onModuleDestroy();
   });
+
+  it('enforces live ACTIVE ROOM membership + IAM checks on assistant message.created and assistant.status across both Redis pub/sub and local delivery, fails closed, and preserves revocation/DIRECT events (PR-169-P1)', async () => {
+    const orgId = '507f1f77bcf86cd799439011';
+    const roomId = '507f1f77bcf86cd799439099';
+    const directId = '507f1f77bcf86cd799439088';
+
+    const iamStatus = new Map<string, boolean | 'THROW'>([
+      ['user-active', true],
+      ['user-removed-room', true],
+      ['user-room-err', true],
+      ['user-iam-revoked', false],
+      ['user-iam-err', 'THROW'],
+    ]);
+    const roomStatus = new Map<string, boolean | 'THROW'>([
+      [`${roomId}:user-active`, true],
+      [`${roomId}:user-removed-room`, false],
+      [`${roomId}:user-room-err`, 'THROW'],
+      [`${roomId}:user-iam-revoked`, true],
+      [`${roomId}:user-iam-err`, true],
+      [`${directId}:user-active`, true],
+      [`${directId}:user-removed-room`, true],
+    ]);
+
+    const orgMembershipChecker = {
+      isActiveOrganizationMember: jest.fn((_org: string, userId: string) => {
+        const state = iamStatus.get(userId);
+        if (state === 'THROW') {
+          return Promise.reject(new Error('IAM_DB_UNAVAILABLE'));
+        }
+        return Promise.resolve(state === true);
+      }),
+      isActiveRoomDeliveryRecipient: jest.fn(
+        (_org: string, convId: string, userId: string) => {
+          const state = roomStatus.get(`${convId}:${userId}`);
+          if (state === 'THROW') {
+            return Promise.reject(new Error('ROOM_DB_UNAVAILABLE'));
+          }
+          return Promise.resolve(state === true);
+        },
+      ),
+    };
+
+    const runMode = async (mode: 'redis' | 'local') => {
+      const subscribers = new Map<string, (value: string) => void>();
+      const redis = {
+        subscribe: (channel: string, handler: (value: string) => void) => {
+          subscribers.set(channel, handler);
+          return Promise.resolve(() => undefined);
+        },
+        publish: (channel: string, value: string) => {
+          if (mode === 'redis') {
+            subscribers.get(channel)?.(value);
+          }
+          return Promise.resolve();
+        },
+        touchPresenceSession: jest.fn().mockResolvedValue(false),
+        removePresenceSession: jest.fn().mockResolvedValue(false),
+      } as unknown as RedisService;
+
+      const realtime = new ChatRealtimeService(
+        redis,
+        {} as ChatIamClient,
+        {
+          get: (key: string) =>
+            key === 'INFRA_ENABLED'
+              ? mode === 'redis'
+                ? 'true'
+                : 'false'
+              : 'test',
+        } as unknown as ConfigService,
+        undefined,
+        orgMembershipChecker,
+      );
+      await realtime.onModuleInit();
+
+      const activeSock = createMockSocket();
+      const removedRoomSock = createMockSocket();
+      const roomErrSock = createMockSocket();
+      const iamRevokedSock = createMockSocket();
+      const iamErrSock = createMockSocket();
+
+      const allRecipients = [
+        'user-active',
+        'user-removed-room',
+        'user-room-err',
+        'user-iam-revoked',
+        'user-iam-err',
+      ];
+      for (const [sock, uid] of [
+        [activeSock, 'user-active'],
+        [removedRoomSock, 'user-removed-room'],
+        [roomErrSock, 'user-room-err'],
+        [iamRevokedSock, 'user-iam-revoked'],
+        [iamErrSock, 'user-iam-err'],
+      ] as const) {
+        await realtime.register(
+          sock.socket,
+          makeActor(uid, orgId),
+          {},
+          `tok-${uid}`,
+          Date.now() + 60_000,
+        );
+        realtime.subscribeConversation(sock.socket, roomId);
+      }
+
+      // 1. Assistant message.created & assistant.status via publishConversationEvent
+      await realtime.publishConversationEvent(
+        'message.created',
+        orgId,
+        roomId,
+        allRecipients,
+        {
+          id: 'ai-room-msg-1',
+          authorType: 'ASSISTANT',
+          senderId: 'continuum-ai-assistant',
+          content: 'Grounded room summary',
+        },
+      );
+      await realtime.publishConversationEvent(
+        'assistant.status',
+        orgId,
+        roomId,
+        allRecipients,
+        {
+          conversationId: roomId,
+          triggerMessageId: 'trig-1',
+          jobId: 'job-1',
+          status: 'COMPLETED',
+          failureCode: null,
+          responseMessageId: 'ai-room-msg-1',
+          updatedAt: '2026-12-06T08:00:00.000Z',
+        },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(activeSock.send).toHaveBeenCalledTimes(2);
+      expect(removedRoomSock.send).not.toHaveBeenCalled();
+      // Removed room member keeps org-level WS session open (only room subscription evicted)
+      expect(removedRoomSock.close).not.toHaveBeenCalled();
+      expect(roomErrSock.send).not.toHaveBeenCalled();
+      expect(roomErrSock.close).not.toHaveBeenCalled();
+      expect(iamRevokedSock.send).not.toHaveBeenCalled();
+      expect(iamRevokedSock.close).toHaveBeenCalledWith(
+        1008,
+        'Session revoked',
+      );
+      expect(iamErrSock.send).not.toHaveBeenCalled();
+      expect(iamErrSock.close).not.toHaveBeenCalled();
+
+      // 2. Cross-pod Redis delivery with stale pre-computed recipient list MUST still block removed/errored ROOM members
+      if (mode === 'redis') {
+        activeSock.send.mockClear();
+        removedRoomSock.send.mockClear();
+        roomErrSock.send.mockClear();
+        await redis.publish(
+          'test:chat:events:v1',
+          JSON.stringify({
+            type: 'conversation',
+            event: 'message.created',
+            organizationId: orgId,
+            conversationId: roomId,
+            recipientIds: ['user-active', 'user-removed-room', 'user-room-err'],
+            data: {
+              id: 'ai-cross-pod-1',
+              authorType: 'ASSISTANT',
+              senderId: 'continuum-ai-assistant',
+              content: 'Cross-pod room AI reply',
+            },
+          }),
+        );
+        await redis.publish(
+          'test:chat:events:v1',
+          JSON.stringify({
+            type: 'conversation',
+            event: 'assistant.status',
+            organizationId: orgId,
+            conversationId: roomId,
+            recipientIds: ['user-active', 'user-removed-room', 'user-room-err'],
+            data: {
+              conversationId: roomId,
+              triggerMessageId: 'trig-2',
+              jobId: 'job-2',
+              status: 'PROCESSING',
+              failureCode: null,
+              responseMessageId: null,
+              updatedAt: '2026-12-06T08:01:00.000Z',
+            },
+          }),
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(activeSock.send).toHaveBeenCalledTimes(2);
+        expect(removedRoomSock.send).not.toHaveBeenCalled();
+        expect(roomErrSock.send).not.toHaveBeenCalled();
+      }
+
+      // 3. Revocation/membership events (conversation.removed, conversation.updated) STILL deliver to removed member
+      removedRoomSock.send.mockClear();
+      await realtime.publishConversationEvent(
+        'conversation.removed',
+        orgId,
+        roomId,
+        ['user-removed-room'],
+        { id: roomId },
+      );
+      await realtime.publishConversationEvent(
+        'conversation.updated',
+        orgId,
+        roomId,
+        ['user-active', 'user-removed-room'],
+        { id: roomId },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(removedRoomSock.send).toHaveBeenCalledTimes(2);
+
+      // 4. DIRECT AI events preserve existing delivery contract
+      activeSock.send.mockClear();
+      removedRoomSock.send.mockClear();
+      await realtime.publishConversationEvent(
+        'message.created',
+        orgId,
+        directId,
+        ['user-active', 'user-removed-room'],
+        {
+          id: 'ai-direct-1',
+          authorType: 'ASSISTANT',
+          senderId: 'continuum-ai-assistant',
+          content: 'Direct AI reply',
+        },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(activeSock.send).toHaveBeenCalledTimes(1);
+      expect(removedRoomSock.send).toHaveBeenCalledTimes(1);
+
+      realtime.onModuleDestroy();
+    };
+
+    await runMode('redis');
+    await runMode('local');
+  });
 });

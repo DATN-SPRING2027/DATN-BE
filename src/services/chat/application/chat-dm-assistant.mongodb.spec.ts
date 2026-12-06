@@ -2882,4 +2882,225 @@ describe('Chat DM @continuumAI — Real MongoMemoryReplSet E2E Integration (ACL,
       [userA.id, userB.id].sort(),
     );
   });
+
+  it('verifies MongoChatOrgMembershipChecker.isActiveRoomDeliveryRecipient against real MongoDB and routes broad recap / TIME_WINDOW / HYBRID / topic retrieval accurately (PR-169-P1 & P2)', async () => {
+    const dmId = await createFreshDirectDm();
+    const roomId = await nativeRepo.createRoom(
+      userA,
+      'Sprint Recap Room',
+      [toCandidate(userB), toCandidate(userC1)],
+      randomUUID(),
+    );
+    const otherRoomId = await nativeRepo.createRoom(
+      userA,
+      'Isolated Other Room',
+      [toCandidate(userB)],
+      randomUUID(),
+    );
+
+    const checker = new MongoChatOrgMembershipChecker(connection);
+    // 1. Live MongoDB room delivery verification:
+    // DIRECT preserves existing contract
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, dmId, userA.id),
+    ).toBe(true);
+    // Active ROOM members return true
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, roomId, userA.id),
+    ).toBe(true);
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, roomId, userC1.id),
+    ).toBe(true);
+    // Non-member & cross-org return false
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(
+        org1Id,
+        roomId,
+        userC2Manager.id,
+      ),
+    ).toBe(false);
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org2Id, roomId, userA.id),
+    ).toBe(false);
+    // After removing userC1 from ROOM, live check immediately returns false while userA/userB remain true
+    await nativeRepo.removeRoomMember(userA, roomId, userC1.id);
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, roomId, userC1.id),
+    ).toBe(false);
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, roomId, userB.id),
+    ).toBe(true);
+    // Unavailable connection fails closed by throwing
+    const disconnectedChecker = new MongoChatOrgMembershipChecker(undefined);
+    await expect(
+      disconnectedChecker.isActiveRoomDeliveryRecipient(
+        org1Id,
+        roomId,
+        userA.id,
+      ),
+    ).rejects.toThrow(/unavailable/i);
+
+    // 2. Real retrieval path tests for broad recap, TIME_WINDOW, HYBRID, specific topic & empty evidence
+    const todayBase = new Date('2026-12-06T03:00:00.000Z'); // 10:00 Asia/Ho_Chi_Minh
+    const yesterdayTime = new Date('2026-12-05T03:00:00.000Z');
+    const triggerNow = new Date('2026-12-06T08:00:00.000Z'); // 15:00 Asia/Ho_Chi_Minh
+    const dummyTriggerId = new Types.ObjectId();
+
+    const msgYesterdayId = new Types.ObjectId();
+    const msgTodayPulseId = new Types.ObjectId();
+    const msgTodayGeneralId = new Types.ObjectId();
+    const msgOtherRoomId = new Types.ObjectId();
+
+    await connection.db!.collection('chat_conversation_messages').insertMany([
+      {
+        _id: msgYesterdayId,
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(roomId),
+        senderId: userA.id,
+        senderName: userA.name,
+        clientMessageId: randomUUID(),
+        content: 'Hôm qua chốt kiến trúc webhook thanh toán Stripe.',
+        authorType: 'USER',
+        deletedAt: null,
+        editedAt: null,
+        contentVersion: 0,
+        createdAt: yesterdayTime,
+        updatedAt: yesterdayTime,
+      },
+      {
+        _id: msgTodayPulseId,
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(roomId),
+        senderId: userB.id,
+        senderName: userB.name,
+        clientMessageId: randomUUID(),
+        content: 'Hôm nay đã re-test pass PULSE-9 trên mạng 3G chậm.',
+        authorType: 'USER',
+        deletedAt: null,
+        editedAt: null,
+        contentVersion: 0,
+        createdAt: todayBase,
+        updatedAt: todayBase,
+      },
+      {
+        _id: msgTodayGeneralId,
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(roomId),
+        senderId: userA.id,
+        senderName: userA.name,
+        clientMessageId: randomUUID(),
+        content: 'Chốt demo lúc 16:00 chiều nay ở Lab SE-402.',
+        authorType: 'USER',
+        deletedAt: null,
+        editedAt: null,
+        contentVersion: 0,
+        createdAt: new Date(todayBase.getTime() + 60_000),
+        updatedAt: new Date(todayBase.getTime() + 60_000),
+      },
+      {
+        _id: msgOtherRoomId,
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(otherRoomId),
+        senderId: userA.id,
+        senderName: userA.name,
+        clientMessageId: randomUUID(),
+        content: 'Bí mật phòng khác tuyệt đối không được rò rỉ.',
+        authorType: 'USER',
+        deletedAt: null,
+        editedAt: null,
+        contentVersion: 0,
+        createdAt: todayBase,
+        updatedAt: todayBase,
+      },
+    ]);
+
+    // A. All 3 broad recap prompts enter RECENT_SUMMARY, stay scoped to roomId, and keep SAG queryMode contract
+    for (const recapQuestion of [
+      'Tổng hợp phòng này',
+      'What happened in this room?',
+      'Summarize this conversation',
+    ]) {
+      const recapRes = await retrieval.retrieveContext({
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(roomId),
+        triggerMessageId: dummyTriggerId,
+        triggerCreatedAt: triggerNow,
+        question: recapQuestion,
+        timezone: 'Asia/Ho_Chi_Minh',
+        maxMessages: 2,
+        maxChars: 24_000,
+      });
+      expect(recapRes.retrievalPath).toBe('RECENT_SUMMARY');
+      expect(recapRes.queryMode).toBe('KEYWORD');
+      expect(recapRes.partialCoverage).toBe(true); // 3 eligible msgs > maxMessages=2
+      const ids = recapRes.messages.map((m) => String(m.messageId));
+      expect(ids).toEqual([String(msgTodayPulseId), String(msgTodayGeneralId)]);
+      expect(ids).not.toContain(String(msgOtherRoomId));
+    }
+
+    // B. "Hôm nay nhóm chốt những gì?" -> TIME_WINDOW (only today's messages, not yesterday)
+    const timeWinRes = await retrieval.retrieveContext({
+      organizationId: new Types.ObjectId(org1Id),
+      conversationId: new Types.ObjectId(roomId),
+      triggerMessageId: dummyTriggerId,
+      triggerCreatedAt: triggerNow,
+      question: 'Hôm nay nhóm chốt những gì?',
+      timezone: 'Asia/Ho_Chi_Minh',
+      maxMessages: 80,
+      maxChars: 24_000,
+    });
+    expect(timeWinRes.queryMode).toBe('TIME_WINDOW');
+    expect(timeWinRes.retrievalPath).toBe('TIME_WINDOW');
+    expect(timeWinRes.messages.map((m) => String(m.messageId))).toEqual([
+      String(msgTodayPulseId),
+      String(msgTodayGeneralId),
+    ]);
+
+    // C. "Hôm nay nhóm chốt gì về PULSE-9?" -> HYBRID preserving PULSE-9
+    const hybridRes = await retrieval.retrieveContext({
+      organizationId: new Types.ObjectId(org1Id),
+      conversationId: new Types.ObjectId(roomId),
+      triggerMessageId: dummyTriggerId,
+      triggerCreatedAt: triggerNow,
+      question: 'Hôm nay nhóm chốt gì về PULSE-9?',
+      timezone: 'Asia/Ho_Chi_Minh',
+      maxMessages: 80,
+      maxChars: 24_000,
+    });
+    expect(hybridRes.queryMode).toBe('HYBRID');
+    expect(hybridRes.messages.map((m) => String(m.messageId))).toContain(
+      String(msgTodayPulseId),
+    );
+
+    // D. Specific topic with recap verb retrieves by topic (not RECENT_SUMMARY)
+    const topicRes = await retrieval.retrieveContext({
+      organizationId: new Types.ObjectId(org1Id),
+      conversationId: new Types.ObjectId(roomId),
+      triggerMessageId: dummyTriggerId,
+      triggerCreatedAt: triggerNow,
+      question: 'Tổng hợp về webhook Stripe',
+      timezone: 'Asia/Ho_Chi_Minh',
+      maxMessages: 80,
+      maxChars: 24_000,
+    });
+    expect(topicRes.queryMode).toBe('KEYWORD');
+    expect(topicRes.retrievalPath).not.toBe('RECENT_SUMMARY');
+    expect(topicRes.messages.map((m) => String(m.messageId))).toContain(
+      String(msgYesterdayId),
+    );
+
+    // E. Unrelated specific topic with recap verb returns empty context (triggers INSUFFICIENT_EVIDENCE)
+    const missingRes = await retrieval.retrieveContext({
+      organizationId: new Types.ObjectId(org1Id),
+      conversationId: new Types.ObjectId(roomId),
+      triggerMessageId: dummyTriggerId,
+      triggerCreatedAt: triggerNow,
+      question: 'Tổng hợp mật khẩu server staging giúp mình',
+      timezone: 'Asia/Ho_Chi_Minh',
+      maxMessages: 80,
+      maxChars: 24_000,
+    });
+    expect(missingRes.retrievalPath).not.toBe('RECENT_SUMMARY');
+    expect(missingRes.messages).toHaveLength(0);
+  });
 });
