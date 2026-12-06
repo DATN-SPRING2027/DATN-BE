@@ -839,7 +839,7 @@ export class ChatDmAssistantWorkerService
               return;
             }
 
-            // 2. Re-verify conversation ACTIVE/DIRECT, active requester membership, unblocked (sequential on session)
+            // 2. Re-verify conversation ACTIVE (DIRECT/ROOM), active requester membership, unblocked for DIRECT (sequential on session)
             const access = await this.verifyChatAccess(
               orgObjId,
               convObjId,
@@ -1609,7 +1609,7 @@ export class ChatDmAssistantWorkerService
       _id: convObjId,
       organizationId: orgObjId,
       status: 'ACTIVE',
-      type: 'DIRECT',
+      type: { $in: ['DIRECT', 'ROOM'] },
     });
     const conversation = await (
       session ? convQuery.session(session) : convQuery
@@ -1639,22 +1639,29 @@ export class ChatDmAssistantWorkerService
     if (!requesterActive) {
       return { allowed: false, conversation, activeMembers, activeMemberIds };
     }
-    const peerIds = activeMemberIds.filter((id) => id !== requesterUserId);
-    if (peerIds.length > 0 && this.connection?.db) {
-      const blocked = await this.connection.db
-        .collection('chat_blocks')
-        .findOne(
-          {
-            organizationId: orgObjId,
-            $or: [
-              { userId: requesterUserId, targetId: { $in: peerIds } },
-              { targetId: requesterUserId, userId: { $in: peerIds } },
-            ],
-          },
-          session ? { session } : undefined,
-        );
-      if (blocked) {
-        return { allowed: false, conversation, activeMembers, activeMemberIds };
+    if (conversation.type === 'DIRECT') {
+      const peerIds = activeMemberIds.filter((id) => id !== requesterUserId);
+      if (peerIds.length > 0 && this.connection?.db) {
+        const blocked = await this.connection.db
+          .collection('chat_blocks')
+          .findOne(
+            {
+              organizationId: orgObjId,
+              $or: [
+                { userId: requesterUserId, targetId: { $in: peerIds } },
+                { targetId: requesterUserId, userId: { $in: peerIds } },
+              ],
+            },
+            session ? { session } : undefined,
+          );
+        if (blocked) {
+          return {
+            allowed: false,
+            conversation,
+            activeMembers,
+            activeMemberIds,
+          };
+        }
       }
     }
     return { allowed: true, conversation, activeMembers, activeMemberIds };

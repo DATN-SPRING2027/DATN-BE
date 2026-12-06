@@ -102,6 +102,12 @@ const STOPWORDS = new Set([
   'chuyen',
   'hoi',
   'thoai',
+  'doan',
+  'nhom',
+  'phong',
+  'moi',
+  'ca',
+  'nha',
   // English
   'the',
   'what',
@@ -147,6 +153,7 @@ const STOPWORDS = new Set([
   'summary',
   'summarize',
   'recap',
+  'overview',
   'agree',
   'agreed',
   'decide',
@@ -157,11 +164,34 @@ const STOPWORDS = new Set([
   'talked',
   'discuss',
   'discussed',
+  'discussion',
+  'discussions',
+  'conversation',
+  'conversations',
+  'message',
+  'messages',
+  'thread',
   'please',
   'tell',
   'me',
   'us',
+  'group',
+  'room',
+  'team',
+  'chat',
+  'channel',
+  'everyone',
+  'everybody',
+  'member',
+  'members',
 ]);
+
+const BROAD_RECAP_INTENT_RE =
+  /\b(?:tom tat|tong hop|summary|summarize|recap|overview|chot|thong nhat|thao luan|trao doi|ban gi|noi gi|dang ban|key points|action items|what happened|what did|catch up)\b/;
+const BROAD_RECAP_INTENT_STRIP_RE = new RegExp(
+  BROAD_RECAP_INTENT_RE.source,
+  'g',
+);
 
 const TIME_WINDOW_GENERIC_WORDS = new Set([
   'thong',
@@ -187,6 +217,14 @@ const TIME_WINDOW_GENERIC_WORDS = new Set([
   'topics',
   'action',
   'items',
+  'happened',
+  'happen',
+  'happening',
+  'history',
+  'recent',
+  'latest',
+  'all',
+  'up',
 ]);
 
 export interface ParsedTimeWindow {
@@ -198,6 +236,7 @@ export interface ParsedTimeWindow {
 export interface ParsedAssistantQuery {
   queryMode: ChatAssistantQueryMode;
   timeWindow: ParsedTimeWindow | null;
+  broadRecap: boolean;
   codes: string[];
   keywords: string[];
   searchText: string;
@@ -532,11 +571,25 @@ export function parseAssistantQuery(
     .filter((token) => token.length >= 2 && !STOPWORDS.has(token));
 
   const keywords = [...new Set([...rawCodes, ...rawTokens])];
-  const topicKeywordsForWindow = rawTokens.filter(
-    (token) => !TIME_WINDOW_GENERIC_WORDS.has(token),
-  );
+  const hasRecapIntent = BROAD_RECAP_INTENT_RE.test(normalized);
+  const strippedWithoutRecap = hasRecapIntent
+    ? stripped
+        .replace(BROAD_RECAP_INTENT_STRIP_RE, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    : stripped;
+  const topicKeywordsForWindow = strippedWithoutRecap
+    .split(/[^a-z0-9_-]+/g)
+    .map((token) => token.replace(/^[-_]+|[-_]+$/g, ''))
+    .filter(
+      (token) =>
+        token.length >= 2 &&
+        !STOPWORDS.has(token) &&
+        !TIME_WINDOW_GENERIC_WORDS.has(token),
+    );
   const hasTopicKeywords =
     rawCodes.length > 0 || topicKeywordsForWindow.length > 0;
+  const broadRecap = !timeWindow && !hasTopicKeywords && hasRecapIntent;
 
   let queryMode: ChatAssistantQueryMode;
   if (timeWindow && !hasTopicKeywords) {
@@ -553,6 +606,7 @@ export function parseAssistantQuery(
   return {
     queryMode,
     timeWindow,
+    broadRecap,
     codes: rawCodes,
     keywords,
     searchText,
@@ -746,7 +800,7 @@ export class DmAssistantRetrievalService {
       ),
     );
 
-    // Mandatory pre-retrieval eligibility filter: strictly scoped to this DM & human non-deleted text messages.
+    // Mandatory pre-retrieval eligibility filter: strictly scoped to this conversation (DIRECT or ROOM) & human non-deleted text messages.
     const baseFilter: Record<string, unknown> = {
       organizationId: input.organizationId,
       conversationId: input.conversationId,
@@ -781,6 +835,19 @@ export class DmAssistantRetrievalService {
     if (parsed.queryMode === 'TIME_WINDOW' && effectiveTimeFilter) {
       const rows = await model
         .find({ ...baseFilter, ...effectiveTimeFilter })
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(maxMessages + 1)
+        .lean()
+        .exec();
+      if (rows.length > maxMessages) {
+        partialCoverage = true;
+      }
+      candidateCount = rows.length;
+      selectedDocs = rows.slice(0, maxMessages).reverse();
+    } else if (parsed.broadRecap) {
+      retrievalPath = 'RECENT_SUMMARY';
+      const rows = await model
+        .find(baseFilter)
         .sort({ createdAt: -1, _id: -1 })
         .limit(maxMessages + 1)
         .lean()

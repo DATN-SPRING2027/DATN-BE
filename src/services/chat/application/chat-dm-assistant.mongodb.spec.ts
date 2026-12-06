@@ -329,7 +329,7 @@ describe('Chat DM @continuumAI — Real MongoMemoryReplSet E2E Integration (ACL,
     return conv.insertedId.toHexString();
   }
 
-  it('enforces ACL deny matrix (C1, Manager ADMIN C2, cross-org C3), DIRECT-only, block 409, atomic trigger+job, and clientMessageId replay', async () => {
+  it('enforces ACL deny matrix (C1, Manager ADMIN C2, cross-org C3) on DIRECT and ROOM, allows active ROOM @continuumAI, enforces block 409 on DIRECT, atomic trigger+job, and clientMessageId replay', async () => {
     const dmId = await createFreshDirectDm();
     const roomId = await nativeRepo.createRoom(
       userA,
@@ -338,28 +338,53 @@ describe('Chat DM @continuumAI — Real MongoMemoryReplSet E2E Integration (ACL,
       randomUUID(),
     );
 
-    // 1. ROOM member calling @continuumAI -> 422 CHAT_ASSISTANT_DIRECT_ONLY
-    await expect(
-      nativeRepo.sendMessage(
-        userA,
-        roomId,
-        randomUUID(),
-        '@continuumAI Tóm tắt phòng này?',
-        [],
-        undefined,
-        [],
-        {
-          handle: CONTINUUM_AI_HANDLE,
-          query: 'Tóm tắt phòng này?',
-          timezone: 'Asia/Ho_Chi_Minh',
-        },
-      ),
-    ).rejects.toMatchObject({
-      status: 422,
-      response: { code: 'CHAT_ASSISTANT_DIRECT_ONLY' },
-    });
+    // 1. Active ROOM member calling @continuumAI succeeds atomically and creates 1 PENDING job
+    const roomClientMsgId = randomUUID();
+    const roomSent = await nativeRepo.sendMessage(
+      userA,
+      roomId,
+      roomClientMsgId,
+      '@continuumAI Tóm tắt phòng này?',
+      [],
+      undefined,
+      [],
+      {
+        handle: CONTINUUM_AI_HANDLE,
+        query: 'Tóm tắt phòng này?',
+        timezone: 'Asia/Ho_Chi_Minh',
+      },
+    );
+    expect(roomSent.message.authorType).toBe('USER');
+    expect(roomSent.message.assistantState?.status).toBe('PENDING');
+    expect(roomSent.assistantStatusEvent?.status).toBe('PENDING');
+    expect(roomSent.recipientIds.sort()).toEqual(
+      [userA.id, userB.id, userC1.id].sort(),
+    );
 
-    // 2. Non-members (C1, Org Manager C2, Cross-Org C3) all receive 404 CHAT_CONVERSATION_NOT_FOUND
+    // 1b. Non-members of ROOM (Org Manager C2, Cross-Org C3) still receive 404 CHAT_CONVERSATION_NOT_FOUND
+    for (const outsider of [userC2Manager, userC3OtherOrg]) {
+      await expect(
+        nativeRepo.sendMessage(
+          outsider,
+          roomId,
+          randomUUID(),
+          '@continuumAI Leak room?',
+          [],
+          undefined,
+          [],
+          {
+            handle: CONTINUUM_AI_HANDLE,
+            query: 'Leak room?',
+            timezone: 'Asia/Ho_Chi_Minh',
+          },
+        ),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'CHAT_CONVERSATION_NOT_FOUND' },
+      });
+    }
+
+    // 2. Non-members (C1, Org Manager C2, Cross-Org C3) all receive 404 CHAT_CONVERSATION_NOT_FOUND on DIRECT
     for (const outsider of [userC1, userC2Manager, userC3OtherOrg]) {
       await expect(
         nativeRepo.sendMessage(
@@ -2641,5 +2666,441 @@ describe('Chat DM @continuumAI — Real MongoMemoryReplSet E2E Integration (ACL,
     )!;
     expect(reconciledTarget.content).toBe('');
     expect(reconciledTarget.deletedAt).not.toBeNull();
+  });
+
+  it('executes @continuumAI end-to-end in ROOM chats with multi-speaker retrieval, broad recap, 1-on-1 block isolation, mid-job member removal ACCESS_REVOKED, and edit SOURCE_CHANGED', async () => {
+    const roomId = await nativeRepo.createRoom(
+      userA,
+      'WDP301 War Room',
+      [toCandidate(userB), toCandidate(userC1)],
+      randomUUID(),
+    );
+
+    // Seed multi-speaker ROOM history
+    const m1 = await nativeRepo.sendMessage(
+      userA,
+      roomId,
+      randomUUID(),
+      'Hạn nộp Report SRS bản in là 16:00 thứ Sáu nhé cả nhà.',
+    );
+    const m2 = await nativeRepo.sendMessage(
+      userB,
+      roomId,
+      randomUUID(),
+      'Sáng mai 14:00 họp ở Lab SE-402 để chốt thứ tự demo GENERAL-4.',
+    );
+    const m3 = await nativeRepo.sendMessage(
+      userC1,
+      roomId,
+      randomUUID(),
+      'Ok có mặt đúng 14:00, mình mang sẵn script benchmark.',
+    );
+
+    // 1. 1-on-1 block between two room members MUST NOT block @continuumAI in the shared ROOM
+    await nativeRepo.setBlock(userB, userA.id, true);
+    try {
+      const recapTrigger = await nativeRepo.sendMessage(
+        userA,
+        roomId,
+        randomUUID(),
+        '@continuumAI Tóm tắt phòng này giúp mình',
+        [],
+        undefined,
+        [],
+        {
+          handle: CONTINUUM_AI_HANDLE,
+          query: 'Tóm tắt phòng này giúp mình',
+          timezone: 'Asia/Ho_Chi_Minh',
+        },
+      );
+
+      let capturedSenders: string[] = [];
+      const roomWorker = createWorker((req: AiEngineRequest) => {
+        const body = req.body as SagDmAssistantAnswerRequest;
+        capturedSenders = body.messages.map((item) => item.senderLabel);
+        expect(body.messages).toHaveLength(3);
+        return Promise.resolve({
+          status: 200,
+          body: {
+            status: 'ANSWERED' as const,
+            answerText:
+              'Nhóm đã chốt hạn nộp Report SRS lúc 16:00 thứ Sáu [M1] và lịch họp 14:00 tại Lab SE-402 [M2][M3].',
+            citedRefIds: ['M1', 'M2', 'M3'],
+            coverageNote: null,
+            model: 'test-model',
+            usage: {
+              inputTokens: 180,
+              cachedTokens: 0,
+              outputTokens: 45,
+              totalTokens: 225,
+              calls: 1,
+            },
+          },
+        });
+      });
+
+      const outcome = await roomWorker.worker.processJobById(
+        recapTrigger.message.assistantState!.jobId,
+        'worker-room-1',
+      );
+      expect(outcome.outcome).toBe('COMPLETED');
+      expect(outcome.responseMessageId).toBeTruthy();
+      expect(capturedSenders).toEqual([userA.name, userB.name, userC1.name]);
+
+      // Socket fan-out must reach all 3 active IAM-authorized room members
+      const createdCalls = (
+        roomWorker.publishConversationEvent.mock.calls as [
+          string,
+          string,
+          string,
+          string[],
+          unknown,
+        ][]
+      ).filter(([event]) => event === 'message.created');
+      expect(createdCalls).toHaveLength(1);
+      expect([...createdCalls[0][3]].sort()).toEqual(
+        [userA.id, userB.id, userC1.id].sort(),
+      );
+
+      // Verify citations link back to all 3 room messages
+      const page = await nativeRepo.listMessages(userB, roomId, 20);
+      const aiMsg = page.data.find((m) => m.id === outcome.responseMessageId)!;
+      expect(aiMsg.authorType).toBe('ASSISTANT');
+      expect(aiMsg.replyTo?.id).toBe(recapTrigger.message.id);
+      expect(aiMsg.sourceReferences?.map((s) => s.messageId)).toEqual([
+        m1.message.id,
+        m2.message.id,
+        m3.message.id,
+      ]);
+    } finally {
+      await nativeRepo.setBlock(userB, userA.id, false);
+    }
+
+    // 2. Concurrent ROOM message edit during SAG processing -> SOURCE_CHANGED cancellation
+    const editRaceTrigger = await nativeRepo.sendMessage(
+      userB,
+      roomId,
+      randomUUID(),
+      '@continuumAI Lịch họp GENERAL-4 mấy giờ?',
+      [],
+      undefined,
+      [],
+      {
+        handle: CONTINUUM_AI_HANDLE,
+        query: 'Lịch họp GENERAL-4 mấy giờ?',
+        timezone: 'Asia/Ho_Chi_Minh',
+      },
+    );
+    const editRaceWorker = createWorker(async () => {
+      await nativeRepo.editMessage(
+        userB,
+        roomId,
+        m2.message.id,
+        'Đổi lịch họp sang 15:30 ở Lab SE-402 cho GENERAL-4.',
+      );
+      return {
+        status: 200,
+        body: {
+          status: 'ANSWERED' as const,
+          answerText: 'Lịch họp cũ 14:00 [M1].',
+          citedRefIds: ['M1'],
+          coverageNote: null,
+          model: 'test-model',
+          usage: {
+            inputTokens: 80,
+            cachedTokens: 0,
+            outputTokens: 20,
+            totalTokens: 100,
+            calls: 1,
+          },
+        },
+      };
+    });
+    const editRaceOutcome = await editRaceWorker.worker.processJobById(
+      editRaceTrigger.message.assistantState!.jobId,
+      'worker-room-edit-race',
+    );
+    expect(editRaceOutcome.outcome).toBe('CANCELLED');
+    expect(editRaceOutcome.failureCode).toBe('SOURCE_CHANGED');
+
+    // 3. Requester removed from ROOM mid-job -> ACCESS_REVOKED cancellation & removed user receives NO event
+    const revokeTrigger = await nativeRepo.sendMessage(
+      userC1,
+      roomId,
+      randomUUID(),
+      '@continuumAI Hạn nộp Report SRS khi nào?',
+      [],
+      undefined,
+      [],
+      {
+        handle: CONTINUUM_AI_HANDLE,
+        query: 'Hạn nộp Report SRS khi nào?',
+        timezone: 'Asia/Ho_Chi_Minh',
+      },
+    );
+    const revokeWorker = createWorker(async () => {
+      await nativeRepo.removeRoomMember(userA, roomId, userC1.id);
+      return {
+        status: 200,
+        body: {
+          status: 'ANSWERED' as const,
+          answerText: 'Hạn nộp là 16:00 thứ Sáu [M1].',
+          citedRefIds: ['M1'],
+          coverageNote: null,
+          model: 'test-model',
+          usage: {
+            inputTokens: 80,
+            cachedTokens: 0,
+            outputTokens: 20,
+            totalTokens: 100,
+            calls: 1,
+          },
+        },
+      };
+    });
+    const revokeOutcome = await revokeWorker.worker.processJobById(
+      revokeTrigger.message.assistantState!.jobId,
+      'worker-room-revoke',
+    );
+    expect(revokeOutcome.outcome).toBe('CANCELLED');
+    expect(revokeOutcome.failureCode).toBe('ACCESS_REVOKED');
+    expect(revokeOutcome.responseMessageId).toBeNull();
+    const cancelStatusCalls = (
+      revokeWorker.publishConversationEvent.mock.calls as [
+        string,
+        string,
+        string,
+        string[],
+        { status?: string; failureCode?: string | null },
+      ][]
+    ).filter(
+      ([event, , , , payload]) =>
+        event === 'assistant.status' && payload?.status === 'CANCELLED',
+    );
+    expect(cancelStatusCalls).toHaveLength(1);
+    expect([...cancelStatusCalls[0][3]].sort()).toEqual(
+      [userA.id, userB.id].sort(),
+    );
+  });
+
+  it('verifies MongoChatOrgMembershipChecker.isActiveRoomDeliveryRecipient against real MongoDB and routes broad recap / TIME_WINDOW / HYBRID / topic retrieval accurately (PR-169-P1 & P2)', async () => {
+    const dmId = await createFreshDirectDm();
+    const roomId = await nativeRepo.createRoom(
+      userA,
+      'Sprint Recap Room',
+      [toCandidate(userB), toCandidate(userC1)],
+      randomUUID(),
+    );
+    const otherRoomId = await nativeRepo.createRoom(
+      userA,
+      'Isolated Other Room',
+      [toCandidate(userB)],
+      randomUUID(),
+    );
+
+    const checker = new MongoChatOrgMembershipChecker(connection);
+    // 1. Live MongoDB room delivery verification:
+    // DIRECT preserves existing contract
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, dmId, userA.id),
+    ).toBe(true);
+    // Active ROOM members return true
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, roomId, userA.id),
+    ).toBe(true);
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, roomId, userC1.id),
+    ).toBe(true);
+    // Non-member & cross-org return false
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(
+        org1Id,
+        roomId,
+        userC2Manager.id,
+      ),
+    ).toBe(false);
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org2Id, roomId, userA.id),
+    ).toBe(false);
+    // After removing userC1 from ROOM, live check immediately returns false while userA/userB remain true
+    await nativeRepo.removeRoomMember(userA, roomId, userC1.id);
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, roomId, userC1.id),
+    ).toBe(false);
+    expect(
+      await checker.isActiveRoomDeliveryRecipient(org1Id, roomId, userB.id),
+    ).toBe(true);
+    // Unavailable connection fails closed by throwing
+    const disconnectedChecker = new MongoChatOrgMembershipChecker(undefined);
+    await expect(
+      disconnectedChecker.isActiveRoomDeliveryRecipient(
+        org1Id,
+        roomId,
+        userA.id,
+      ),
+    ).rejects.toThrow(/unavailable/i);
+
+    // 2. Real retrieval path tests for broad recap, TIME_WINDOW, HYBRID, specific topic & empty evidence
+    const todayBase = new Date('2026-12-06T03:00:00.000Z'); // 10:00 Asia/Ho_Chi_Minh
+    const yesterdayTime = new Date('2026-12-05T03:00:00.000Z');
+    const triggerNow = new Date('2026-12-06T08:00:00.000Z'); // 15:00 Asia/Ho_Chi_Minh
+    const dummyTriggerId = new Types.ObjectId();
+
+    const msgYesterdayId = new Types.ObjectId();
+    const msgTodayPulseId = new Types.ObjectId();
+    const msgTodayGeneralId = new Types.ObjectId();
+    const msgOtherRoomId = new Types.ObjectId();
+
+    await connection.db!.collection('chat_conversation_messages').insertMany([
+      {
+        _id: msgYesterdayId,
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(roomId),
+        senderId: userA.id,
+        senderName: userA.name,
+        clientMessageId: randomUUID(),
+        content: 'Hôm qua chốt kiến trúc webhook thanh toán Stripe.',
+        authorType: 'USER',
+        deletedAt: null,
+        editedAt: null,
+        contentVersion: 0,
+        createdAt: yesterdayTime,
+        updatedAt: yesterdayTime,
+      },
+      {
+        _id: msgTodayPulseId,
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(roomId),
+        senderId: userB.id,
+        senderName: userB.name,
+        clientMessageId: randomUUID(),
+        content: 'Hôm nay đã re-test pass PULSE-9 trên mạng 3G chậm.',
+        authorType: 'USER',
+        deletedAt: null,
+        editedAt: null,
+        contentVersion: 0,
+        createdAt: todayBase,
+        updatedAt: todayBase,
+      },
+      {
+        _id: msgTodayGeneralId,
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(roomId),
+        senderId: userA.id,
+        senderName: userA.name,
+        clientMessageId: randomUUID(),
+        content: 'Chốt demo lúc 16:00 chiều nay ở Lab SE-402.',
+        authorType: 'USER',
+        deletedAt: null,
+        editedAt: null,
+        contentVersion: 0,
+        createdAt: new Date(todayBase.getTime() + 60_000),
+        updatedAt: new Date(todayBase.getTime() + 60_000),
+      },
+      {
+        _id: msgOtherRoomId,
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(otherRoomId),
+        senderId: userA.id,
+        senderName: userA.name,
+        clientMessageId: randomUUID(),
+        content: 'Bí mật phòng khác tuyệt đối không được rò rỉ.',
+        authorType: 'USER',
+        deletedAt: null,
+        editedAt: null,
+        contentVersion: 0,
+        createdAt: todayBase,
+        updatedAt: todayBase,
+      },
+    ]);
+
+    // A. All 3 broad recap prompts enter RECENT_SUMMARY, stay scoped to roomId, and keep SAG queryMode contract
+    for (const recapQuestion of [
+      'Tổng hợp phòng này',
+      'What happened in this room?',
+      'Summarize this conversation',
+    ]) {
+      const recapRes = await retrieval.retrieveContext({
+        organizationId: new Types.ObjectId(org1Id),
+        conversationId: new Types.ObjectId(roomId),
+        triggerMessageId: dummyTriggerId,
+        triggerCreatedAt: triggerNow,
+        question: recapQuestion,
+        timezone: 'Asia/Ho_Chi_Minh',
+        maxMessages: 2,
+        maxChars: 24_000,
+      });
+      expect(recapRes.retrievalPath).toBe('RECENT_SUMMARY');
+      expect(recapRes.queryMode).toBe('KEYWORD');
+      expect(recapRes.partialCoverage).toBe(true); // 3 eligible msgs > maxMessages=2
+      const ids = recapRes.messages.map((m) => String(m.messageId));
+      expect(ids).toEqual([String(msgTodayPulseId), String(msgTodayGeneralId)]);
+      expect(ids).not.toContain(String(msgOtherRoomId));
+    }
+
+    // B. "Hôm nay nhóm chốt những gì?" -> TIME_WINDOW (only today's messages, not yesterday)
+    const timeWinRes = await retrieval.retrieveContext({
+      organizationId: new Types.ObjectId(org1Id),
+      conversationId: new Types.ObjectId(roomId),
+      triggerMessageId: dummyTriggerId,
+      triggerCreatedAt: triggerNow,
+      question: 'Hôm nay nhóm chốt những gì?',
+      timezone: 'Asia/Ho_Chi_Minh',
+      maxMessages: 80,
+      maxChars: 24_000,
+    });
+    expect(timeWinRes.queryMode).toBe('TIME_WINDOW');
+    expect(timeWinRes.retrievalPath).toBe('TIME_WINDOW');
+    expect(timeWinRes.messages.map((m) => String(m.messageId))).toEqual([
+      String(msgTodayPulseId),
+      String(msgTodayGeneralId),
+    ]);
+
+    // C. "Hôm nay nhóm chốt gì về PULSE-9?" -> HYBRID preserving PULSE-9
+    const hybridRes = await retrieval.retrieveContext({
+      organizationId: new Types.ObjectId(org1Id),
+      conversationId: new Types.ObjectId(roomId),
+      triggerMessageId: dummyTriggerId,
+      triggerCreatedAt: triggerNow,
+      question: 'Hôm nay nhóm chốt gì về PULSE-9?',
+      timezone: 'Asia/Ho_Chi_Minh',
+      maxMessages: 80,
+      maxChars: 24_000,
+    });
+    expect(hybridRes.queryMode).toBe('HYBRID');
+    expect(hybridRes.messages.map((m) => String(m.messageId))).toContain(
+      String(msgTodayPulseId),
+    );
+
+    // D. Specific topic with recap verb retrieves by topic (not RECENT_SUMMARY)
+    const topicRes = await retrieval.retrieveContext({
+      organizationId: new Types.ObjectId(org1Id),
+      conversationId: new Types.ObjectId(roomId),
+      triggerMessageId: dummyTriggerId,
+      triggerCreatedAt: triggerNow,
+      question: 'Tổng hợp về webhook Stripe',
+      timezone: 'Asia/Ho_Chi_Minh',
+      maxMessages: 80,
+      maxChars: 24_000,
+    });
+    expect(topicRes.queryMode).toBe('KEYWORD');
+    expect(topicRes.retrievalPath).not.toBe('RECENT_SUMMARY');
+    expect(topicRes.messages.map((m) => String(m.messageId))).toContain(
+      String(msgYesterdayId),
+    );
+
+    // E. Unrelated specific topic with recap verb returns empty context (triggers INSUFFICIENT_EVIDENCE)
+    const missingRes = await retrieval.retrieveContext({
+      organizationId: new Types.ObjectId(org1Id),
+      conversationId: new Types.ObjectId(roomId),
+      triggerMessageId: dummyTriggerId,
+      triggerCreatedAt: triggerNow,
+      question: 'Tổng hợp mật khẩu server staging giúp mình',
+      timezone: 'Asia/Ho_Chi_Minh',
+      maxMessages: 80,
+      maxChars: 24_000,
+    });
+    expect(missingRes.retrievalPath).not.toBe('RECENT_SUMMARY');
+    expect(missingRes.messages).toHaveLength(0);
   });
 });

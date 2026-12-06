@@ -66,4 +66,57 @@ export class MongoChatOrgMembershipChecker implements ChatOrgMembershipChecker {
 
     return Boolean(membership && user);
   }
+
+  async isActiveRoomDeliveryRecipient(
+    organizationId: string,
+    conversationId: string,
+    userId: string,
+  ): Promise<boolean> {
+    if (
+      !Types.ObjectId.isValid(organizationId) ||
+      !Types.ObjectId.isValid(conversationId) ||
+      typeof userId !== 'string' ||
+      userId.length === 0
+    ) {
+      return false;
+    }
+    const chatDb = this.chatConnection?.db;
+    if (!chatDb) {
+      throw new Error(
+        'Chat room membership verification database connection is unavailable.',
+      );
+    }
+
+    const orgObjectId = new Types.ObjectId(organizationId);
+    const convObjectId = new Types.ObjectId(conversationId);
+    const [conversation, member] = await Promise.all([
+      chatDb.collection('chat_conversations').findOne(
+        {
+          _id: convObjectId,
+          organizationId: orgObjectId,
+        },
+        { projection: { _id: 1, type: 1, status: 1 } },
+      ),
+      chatDb.collection('chat_members').findOne(
+        {
+          organizationId: orgObjectId,
+          conversationId: convObjectId,
+          userId,
+          status: 'ACTIVE',
+        },
+        { projection: { _id: 1 } },
+      ),
+    ]);
+
+    if (!conversation || conversation.status !== 'ACTIVE') {
+      return false;
+    }
+    if (conversation.type === 'DIRECT') {
+      return true;
+    }
+    if (conversation.type === 'ROOM') {
+      return Boolean(member);
+    }
+    return false;
+  }
 }
