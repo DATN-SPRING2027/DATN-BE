@@ -525,6 +525,11 @@ describe('ChatRealtimeService & ChatRealtimeGateway', () => {
       {
         get: (key: string) => (key === 'INFRA_ENABLED' ? 'true' : 'test'),
       } as unknown as ConfigService,
+      undefined,
+      {
+        isActiveOrganizationMember: jest.fn().mockResolvedValue(true),
+        isActiveRoomDeliveryRecipient: jest.fn().mockResolvedValue(true),
+      },
     );
     await realtime.onModuleInit();
 
@@ -569,6 +574,7 @@ describe('ChatRealtimeService & ChatRealtimeGateway', () => {
         ['user-a', 'user-a', 'user-c'],
         { id: 'ai-msg-1', authorType: 'ASSISTANT' },
       );
+      await new Promise((resolve) => setImmediate(resolve));
 
       expect(userA.send).toHaveBeenCalledTimes(1);
       expect(userA.send).toHaveBeenCalledWith(
@@ -615,6 +621,7 @@ describe('ChatRealtimeService & ChatRealtimeGateway', () => {
         }
         return Promise.resolve(state === true);
       }),
+      isActiveRoomDeliveryRecipient: jest.fn().mockResolvedValue(true),
     };
 
     const realtime = new ChatRealtimeService(
@@ -945,5 +952,83 @@ describe('ChatRealtimeService & ChatRealtimeGateway', () => {
 
     await runMode('redis');
     await runMode('local');
+  });
+
+  it('completes each room membership check before sending to that recipient and checking the next one', async () => {
+    const orgId = '507f1f77bcf86cd799439011';
+    const roomId = '507f1f77bcf86cd799439099';
+    const deliveryOrder: string[] = [];
+    const realtime = new ChatRealtimeService(
+      {
+        publish: jest.fn().mockResolvedValue(undefined),
+        touchPresenceSession: jest.fn().mockResolvedValue(false),
+        removePresenceSession: jest.fn().mockResolvedValue(false),
+      } as unknown as RedisService,
+      {} as ChatIamClient,
+      new ConfigService(),
+      undefined,
+      {
+        isActiveOrganizationMember: () => Promise.resolve(true),
+        isActiveRoomDeliveryRecipient: (_orgId, _roomId, userId) => {
+          deliveryOrder.push(`check:${userId}`);
+          return Promise.resolve(true);
+        },
+      },
+    );
+    try {
+      const recipients = ['member-a', 'member-b'];
+      for (const userId of recipients) {
+        const { socket } = createMockSocket(
+          jest.fn(() => {
+            deliveryOrder.push(`send:${userId}`);
+          }),
+        );
+        await realtime.register(
+          socket,
+          makeActor(userId, orgId),
+          {},
+          `session-${userId}`,
+          Date.now() + 60_000,
+        );
+      }
+
+      await realtime.publishConversationEvent(
+        'message.created',
+        orgId,
+        roomId,
+        recipients,
+        { id: 'assistant-message-1', authorType: 'ASSISTANT' },
+      );
+
+      expect(deliveryOrder.slice(-4)).toEqual([
+        'check:member-a',
+        'send:member-a',
+        'check:member-b',
+        'send:member-b',
+      ]);
+    } finally {
+      realtime.onModuleDestroy();
+    }
+  });
+
+  it('requires a conversation membership verifier to publish assistant events', async () => {
+    const publish = jest.fn().mockResolvedValue(undefined);
+    const realtime = new ChatRealtimeService(
+      { publish } as unknown as RedisService,
+      {} as ChatIamClient,
+      new ConfigService(),
+      undefined,
+      { isActiveOrganizationMember: jest.fn().mockResolvedValue(true) },
+    );
+
+    await realtime.publishConversationEvent(
+      'assistant.status',
+      '507f1f77bcf86cd799439011',
+      '507f1f77bcf86cd799439099',
+      ['member-a'],
+      { status: 'PENDING' },
+    );
+
+    expect(publish).not.toHaveBeenCalled();
   });
 });

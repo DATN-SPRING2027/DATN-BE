@@ -1083,7 +1083,7 @@ export class ChatRealtimeService implements OnModuleInit, OnModuleDestroy {
       typeof this.orgMembershipChecker?.isActiveRoomDeliveryRecipient !==
         'function'
     ) {
-      return uniqueIds;
+      return [];
     }
     const authorized: string[] = [];
     for (const userId of uniqueIds) {
@@ -1167,6 +1167,15 @@ export class ChatRealtimeService implements OnModuleInit, OnModuleDestroy {
     );
     if (uniqueIds.length === 0) return;
 
+    const isAssistantEvent = this.isAssistantConversationEvent(eventName, data);
+    if (
+      isAssistantEvent &&
+      (!conversationId ||
+        !this.orgMembershipChecker?.isActiveRoomDeliveryRecipient)
+    ) {
+      return;
+    }
+
     if (!this.orgMembershipChecker) {
       for (const recipientId of uniqueIds) {
         for (const socket of [
@@ -1197,20 +1206,28 @@ export class ChatRealtimeService implements OnModuleInit, OnModuleDestroy {
     }
     if (candidatesWithOpenSockets.length === 0) return;
 
-    let authorizedRecipients = await this.filterActiveRecipients(
-      organizationId,
-      candidatesWithOpenSockets,
-    );
-    if (authorizedRecipients.length === 0) return;
-    if (conversationId && this.isAssistantConversationEvent(eventName, data)) {
-      authorizedRecipients = await this.filterActiveRoomRecipients(
-        organizationId,
-        conversationId,
-        authorizedRecipients,
-      );
-      if (authorizedRecipients.length === 0) return;
-    }
-    for (const recipientId of authorizedRecipients) {
+    const candidates = isAssistantEvent
+      ? candidatesWithOpenSockets
+      : await this.filterActiveRecipients(
+          organizationId,
+          candidatesWithOpenSockets,
+        );
+    for (const recipientId of candidates) {
+      if (isAssistantEvent && conversationId) {
+        const [organizationRecipient] = await this.filterActiveRecipients(
+          organizationId,
+          [recipientId],
+        );
+        if (!organizationRecipient) continue;
+
+        // Check the room immediately before delivering to this user's sockets.
+        const [roomRecipient] = await this.filterActiveRoomRecipients(
+          organizationId,
+          conversationId,
+          [recipientId],
+        );
+        if (!roomRecipient) continue;
+      }
       for (const socket of [
         ...(this.userSockets.get(this.userKey(organizationId, recipientId)) ??
           []),
