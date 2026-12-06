@@ -421,4 +421,223 @@ describe('Phase V4 Voice ACL Gate, RunCapability voiceScope & LiveJavisBrain (O4
 
     await brain.close();
   });
+
+  it('Human Colleague Upgrade: streams lead sentence on message.delta, strips verbose bullet lists from speech, and forwards meeting_private_text + priorTurns + one-way ROOM->PRIVATE context', async () => {
+    const config = new ConfigService({
+      OPERATIONAL_IPC_ENABLED: true,
+      JWT_SECRET: '0123456789abcdef0123456789abcdef0123456789abcdef',
+      AI_SERVICE_BASE_URL: 'http://127.0.0.1:8000',
+      SAG_BFF_SERVICE_TOKEN: 's'.repeat(40),
+    });
+    const capStore = new RunCapabilityStore(config, new MemoryCapKv());
+    const repository = {
+      find: jest.fn().mockResolvedValue({
+        _id: new Types.ObjectId(MEETING_ID),
+        organizationId: new Types.ObjectId(ORG_ID),
+        projectId: new Types.ObjectId(PROJECT_ID),
+        title: 'Họp Sprint Kỳ 8',
+        status: 'OPEN',
+        javisSessionId: SESSION_ID,
+      }),
+    };
+    const iam = {
+      mintShortLivedMeetingActorBearer: jest.fn().mockResolvedValue({
+        bearerHeader: 'Bearer live-speaker-jwt',
+        name: 'Nguyễn An',
+      }),
+    };
+
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const fakeFetch = jest.fn(
+      (_url: string | URL, init?: RequestInit): Promise<Response> => {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        postedBodies.push(JSON.parse(rawBody) as Record<string, unknown>);
+        return Promise.resolve(
+          new Response(
+            'event: run.completed\ndata: {"payload":{"output":"OK"}}\n\n',
+            {
+              status: 200,
+              headers: { 'content-type': 'text/event-stream' },
+            },
+          ),
+        );
+      },
+    );
+
+    const svc = new MeetingJavisVoiceService(
+      config,
+      repository as never,
+      iam as never,
+      capStore,
+      fakeFetch as typeof fetch,
+    );
+
+    const upstream = await svc.openSagVoiceStream(MEETING_ID, {
+      sessionId: SESSION_ID,
+      actorId: HOST_ID,
+      speakerName: 'Nguyễn An',
+      scope: 'PRIVATE',
+      query: 'Tạo giúp tôi một task mới',
+      participants: ['Nguyễn An', 'Trần Minh'],
+      priorTurns: [
+        {
+          scope: 'ROOM',
+          speakerName: 'Nguyễn An',
+          query: 'Tổng quan dự án',
+          answer: 'Dự án có 3 task [R1].',
+          tsMs: 1_700_000_000_000,
+        },
+      ],
+    });
+    await upstream.cleanup();
+
+    expect(postedBodies[0]).toMatchObject({
+      channel_profile: 'meeting_private_text',
+      meeting_title: 'Họp Sprint Kỳ 8',
+      participants: ['Nguyễn An', 'Trần Minh'],
+      prior_turns: [
+        expect.objectContaining({
+          scope: 'ROOM',
+          speaker_name: 'Nguyễn An',
+          query: 'Tổng quan dự án',
+        }),
+      ],
+    });
+
+    // Verify LiveJavisBrain early message.delta streaming + concise spoken brief + ROOM -> PRIVATE memory
+    const spokenTexts: string[] = [];
+    const seenBackendReqs: Array<{
+      scope: 'ROOM' | 'PRIVATE';
+      priorTurns?: unknown[];
+      rollingContext?: unknown[];
+      participants?: string[];
+    }> = [];
+
+    const brain = new LiveJavisBrain({
+      meetingId: MEETING_ID,
+      hostActorId: HOST_ID,
+      askBackendStream: (req) => {
+        seenBackendReqs.push({
+          scope: req.scope,
+          priorTurns: req.priorTurns,
+          rollingContext: req.rollingContext,
+          participants: req.participants,
+        });
+        const fullText =
+          'Dự án hiện đang có 3 công việc cần theo dõi [R1]. Mọi người xem chi tiết ở bảng bên phải nhé.\n1. **DATN-KI8-1** – Thiết kế kiến trúc (DONE)\n2. **DATN-KI8-2** – Tích hợp API (TODO)';
+        const chunks =
+          req.scope === 'ROOM'
+            ? [
+                `event: message.delta\ndata: ${JSON.stringify({ payload: { delta: 'Dự án hiện đang có 3 công việc cần theo dõi [R1]. Mọi ' } })}\n\n`,
+                `event: run.completed\ndata: ${JSON.stringify({
+                  payload: {
+                    output: fullText,
+                    citations: [{ n: 1, title: 'Board' }],
+                    steps: [
+                      {
+                        kind: 'code_execution',
+                        tool_calls: [
+                          {
+                            name: 'continuum_list_tasks',
+                            result: {
+                              items: [
+                                {
+                                  key: 'DATN-KI8-1',
+                                  title: 'Thiết kế kiến trúc',
+                                  status: 'DONE',
+                                },
+                                {
+                                  key: 'DATN-KI8-2',
+                                  title: 'Tích hợp API',
+                                  status: 'TODO',
+                                },
+                              ],
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                })}\n\n`,
+              ]
+            : [
+                `event: run.completed\ndata: ${JSON.stringify({
+                  payload: {
+                    output: 'Đã ghi nhận yêu cầu riêng của bạn.',
+                    citations: [],
+                    steps: [],
+                  },
+                })}\n\n`,
+              ];
+        return Promise.resolve(
+          new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              const enc = new TextEncoder();
+              for (const c of chunks) ctrl.enqueue(enc.encode(c));
+              ctrl.close();
+            },
+          }),
+        );
+      },
+      ttsSynthesize: async function* (text: string) {
+        spokenTexts.push(text);
+        await Promise.resolve();
+        yield new Int16Array(960).fill(600);
+      },
+      fillerLoader: () => [],
+    });
+
+    brain.attachSessionTransport({
+      sessionId: SESSION_ID,
+      speakFrames: async (frames) => {
+        for await (const frame of frames) {
+          expect(frame.length).toBeGreaterThan(0);
+        }
+      },
+      stopSpeaking: jest.fn(),
+      publishVoiceData: () => Promise.resolve(),
+    });
+
+    brain.syncRoomParticipants([
+      { identity: `user:${HOST_ID}`, name: 'Nguyễn An' },
+      { identity: `user:${SPEAKER_B_ID}`, name: 'Trần Minh' },
+    ]);
+
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${HOST_ID}`,
+      participantName: 'Nguyễn An',
+      payload: {
+        v: 1,
+        type: 'javis.cmd.ask',
+        scope: 'ROOM',
+        text: 'Cho xem tổng quan công việc',
+      },
+    });
+
+    // Spoke lead sentence from message.delta first, then concise 2nd sentence — and NEVER read numbered list items aloud!
+    expect(spokenTexts).toEqual([
+      'Dự án hiện đang có 3 công việc cần theo dõi [R1].',
+      'Mọi người xem chi tiết ở bảng bên phải nhé.',
+    ]);
+    expect(spokenTexts.join(' ')).not.toContain('DATN-KI8-1');
+
+    // Follow-up in PRIVATE ('Only you') inherits prior ROOM turn & participants!
+    await brain.handleDataCommandAsync({
+      participantIdentity: `user:${SPEAKER_B_ID}`,
+      participantName: 'Trần Minh',
+      payload: {
+        v: 1,
+        type: 'javis.cmd.ask',
+        scope: 'PRIVATE',
+        text: 'Tạo task cho phần API vừa nói',
+      },
+    });
+
+    expect(seenBackendReqs[1]?.participants).toEqual(
+      expect.arrayContaining(['Nguyễn An', 'Trần Minh']),
+    );
+    expect(seenBackendReqs[1]?.priorTurns).toHaveLength(1);
+
+    await brain.close();
+  });
 });

@@ -34,12 +34,22 @@ export interface MeetingJavisPendingProposalDto {
   patchedWrites?: Array<{ name: string; args: Record<string, unknown> }>;
 }
 
+export interface MeetingJavisPriorTurnDto {
+  scope: 'ROOM' | 'PRIVATE';
+  speakerName: string;
+  query: string;
+  answer: string;
+  tsMs: number;
+}
+
 export interface MeetingJavisAskBodyDto {
   sessionId: string;
   actorId: string;
   speakerName?: string;
   scope: 'ROOM' | 'PRIVATE';
   query: string;
+  participants?: string[];
+  priorTurns?: MeetingJavisPriorTurnDto[];
   rollingContext?: MeetingJavisRollingUtteranceDto[];
   pendingProposal?: MeetingJavisPendingProposalDto | null;
 }
@@ -163,11 +173,51 @@ export class MeetingJavisVoiceService {
         }))
       : [];
 
+    const participants = Array.isArray(body.participants)
+      ? body.participants
+          .filter(
+            (p): p is string => typeof p === 'string' && Boolean(p.trim()),
+          )
+          .slice(0, 50)
+          .map((p) => p.trim().slice(0, 120))
+      : [];
+
+    const priorTurns = Array.isArray(body.priorTurns)
+      ? body.priorTurns
+          .slice(-12)
+          .filter(
+            (t) =>
+              t &&
+              typeof t.query === 'string' &&
+              t.query.trim() &&
+              typeof t.answer === 'string' &&
+              t.answer.trim(),
+          )
+          .map((t) => ({
+            scope: t.scope === 'PRIVATE' ? 'PRIVATE' : 'ROOM',
+            speaker_name: String(t.speakerName ?? 'Participant').slice(0, 120),
+            query: t.query.trim().slice(0, 2000),
+            answer: t.answer.trim().slice(0, 4000),
+            ts_ms: Math.max(0, Math.floor(Number(t.tsMs) || 0)),
+          }))
+      : [];
+
+    const meetingTitle =
+      typeof (row as { title?: unknown }).title === 'string'
+        ? String((row as { title?: unknown }).title)
+            .trim()
+            .slice(0, 200)
+        : '';
+
     const sagPayload: Record<string, unknown> = {
       query: body.query.trim(),
       speaker_name: (body.speakerName?.trim() || actorAuth.name).slice(0, 120),
       scope: body.scope,
-      channel_profile: 'meeting_voice',
+      channel_profile:
+        body.scope === 'PRIVATE' ? 'meeting_private_text' : 'meeting_voice',
+      ...(meetingTitle ? { meeting_title: meetingTitle } : {}),
+      ...(participants.length > 0 ? { participants } : {}),
+      ...(priorTurns.length > 0 ? { prior_turns: priorTurns } : {}),
       rolling_context: rolling.filter((r) => r.speaker_id && r.text),
       ...(body.pendingProposal?.proposalId
         ? {

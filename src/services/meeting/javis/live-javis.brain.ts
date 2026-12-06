@@ -16,8 +16,20 @@ import {
   RoomVoiceCoordinator,
   type VoiceCommandRequest,
 } from './coordinator/room-coordinator';
-import { AzureOrPiperTtsEngine } from './tts/speak-pipeline';
+import {
+  AzureOrPiperTtsEngine,
+  extractSpokenBrief,
+  splitIntoSpeakableSentences,
+} from './tts/speak-pipeline';
 import { projectTurnUiPayload } from './ui-projector';
+
+export interface VoicePriorTurnDto {
+  scope: 'ROOM' | 'PRIVATE';
+  speakerName: string;
+  query: string;
+  answer: string;
+  tsMs: number;
+}
 
 export interface VoiceTurnBackendRequest {
   sessionId: string;
@@ -25,6 +37,8 @@ export interface VoiceTurnBackendRequest {
   speakerName?: string;
   scope: 'ROOM' | 'PRIVATE';
   query: string;
+  participants?: string[];
+  priorTurns?: VoicePriorTurnDto[];
   rollingContext: Array<{
     speakerId: string;
     speakerName: string;
@@ -45,6 +59,9 @@ export interface LiveJavisBrainOptions {
   modelsRoot?: string;
   backendBaseUrl?: string;
   workerSecret?: string;
+  sidecarUrl?: string;
+  ttsProvider?: 'auto' | 'vieneu' | 'edge' | 'azure' | 'piper';
+  ttsVoice?: string;
   azureKey?: string;
   azureRegion?: string;
   azureRefineEnabled?: boolean;
@@ -159,11 +176,18 @@ export class LiveJavisBrain implements JavisBrainPort {
   private unsubUtterance: (() => void) | null = null;
   private unsubOnset: (() => void) | null = null;
   private readonly participantNames = new Map<string, string>();
+  private readonly roomPriorTurns: VoicePriorTurnDto[] = [];
+  private readonly privatePriorTurnsByActor = new Map<
+    string,
+    VoicePriorTurnDto[]
+  >();
   private activeTurnAbort: AbortController | null = null;
+  private listeningResetTimer: NodeJS.Timeout | null = null;
   private closed = false;
 
   constructor(private readonly options: LiveJavisBrainOptions) {
     const refiner = new AzureCommandRefiner({
+      sidecarUrl: options.sidecarUrl,
       apiKey: options.azureRefineEnabled ? options.azureKey : undefined,
       region: options.azureRegion ?? 'southeastasia',
     });
@@ -181,8 +205,18 @@ export class LiveJavisBrain implements JavisBrainPort {
         }
       },
       onAwakeChime: (actorId) => {
-        void this.publishState('LISTENING', 'ROOM', actorId);
+        void this.publishState('LISTENING', 'ROOM', actorId, 'hearing');
         void this.playStaticFiller('chime_awake');
+      },
+      onTranscribing: (actorId) => {
+        this.clearListeningResetTimer();
+        void this.publishState('THINKING', 'ROOM', actorId, 'transcribing');
+      },
+      onPassiveUtterance: () => {
+        if (!this.activeTurnAbort) {
+          this.clearListeningResetTimer();
+          void this.publishState('IDLE', 'ROOM');
+        }
       },
       onConfirmHijackBlocked: (attemptedActorId) => {
         if (!this.transport) return;
@@ -223,6 +257,9 @@ export class LiveJavisBrain implements JavisBrainPort {
       },
     });
     this.tts = new AzureOrPiperTtsEngine({
+      sidecarUrl: options.sidecarUrl,
+      ttsProvider: options.ttsProvider ?? 'auto',
+      ttsVoice: options.ttsVoice ?? 'Hải Đăng',
       azureKey: options.azureKey,
       azureRegion: options.azureRegion ?? 'southeastasia',
       modelsRoot: options.modelsRoot,
@@ -247,6 +284,17 @@ export class LiveJavisBrain implements JavisBrainPort {
         ev.participantIdentity,
         ev.continuousSpeechMs,
       );
+      if (
+        !this.activeTurnAbort &&
+        ev.continuousSpeechMs >= 160 &&
+        this.coordinator.isListeningToParticipant(ev.participantIdentity)
+      ) {
+        const actorId = ev.participantIdentity.replace(/^user:/i, '');
+        if (!this.listeningResetTimer) {
+          void this.publishState('LISTENING', 'ROOM', actorId, 'hearing');
+        }
+        this.armListeningResetTimer();
+      }
     });
     this.unsubUtterance = client.onUtterance((ev: HearWorkerUtteranceEvent) => {
       if (!this.transport || ev.sessionId !== this.transport.sessionId) return;
@@ -279,11 +327,28 @@ export class LiveJavisBrain implements JavisBrainPort {
     this.transport = transport;
   }
 
+  syncRoomParticipants(
+    participants: Array<{ identity: string; name?: string }>,
+  ): void {
+    this.coordinator.setHumanParticipantCount(participants.length);
+    for (const p of participants) {
+      const actorId = p.identity.replace(/^user:/i, '').toLowerCase();
+      if (p.name && p.name.trim()) {
+        this.participantNames.set(p.identity, p.name.trim());
+        this.coordinator.registerRosterParticipant(actorId, p.name.trim());
+      }
+    }
+  }
+
   receiveAudio(input: JavisAudioInput): void {
     if (this.closed || !this.hearClient || !this.transport) return;
     if (input.participantName) {
       this.participantNames.set(
         input.participantIdentity,
+        input.participantName,
+      );
+      this.coordinator.registerRosterParticipant(
+        input.participantIdentity.replace(/^user:/i, ''),
         input.participantName,
       );
     }
@@ -501,6 +566,76 @@ export class LiveJavisBrain implements JavisBrainPort {
     }));
   }
 
+  private collectRoomParticipantNames(currentSpeakerName?: string): string[] {
+    const names = new Set<string>();
+    if (currentSpeakerName && currentSpeakerName.trim()) {
+      names.add(currentSpeakerName.trim());
+    }
+    for (const name of this.participantNames.values()) {
+      if (name && name.trim()) names.add(name.trim());
+    }
+    for (const r of this.coordinator.getRoster()) {
+      if (r.name && r.name.trim()) names.add(r.name.trim());
+    }
+    return [...names].slice(0, 40);
+  }
+
+  private collectPriorTurnsForScope(
+    scope: 'ROOM' | 'PRIVATE',
+    actorId: string,
+  ): VoicePriorTurnDto[] {
+    if (scope === 'ROOM') {
+      return this.roomPriorTurns.slice(-6);
+    }
+    const priv = this.privatePriorTurnsByActor.get(actorId) ?? [];
+    return [...this.roomPriorTurns, ...priv]
+      .sort((a, b) => a.tsMs - b.tsMs)
+      .slice(-8);
+  }
+
+  private recordCompletedTurn(
+    scope: 'ROOM' | 'PRIVATE',
+    actorId: string,
+    speakerName: string,
+    query: string,
+    answer: string,
+  ): void {
+    const cleanQ = query.trim().slice(0, 600);
+    const cleanA = answer.trim().slice(0, 1200);
+    if (!cleanQ || !cleanA) return;
+    const entry: VoicePriorTurnDto = {
+      scope,
+      speakerName: speakerName || actorId,
+      query: cleanQ,
+      answer: cleanA,
+      tsMs: Date.now(),
+    };
+    if (scope === 'ROOM') {
+      this.roomPriorTurns.push(entry);
+      if (this.roomPriorTurns.length > 8) this.roomPriorTurns.shift();
+      return;
+    }
+    const list = this.privatePriorTurnsByActor.get(actorId) ?? [];
+    list.push(entry);
+    if (list.length > 8) list.shift();
+    this.privatePriorTurnsByActor.set(actorId, list);
+  }
+
+  private async speakSingleText(
+    text: string,
+    actorId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.transport || signal.aborted || !text.trim()) return;
+    this.coordinator.echoFilter.recordSpokenSentence(text);
+    this.coordinator.markSpeakingState(true, actorId);
+    await this.publishState('SPEAKING', 'ROOM', actorId);
+    const frameIter = this.options.ttsSynthesize
+      ? this.options.ttsSynthesize(text, signal)
+      : this.synthesizeFramesOnly(text, signal);
+    await this.transport.speakFrames(frameIter, signal);
+  }
+
   private async runTurn(
     input: {
       actorId: string;
@@ -539,11 +674,21 @@ export class LiveJavisBrain implements JavisBrainPort {
       },
       dest,
     );
-    if (input.scope === 'ROOM') {
-      await this.publishState('THINKING', 'ROOM', input.actorId);
-    }
+    this.clearListeningResetTimer();
+    await this.publishState(
+      'THINKING',
+      input.scope,
+      input.actorId,
+      'thinking',
+      dest,
+    );
 
     let fillerPlayed = false;
+    let fillerPromise: Promise<void> | null = null;
+    let deltaBuffer = '';
+    let streamedLeadSentence: string | null = null;
+    let streamedLeadPromise: Promise<void> | null = null;
+
     try {
       const stream = await this.openBackendSse(
         {
@@ -552,8 +697,13 @@ export class LiveJavisBrain implements JavisBrainPort {
           speakerName: input.speakerName,
           scope: input.scope,
           query: input.query,
-          rollingContext:
-            input.scope === 'ROOM' ? this.mapRollingContext() : [],
+          participants: this.collectRoomParticipantNames(input.speakerName),
+          priorTurns: this.collectPriorTurnsForScope(
+            input.scope,
+            input.actorId,
+          ),
+          // Allow one-way ROOM -> PRIVATE context so private 'Only you' questions understand the live room discussion!
+          rollingContext: this.mapRollingContext(),
           pendingProposal: input.pendingProposal ?? null,
         },
         turnAbort.signal,
@@ -567,6 +717,7 @@ export class LiveJavisBrain implements JavisBrainPort {
       for await (const ev of parseSseStream(stream, turnAbort.signal)) {
         if (turnAbort.signal.aborted) break;
         if (ev.event === 'tool.started') {
+          deltaBuffer = '';
           const payload = (ev.data.payload ?? {}) as Record<string, unknown>;
           const toolName =
             typeof payload.name === 'string' ? payload.name : 'execute_code';
@@ -581,13 +732,58 @@ export class LiveJavisBrain implements JavisBrainPort {
             },
             dest,
           );
+          await this.publishState(
+            'THINKING',
+            input.scope,
+            input.actorId,
+            toolName === 'search_context'
+              ? 'searching_docs'
+              : 'querying_project',
+            dest,
+          );
           if (input.scope === 'ROOM' && !fillerPlayed) {
             fillerPlayed = true;
             const fillerName =
               toolName === 'search_context'
                 ? 'filler_searching'
                 : 'filler_checking';
-            await this.playStaticFiller(fillerName, turnAbort.signal);
+            fillerPromise = this.playStaticFiller(fillerName, turnAbort.signal);
+            await fillerPromise;
+          }
+        } else if (
+          ev.event === 'message.delta' &&
+          input.scope === 'ROOM' &&
+          streamedLeadSentence === null
+        ) {
+          const payload = (ev.data.payload ?? {}) as Record<string, unknown>;
+          const delta = typeof payload.delta === 'string' ? payload.delta : '';
+          if (delta) {
+            if (deltaBuffer.length === 0) {
+              await this.publishState(
+                'THINKING',
+                input.scope,
+                input.actorId,
+                'synthesizing',
+                dest,
+              );
+            }
+            deltaBuffer += delta;
+            const leadMatch =
+              /^\s*([^\r\n]{24,}?(?<!\b[A-ZĐ])(?<!\d)[.!?…]+(?!\d))\s+\S/u.exec(
+                deltaBuffer,
+              );
+            if (leadMatch && !/[\u4e00-\u9fff]/.test(leadMatch[1])) {
+              const leadText = leadMatch[1].trim();
+              streamedLeadSentence = leadText;
+              streamedLeadPromise = (async () => {
+                if (fillerPromise) await fillerPromise.catch(() => undefined);
+                await this.speakSingleText(
+                  leadText,
+                  input.actorId,
+                  turnAbort.signal,
+                );
+              })();
+            }
           }
         } else if (ev.event === 'run.completed') {
           const payload = (ev.data.payload ?? {}) as Record<string, unknown>;
@@ -675,15 +871,46 @@ export class LiveJavisBrain implements JavisBrainPort {
         dest,
       );
 
-      // Speak aloud ONLY in shared ROOM scope — NEVER broadcast PRIVATE answers on the audio track!
+      this.recordCompletedTurn(
+        input.scope,
+        input.actorId,
+        input.speakerName,
+        input.query,
+        finalOutput,
+      );
+
+      // Speak aloud ONLY in shared ROOM scope — concise human brief while rich UI shows full details!
       if (input.scope === 'ROOM' && !turnAbort.signal.aborted) {
-        this.coordinator.echoFilter.recordSpokenSentence(finalOutput);
-        this.coordinator.markSpeakingState(true, input.actorId);
-        await this.publishState('SPEAKING', 'ROOM', input.actorId);
-        const frameIter = this.options.ttsSynthesize
-          ? this.options.ttsSynthesize(finalOutput, turnAbort.signal)
-          : this.synthesizeFramesOnly(finalOutput, turnAbort.signal);
-        await this.transport.speakFrames(frameIter, turnAbort.signal);
+        const spokenBrief = extractSpokenBrief(finalOutput, {
+          maxSentences: 2,
+          stripListItems: true,
+        });
+
+        if (streamedLeadPromise && streamedLeadSentence) {
+          await streamedLeadPromise;
+          if (!turnAbort.signal.aborted) {
+            const remainder = spokenBrief.startsWith(streamedLeadSentence)
+              ? spokenBrief.slice(streamedLeadSentence.length).trim()
+              : splitIntoSpeakableSentences(spokenBrief)
+                  .slice(1)
+                  .map((s) => (/[.!?…]$/u.test(s) ? s : `${s}.`))
+                  .join(' ')
+                  .trim();
+            if (remainder.length > 4) {
+              await this.speakSingleText(
+                remainder,
+                input.actorId,
+                turnAbort.signal,
+              );
+            }
+          }
+        } else if (spokenBrief) {
+          await this.speakSingleText(
+            spokenBrief,
+            input.actorId,
+            turnAbort.signal,
+          );
+        }
         this.coordinator.markSpeakingState(false);
       }
     } catch {
@@ -710,8 +937,8 @@ export class LiveJavisBrain implements JavisBrainPort {
       }
       if (input.scope === 'ROOM') {
         this.coordinator.markSpeakingState(false);
-        await this.publishState('IDLE', 'ROOM');
       }
+      await this.publishState('IDLE', input.scope, undefined, undefined, dest);
     }
   }
 
@@ -794,23 +1021,48 @@ export class LiveJavisBrain implements JavisBrainPort {
     return res.body;
   }
 
+  private armListeningResetTimer(): void {
+    if (this.listeningResetTimer) clearTimeout(this.listeningResetTimer);
+    this.listeningResetTimer = setTimeout(() => {
+      this.listeningResetTimer = null;
+      if (!this.activeTurnAbort && !this.closed) {
+        void this.publishState('IDLE', 'ROOM');
+      }
+    }, 2_800);
+    this.listeningResetTimer.unref?.();
+  }
+
+  private clearListeningResetTimer(): void {
+    if (this.listeningResetTimer) {
+      clearTimeout(this.listeningResetTimer);
+      this.listeningResetTimer = null;
+    }
+  }
+
   private async publishState(
     state: 'IDLE' | 'LISTENING' | 'THINKING' | 'SPEAKING',
     scope: 'ROOM' | 'PRIVATE',
     activeSpeakerId?: string,
+    detail?: string,
+    destinationIdentities?: string[],
   ): Promise<void> {
     if (!this.transport) return;
-    await this.transport.publishVoiceData({
-      v: 1,
-      type: 'javis.state',
-      state,
-      scope,
-      activeSpeakerId: activeSpeakerId ?? null,
-      tsMs: Date.now(),
-    });
+    await this.transport.publishVoiceData(
+      {
+        v: 1,
+        type: 'javis.state',
+        state,
+        scope,
+        activeSpeakerId: activeSpeakerId ?? null,
+        ...(detail ? { detail } : {}),
+        tsMs: Date.now(),
+      },
+      destinationIdentities,
+    );
   }
 
   private abortActiveOutput(): void {
+    this.clearListeningResetTimer();
     if (this.activeTurnAbort) {
       this.activeTurnAbort.abort();
       this.activeTurnAbort = null;

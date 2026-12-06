@@ -69,6 +69,55 @@ function isRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
+function extractPartialItemsArray(raw: string): Array<Record<string, unknown>> {
+  const idx = raw.indexOf('"items"');
+  if (idx < 0) return [];
+  const bracketStart = raw.indexOf('[', idx);
+  if (bracketStart < 0) return [];
+  const items: Array<Record<string, unknown>> = [];
+  let depth = 0;
+  let objStart = -1;
+  let inString = false;
+  let escapeNext = false;
+  for (let i = bracketStart + 1; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escapeNext) {
+      escapeNext = false;
+      continue;
+    }
+    if (inString) {
+      if (ch === '\\') {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0 && objStart >= 0) {
+        try {
+          const parsed: unknown = JSON.parse(raw.slice(objStart, i + 1));
+          if (isRecord(parsed)) items.push(parsed);
+        } catch {
+          // ignore malformed partial item
+        }
+        objStart = -1;
+      }
+    } else if (ch === ']' && depth === 0) {
+      break;
+    }
+  }
+  return items;
+}
+
 function tryParseJson(raw: unknown): Record<string, unknown> | null {
   if (isRecord(raw)) return raw;
   if (typeof raw !== 'string' || !raw.trim().startsWith('{')) return null;
@@ -77,6 +126,10 @@ function tryParseJson(raw: unknown): Record<string, unknown> | null {
     const parsed: unknown = JSON.parse(clean);
     return isRecord(parsed) ? parsed : null;
   } catch {
+    const recoveredItems = extractPartialItemsArray(raw);
+    if (recoveredItems.length > 0) {
+      return { items: recoveredItems };
+    }
     return null;
   }
 }
@@ -156,6 +209,47 @@ export function projectTurnUiPayload(input: {
             typeof it.status === 'string',
         );
         if (taskCandidates.length > 0) {
+          if (!kpiAdded) {
+            const nowMs = Date.now();
+            let doneCount = 0;
+            let inProgressCount = 0;
+            let blockedCount = 0;
+            let overdueCount = 0;
+            for (const item of taskCandidates) {
+              const st = String(item.status).toUpperCase();
+              if (st === 'DONE' || st === 'COMPLETED') {
+                doneCount++;
+              } else if (st === 'IN_PROGRESS' || st === 'IN_REVIEW') {
+                inProgressCount++;
+              } else if (st === 'BLOCKED') {
+                blockedCount++;
+              }
+              if (
+                st !== 'DONE' &&
+                st !== 'COMPLETED' &&
+                st !== 'CANCELLED' &&
+                typeof item.dueDate === 'string'
+              ) {
+                const dueMs = Date.parse(item.dueDate);
+                if (Number.isFinite(dueMs) && dueMs < nowMs) {
+                  overdueCount++;
+                }
+              }
+            }
+            uiBlocks.push({
+              kind: 'kpi_strip',
+              metrics: [
+                { key: 'total', count: taskCandidates.length },
+                { key: 'done', count: doneCount },
+                { key: 'in_progress', count: inProgressCount },
+                { key: 'blocked', count: blockedCount },
+                ...(overdueCount > 0
+                  ? [{ key: 'overdue' as const, count: overdueCount }]
+                  : []),
+              ],
+            });
+            kpiAdded = true;
+          }
           const sliced: JavisUiTaskRow[] = taskCandidates
             .slice(0, 6)
             .map((it) => ({

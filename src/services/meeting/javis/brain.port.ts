@@ -80,6 +80,9 @@ export interface JavisBrainPort {
   receiveAudio(input: JavisAudioInput): void;
   receiveDataCommand?(input: JavisCommandDataInput): void;
   removeParticipant?(participantIdentity: string): void;
+  syncRoomParticipants?(
+    participants: Array<{ identity: string; name?: string }>,
+  ): void;
   attachSessionTransport?(transport: {
     sessionId: string;
     speakFrames: (

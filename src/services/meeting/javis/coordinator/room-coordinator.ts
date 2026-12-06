@@ -32,11 +32,19 @@ const EXPLICIT_STOP_RE = new RegExp(
   'i',
 );
 
-// Guard against 3rd-person mentions like "con jarvis", "tính năng gia vít", "tiền ra ví"
-const THIRD_PERSON_NOUN_PREFIX_RE = new RegExp(
-  `\\b(?:con|tinh\\s+nang|he\\s+thong|tro\\s+ly|thang|tien| lay\\s+tien)\\s+${ALIAS_PATTERN}\\b`,
+const MID_VOCATIVE_RE = new RegExp(
+  `^(.{3,}?)\\s+(?:${ALIAS_PATTERN}|(?:tro\\s+ly|ai|bot)\\s+oi)(?:\\s+(?:oi|giup|xem|cho))?[,.:;!?\\s]+(.{3,})$`,
   'i',
 );
+
+// Guard against 3rd-person mentions like "con jarvis", "tính năng gia vít", "tiền ra ví"
+const THIRD_PERSON_NOUN_PREFIX_RE = new RegExp(
+  `\\b(?:con|tinh\\s+nang|he\\s+thong|tro\\s+ly|thang|tien|lay\\s+tien)\\s+${ALIAS_PATTERN}\\b`,
+  'i',
+);
+
+const BACKCHANNEL_ONLY_RE =
+  /^(?:u|o|a|er|um|uh|uhm|hmm|vang|da|ok|oke|okay|dung(?:\s+roi)?|the\s+a|vay\s+a)[.?!,\s]*$/i;
 
 export function detectWakeWordCommand(rawText: string): WakeWordMatch {
   const original = rawText.replace(/\s+/g, ' ').trim();
@@ -77,6 +85,17 @@ export function detectWakeWordCommand(rawText: string): WakeWordMatch {
     const body = origWords.slice(0, headWordCount).join(' ').trim();
     if (body.split(/\s+/).length >= 3) {
       return { matched: true, isStopCommand: false, body };
+    }
+  }
+
+  const midMatch = MID_VOCATIVE_RE.exec(norm);
+  if (midMatch) {
+    const combined =
+      `${(midMatch[1] ?? '').trim()} ${(midMatch[2] ?? '').trim()}`
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (combined.split(/\s+/).length >= 3) {
+      return { matched: true, isStopCommand: false, body: original };
     }
   }
 
@@ -214,6 +233,7 @@ export class RollingContextBuffer {
 }
 
 export interface AzureRefinerOptions {
+  sidecarUrl?: string;
   apiKey?: string;
   region?: string;
   timeoutMs?: number;
@@ -257,7 +277,7 @@ export class AzureCommandRefiner {
   private readonly cooldownMs: number;
 
   constructor(private readonly options: AzureRefinerOptions = {}) {
-    this.timeoutMs = options.timeoutMs ?? 1_800;
+    this.timeoutMs = options.timeoutMs ?? (options.sidecarUrl ? 4_500 : 1_800);
     this.cooldownMs = options.cooldownMs ?? 15 * 60 * 1000;
   }
 
@@ -270,8 +290,13 @@ export class AzureCommandRefiner {
     fallbackText: string,
     phraseHints: string[] = [],
   ): Promise<{ text: string; degraded: boolean }> {
+    const sidecarUrl = (this.options.sidecarUrl ?? '').trim();
     const apiKey = (this.options.apiKey ?? '').trim();
-    if (!apiKey || samples16k.length === 0) {
+    const hasCustomTransport = Boolean(this.options.transport);
+    if (
+      (!sidecarUrl && !apiKey && !hasCustomTransport) ||
+      samples16k.length === 0
+    ) {
       return { text: fallbackText, degraded: false };
     }
     const now = Date.now();
@@ -285,14 +310,37 @@ export class AzureCommandRefiner {
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
     try {
       const wav = encodeMono16kWav(samples16k);
-      const refined = this.options.transport
-        ? await this.options.transport(wav, phraseHints, ctrl.signal)
-        : await this.defaultAzureRestTransport(
+      let refined = '';
+      if (this.options.transport) {
+        refined = await this.options.transport(wav, phraseHints, ctrl.signal);
+      } else if (sidecarUrl) {
+        try {
+          refined = await this.defaultSidecarWhisperTransport(
             wav,
-            apiKey,
-            this.options.region ?? 'southeastasia',
+            sidecarUrl,
+            phraseHints,
             ctrl.signal,
           );
+        } catch (sidecarErr) {
+          if (apiKey) {
+            refined = await this.defaultAzureRestTransport(
+              wav,
+              apiKey,
+              this.options.region ?? 'southeastasia',
+              ctrl.signal,
+            );
+          } else {
+            throw sidecarErr;
+          }
+        }
+      } else {
+        refined = await this.defaultAzureRestTransport(
+          wav,
+          apiKey,
+          this.options.region ?? 'southeastasia',
+          ctrl.signal,
+        );
+      }
       const clean = refined.trim();
       return {
         text: clean || fallbackText,
@@ -309,6 +357,33 @@ export class AzureCommandRefiner {
       clearTimeout(timer);
       AzureCommandRefiner.globalBusy = false;
     }
+  }
+
+  private async defaultSidecarWhisperTransport(
+    wav: Buffer,
+    sidecarUrl: string,
+    phraseHints: string[],
+    signal: AbortSignal,
+  ): Promise<string> {
+    const url = new URL('/stt/transcribe', sidecarUrl).toString();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'audio/wav',
+        'X-Phrase-Hints': phraseHints.slice(0, 25).join(', '),
+      },
+      body: new Uint8Array(wav),
+      signal,
+    });
+    if (!res.ok) {
+      const err = new Error(`Whisper sidecar HTTP ${res.status}`) as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = res.status;
+      throw err;
+    }
+    const json = (await res.json()) as { text?: string };
+    return (json.text ?? '').trim();
   }
 
   private async defaultAzureRestTransport(
@@ -370,9 +445,13 @@ export interface RoomVoiceCoordinatorOptions {
   meetingId: string;
   hostActorId: string;
   awakeWindowMs?: number;
+  followUpWindowMs?: number;
+  bargeInOnsetMs?: number;
   refiner?: AzureCommandRefiner;
   onAwakeStateChange?: (participantIdentity: string, awake: boolean) => void;
   onAwakeChime?: (actorId: string, speakerName: string) => void;
+  onTranscribing?: (actorId: string, speakerName: string) => void;
+  onPassiveUtterance?: (actorId: string) => void;
   onConfirmHijackBlocked?: (
     attemptedActorId: string,
     ownerActorId: string,
@@ -402,9 +481,48 @@ export class RoomVoiceCoordinator {
   private isSpeaking = false;
   private queuedNext: (() => Promise<void>) | null = null;
   private readonly awakeWindowMs: number;
+  private readonly followUpWindowMs: number;
+  private readonly bargeInOnsetMs: number;
+  private humanParticipantCount: number | null = null;
+  private engagedActorId: string | null = null;
+  private engagedUntilMs = 0;
 
   constructor(private readonly options: RoomVoiceCoordinatorOptions) {
     this.awakeWindowMs = options.awakeWindowMs ?? 5_000;
+    this.followUpWindowMs = options.followUpWindowMs ?? 38_000;
+    this.bargeInOnsetMs = options.bargeInOnsetMs ?? 400;
+  }
+
+  setHumanParticipantCount(count: number | null): void {
+    this.humanParticipantCount =
+      typeof count === 'number' && Number.isFinite(count)
+        ? Math.max(0, Math.floor(count))
+        : null;
+  }
+
+  isListeningToParticipant(
+    participantIdentity: string,
+    nowMs = Date.now(),
+  ): boolean {
+    if (this.awakeByIdentity.has(participantIdentity)) return true;
+    const actorId = this.extractActorId(participantIdentity);
+    if (!actorId) return false;
+    if (this.humanParticipantCount === 1) return true;
+    if (this.engagedActorId === actorId && nowMs <= this.engagedUntilMs) {
+      return true;
+    }
+    const prop = this.getPendingProposal(nowMs);
+    return Boolean(
+      prop && prop.scope !== 'PRIVATE' && prop.actorId === actorId,
+    );
+  }
+
+  registerRosterParticipant(actorId: string, name: string): void {
+    const cleanId = actorId.trim().toLowerCase();
+    const cleanName = name.trim();
+    if (cleanId && cleanName) {
+      this.roster.set(cleanId, cleanName);
+    }
   }
 
   get echoFilter(): AcousticEchoFilter {
@@ -500,7 +618,11 @@ export class RoomVoiceCoordinator {
     participantIdentity: string,
     continuousSpeechMs: number,
   ): void {
-    if (!this.isSpeaking || !this.activeAbort || continuousSpeechMs < 400) {
+    if (
+      !this.isSpeaking ||
+      !this.activeAbort ||
+      continuousSpeechMs < this.bargeInOnsetMs
+    ) {
       return;
     }
     const actorId = this.extractActorId(participantIdentity);
@@ -612,7 +734,9 @@ export class RoomVoiceCoordinator {
       return;
     }
 
-    // 5. Check Wake-Word trigger
+    // 5. Check Wake-Word / Natural Mention trigger
+    const nowRefMs =
+      input.endedAt >= 1_000_000_000_000 ? input.endedAt : Date.now();
     if (wake.matched) {
       // Only interrupt active speech if the current requester or meeting host speaks a new wake command;
       // other participants' wake commands queue politely behind the active turn via single-flight arbiter!
@@ -647,13 +771,42 @@ export class RoomVoiceCoordinator {
         input.speakerName,
         wake.body,
         input.samples16k,
+        undefined,
+        nowRefMs,
       );
       return;
     }
 
-    // 6. Passive meeting dialogue -> append to Rolling Context (0 LLM cost)
-    const tsMs =
-      input.endedAt >= 1_000_000_000_000 ? input.endedAt : Date.now();
+    // 6. Human-like Turn-Taking:
+    //    (a) Addressing another colleague in the room closes the follow-up window immediately
+    if (this.addressesOtherColleague(actorId, text)) {
+      if (this.engagedActorId === actorId) {
+        this.engagedActorId = null;
+        this.engagedUntilMs = 0;
+      }
+    } else if (this.isSubstantiveUtterance(text)) {
+      //  (b) Solo 1-on-1 Room Mode (1 human + Javis) -> natural conversation without "Hey Javis"
+      const isSoloRoom = this.humanParticipantCount === 1;
+      //  (c) Active Conversational Follow-Up Window (continuing dialogue with Javis)
+      const isActiveFollowUp =
+        this.engagedActorId === actorId && nowRefMs <= this.engagedUntilMs;
+
+      if (isSoloRoom || isActiveFollowUp) {
+        await this.dispatchCommand(
+          actorId,
+          input.speakerName,
+          text,
+          input.samples16k,
+          undefined,
+          nowRefMs,
+        );
+        return;
+      }
+    }
+
+    // 7. Passive meeting dialogue -> append to Rolling Context (0 LLM cost)
+    this.options.onPassiveUtterance?.(actorId);
+    const tsMs = nowRefMs;
     this.rolling.append({
       actorId,
       speakerName: input.speakerName,
@@ -679,12 +832,51 @@ export class RoomVoiceCoordinator {
     }
   }
 
+  private isSubstantiveUtterance(rawText: string): boolean {
+    const norm = stripViAccents(rawText);
+    if (!norm || BACKCHANNEL_ONLY_RE.test(norm)) return false;
+    if (classifySpokenConfirmation(rawText) !== null) return false;
+    const words = norm.split(/\s+/).filter(Boolean);
+    return words.length >= 2;
+  }
+
+  private addressesOtherColleague(
+    speakerActorId: string,
+    rawText: string,
+  ): boolean {
+    const norm = stripViAccents(rawText);
+    if (!norm) return false;
+    for (const [otherId, otherName] of this.roster.entries()) {
+      if (otherId === speakerActorId) continue;
+      const normName = stripViAccents(otherName)
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .trim();
+      if (!normName) continue;
+      const nameParts = normName.split(/\s+/).filter((p) => p.length >= 2);
+      if (nameParts.length === 0) continue;
+      const givenName = nameParts[nameParts.length - 1];
+      const candidates =
+        normName !== givenName ? [normName, givenName] : [givenName];
+      for (const cand of candidates) {
+        const vocativeRe = new RegExp(
+          `^(?:(?:anh|chi|em|ban|ong|ba|sep|alo|e|nay)\\s+)?${cand}\\b(?:\\s+(?:oi|nhe|nha|xem|giup|check|coi|thay))?|\\b${cand}\\s+(?:oi|xem\\s+lai|coi\\s+lai)\\b`,
+          'i',
+        );
+        if (vocativeRe.test(norm)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private async dispatchCommand(
     actorId: string,
     speakerName: string,
     rawCommandText: string,
     samples16k: Float32Array,
     explicitPendingProposal?: PendingVoiceProposal | null,
+    utteranceRefMs = Date.now(),
   ): Promise<void> {
     let finalCommand = rawCommandText;
     if (
@@ -692,6 +884,7 @@ export class RoomVoiceCoordinator {
       samples16k.length > 0 &&
       !classifySpokenConfirmation(rawCommandText)
     ) {
+      this.options.onTranscribing?.(actorId, speakerName);
       const hints = ['JARVIS', ...this.roster.values()];
       const refined = await this.options.refiner.refineOrFallback(
         samples16k,
@@ -729,22 +922,30 @@ export class RoomVoiceCoordinator {
       }
       await new Promise<void>((resolve) => {
         this.queuedNext = async () => {
-          await this.runSingleFlight(req);
+          await this.runSingleFlight(req, utteranceRefMs);
           resolve();
         };
       });
       return;
     }
 
-    await this.runSingleFlight(req);
+    await this.runSingleFlight(req, utteranceRefMs);
   }
 
-  private async runSingleFlight(req: VoiceCommandRequest): Promise<void> {
+  private async runSingleFlight(
+    req: VoiceCommandRequest,
+    utteranceRefMs = Date.now(),
+  ): Promise<void> {
     const ctrl = new AbortController();
     this.activeAbort = ctrl;
     this.activeRequesterId = req.actorId;
     try {
       await this.options.onExecuteCommand(req, ctrl.signal);
+      if (!ctrl.signal.aborted && this.followUpWindowMs > 0) {
+        const baseMs = Math.max(utteranceRefMs, Date.now());
+        this.engagedActorId = req.actorId;
+        this.engagedUntilMs = baseMs + this.followUpWindowMs;
+      }
     } finally {
       if (this.activeAbort === ctrl) {
         this.activeAbort = null;

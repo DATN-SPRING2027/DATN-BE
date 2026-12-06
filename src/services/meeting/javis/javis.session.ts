@@ -136,13 +136,15 @@ export class JavisSession {
         void task.finally(() => this.tasks.delete(task));
       },
     );
-    this.room.on(RoomEvent.TrackUnsubscribed, (track, _pub, participant) => {
+    this.room.on(RoomEvent.TrackUnsubscribed, (track) => {
       const reader = track.sid ? this.readers.get(track.sid) : undefined;
       if (reader) void reader.cancel().catch(() => undefined);
-      if (participant?.identity) {
-        this.brain.removeParticipant?.(participant.identity);
-      }
     });
+    if (RoomEvent.ParticipantConnected) {
+      this.room.on(RoomEvent.ParticipantConnected, () => {
+        this.syncRoomParticipants();
+      });
+    }
     if (RoomEvent.ParticipantDisconnected) {
       this.room.on(
         RoomEvent.ParticipantDisconnected,
@@ -150,6 +152,7 @@ export class JavisSession {
           if (participant?.identity) {
             this.brain.removeParticipant?.(participant.identity);
           }
+          this.syncRoomParticipants();
         },
       );
     }
@@ -220,6 +223,17 @@ export class JavisSession {
           publication.setSubscribed(true);
       }
     }
+    this.syncRoomParticipants();
+  }
+
+  private syncRoomParticipants(): void {
+    const list: Array<{ identity: string; name?: string }> = [];
+    for (const p of this.room.remoteParticipants.values()) {
+      if (/^user:[a-f\d]{24}$/i.test(p.identity)) {
+        list.push({ identity: p.identity, name: p.name });
+      }
+    }
+    this.brain.syncRoomParticipants?.(list);
   }
 
   private async consume(

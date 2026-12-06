@@ -78,11 +78,56 @@ const BRACKET_CITE_RE =
 const ISO_DATE_RE = /\b(20\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\d|3[01])\b/g;
 const DECIMAL_PCT_RE = /(\d+)[.,](\d+)\s*%/g;
 const INT_PCT_RE = /(\d+)\s*%/g;
+const COMPOUND_TASK_KEY_RE = /\b[A-Z]{2,8}-[A-Z0-9]{2,8}-(\d{1,5})\b/g;
 const TASK_KEY_RE = /\b([A-Z]{2,5})-(\d{1,5})\b/g;
+const CJK_SPEECH_RE = /[\u4e00-\u9fff]+/g;
+
+export interface ExtractSpokenBriefOptions {
+  maxSentences?: number;
+  stripListItems?: boolean;
+}
+
+/**
+ * Extracts a concise 1–2 sentence natural spoken brief for TTS so Javis speaks like a human
+ * colleague instead of reading verbose bulleted/numbered task lists aloud.
+ * Preserves inline `[R#]` / `[#]` / `[S#]` markers (which `normalizeForVietnameseSpeech` strips).
+ */
+export function extractSpokenBrief(
+  rawText: string,
+  options: ExtractSpokenBriefOptions = {},
+): string {
+  if (!rawText) return '';
+  const maxSentences = options.maxSentences ?? 2;
+  const stripListItems = options.stripListItems ?? true;
+
+  let text = rawText.replace(CJK_SPEECH_RE, ' ').trim();
+  if (!text) return '';
+
+  if (stripListItems) {
+    const lines = text.split(/\r?\n/);
+    const proseLines = lines.filter(
+      (line) => !/^\s*(?:[-*•+]|\d+[.)])\s+/.test(line),
+    );
+    if (proseLines.some((l) => l.trim().length > 0)) {
+      text = proseLines
+        .map((l) => l.trim().replace(/:\s*$/, '.'))
+        .filter(Boolean)
+        .join(' ');
+    }
+  }
+
+  const sentences = splitIntoSpeakableSentences(text);
+  const chosen = sentences.slice(0, maxSentences);
+  if (chosen.length === 0) return text;
+  return chosen
+    .map((s) => (/[.!?…]$/u.test(s) ? s : `${s}.`))
+    .join(' ')
+    .trim();
+}
 
 export function normalizeForVietnameseSpeech(raw: string): string {
   if (!raw) return '';
-  let text = raw;
+  let text = raw.replace(CJK_SPEECH_RE, ' ');
   // Remove citation markers [R1], [1, R2], [S3]
   text = text.replace(BRACKET_CITE_RE, '');
   // Remove Markdown links keeping label: [label](https://...)
@@ -107,7 +152,12 @@ export function normalizeForVietnameseSpeech(raw: string): string {
       `${intPart} phẩy ${fracPart} phần trăm`,
   );
   text = text.replace(INT_PCT_RE, '$1 phần trăm');
-  // Space out uppercase project/task keys like BE-114 -> B E 114
+  // Humanize compound 3-part keys like DATN-KI8-3 -> mã số 3 (avoid spelling D A T N K I 8 3)
+  text = text.replace(
+    COMPOUND_TASK_KEY_RE,
+    (_m, num: string) => `mã số ${Number(num)}`,
+  );
+  // Space out short 2-part project/task keys like BE-114 -> B E 114
   text = text.replace(
     TASK_KEY_RE,
     (_m, prefix: string, num: string) => `${prefix.split('').join(' ')} ${num}`,
@@ -339,13 +389,24 @@ export interface SynthesizedSentenceFrame {
   pcm960: Int16Array;
 }
 
+export type TtsProviderId =
+  'sidecar_vieneu' | 'sidecar_edge' | 'azure_f0' | 'piper_fallback';
+
 export interface AzureOrPiperOptions {
+  sidecarUrl?: string;
+  ttsProvider?: 'auto' | 'vieneu' | 'edge' | 'azure' | 'piper';
+  ttsVoice?: string;
+  sidecarTimeoutMs?: number;
   azureKey?: string;
   azureRegion?: string;
   azureVoice?: string;
   modelsRoot?: string;
   cooldownMs?: number;
   azureTimeoutMs?: number;
+  sidecarSynthesize?: (
+    sentence: string,
+    signal: AbortSignal,
+  ) => Promise<AsyncIterable<Uint8Array>>;
   azureSynthesize?: (
     sentence: string,
     signal: AbortSignal,
@@ -358,21 +419,23 @@ export interface AzureOrPiperOptions {
 
 export class AzureOrPiperTtsEngine {
   private cooldownUntilMs = 0;
-  private lastProvider: 'azure_f0' | 'piper_fallback' = 'azure_f0';
+  private lastProvider: TtsProviderId = 'azure_f0';
   private readonly piper: PiperTtsFallback | null;
   private readonly cooldownMs: number;
   private readonly azureTimeoutMs: number;
+  private readonly sidecarTimeoutMs: number;
   private readonly fillerCache = new Map<string, Int16Array[]>();
 
   constructor(private readonly options: AzureOrPiperOptions = {}) {
     this.cooldownMs = options.cooldownMs ?? 15 * 60 * 1000;
     this.azureTimeoutMs = options.azureTimeoutMs ?? 3_000;
+    this.sidecarTimeoutMs = options.sidecarTimeoutMs ?? 8_000;
     this.piper = options.modelsRoot
       ? new PiperTtsFallback(options.modelsRoot)
       : null;
   }
 
-  get activeProvider(): 'azure_f0' | 'piper_fallback' {
+  get activeProvider(): TtsProviderId {
     return this.lastProvider;
   }
 
@@ -438,8 +501,56 @@ export class AzureOrPiperTtsEngine {
     sentence: string,
     signal: AbortSignal,
   ): Promise<Int16Array[]> {
+    const requestedProvider = this.options.ttsProvider ?? 'auto';
+    const sidecarUrl = (this.options.sidecarUrl ?? '').trim();
+    const canTrySidecar =
+      requestedProvider !== 'azure' &&
+      requestedProvider !== 'piper' &&
+      (Boolean(this.options.sidecarSynthesize) || Boolean(sidecarUrl));
+
+    if (canTrySidecar) {
+      try {
+        let resolvedProviderHeader =
+          requestedProvider === 'edge' ? 'edge' : 'vieneu';
+        const byteStream = this.options.sidecarSynthesize
+          ? await this.options.sidecarSynthesize(sentence, signal)
+          : await this.defaultSidecarStream(
+              sentence,
+              sidecarUrl,
+              requestedProvider,
+              this.options.ttsVoice ?? 'Hải Đăng',
+              signal,
+              (hdr) => {
+                if (hdr === 'edge' || hdr === 'vieneu') {
+                  resolvedProviderHeader = hdr;
+                }
+              },
+            );
+        const assembler = new PcmFrameAssembler(960);
+        const frames: Int16Array[] = [];
+        for await (const chunk of byteStream) {
+          if (signal.aborted) return [];
+          frames.push(...assembler.pushChunk(chunk));
+        }
+        const tail = assembler.flush();
+        if (tail) frames.push(tail);
+        if (frames.length > 0) {
+          this.lastProvider =
+            resolvedProviderHeader === 'edge'
+              ? 'sidecar_edge'
+              : 'sidecar_vieneu';
+          return frames;
+        }
+      } catch {
+        // Fall through cleanly to Azure -> Piper
+      }
+    }
+
     const apiKey = (this.options.azureKey ?? '').trim();
-    const canTryAzure = Boolean(apiKey) && Date.now() >= this.cooldownUntilMs;
+    const canTryAzure =
+      requestedProvider !== 'piper' &&
+      Boolean(apiKey) &&
+      Date.now() >= this.cooldownUntilMs;
 
     if (canTryAzure) {
       try {
@@ -519,6 +630,55 @@ export class AzureOrPiperTtsEngine {
         err.statusCode = res.status;
         throw err;
       }
+      const reader = res.body.getReader();
+      return {
+        async *[Symbol.asyncIterator]() {
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value && value.length > 0) yield value;
+            }
+          } finally {
+            outerSignal.removeEventListener('abort', onOuterAbort);
+            reader.releaseLock();
+          }
+        },
+      };
+    } catch (err) {
+      clearTimeout(timer);
+      outerSignal.removeEventListener('abort', onOuterAbort);
+      throw err;
+    }
+  }
+
+  private async defaultSidecarStream(
+    sentence: string,
+    sidecarUrl: string,
+    provider: 'auto' | 'vieneu' | 'edge',
+    voice: string,
+    outerSignal: AbortSignal,
+    onProviderHeader?: (provider: string) => void,
+  ): Promise<AsyncIterable<Uint8Array>> {
+    const url = new URL('/tts/stream', sidecarUrl).toString();
+    const timeoutCtrl = new AbortController();
+    const onOuterAbort = () => timeoutCtrl.abort();
+    outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    const timer = setTimeout(() => timeoutCtrl.abort(), this.sidecarTimeoutMs);
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: sentence, provider, voice }),
+        signal: timeoutCtrl.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok || !res.body) {
+        throw new Error(`Javis Audio Sidecar HTTP ${res.status}`);
+      }
+      const hdr = (res.headers.get('X-Javis-Tts-Provider') ?? '').trim();
+      if (hdr) onProviderHeader?.(hdr);
       const reader = res.body.getReader();
       return {
         async *[Symbol.asyncIterator]() {

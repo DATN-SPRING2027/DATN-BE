@@ -87,6 +87,7 @@
     "test:capture-drafts-ttl:integration": "node --test scripts/migrations/20261003-capture-drafts-ttl.mongodb.test.mjs",
     "check": "npm run lint && npm run typecheck && npm run test:organization-role-reconciliation && npm run test:dev-db-smoke-safety && npm test -- --runInBand --json --outputFile=.worknote-agent-evals/check-unit.json && npm run test:e2e -- --runInBand --json --outputFile=.worknote-agent-evals/check-e2e.json && npm run build",
     "start:javis": "node dist/services/meeting/javis/main.js",
+    "start:javis-audio": "\".data/javis-audio-venv/Scripts/python.exe\" -u scripts/javis/neural-audio-sidecar.py",
     "fetch:javis-models": "node scripts/javis/fetch-voice-models.mjs",
     "test:meeting": "jest --runInBand --testPathPatterns=services/meeting"
   },

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AzureOrPiperTtsEngine,
+  extractSpokenBrief,
   normalizeForVietnameseSpeech,
   PcmFrameAssembler,
   PiperTtsFallback,
@@ -138,4 +139,45 @@ describe('Phase V3 Speak Pipeline & Observation Gates (O3.1 - O3.6)', () => {
     }, 0);
     expect(peak).toBeGreaterThan(1000);
   }, 45_000);
+
+  it('Human Voice Upgrade: extractSpokenBrief trims verbose numbered lists when rich UI exists and streams Hải Đăng sidecar first', async () => {
+    const verbose =
+      'Dự án hiện có 3 nhiệm vụ [R1]:\n1. **DATN-KI8-1** – Thiết kế kiến trúc (IN_PROGRESS) [R1]\n2. **DATN-KI8-2** – Tích hợp API (TODO) [R1]\n3. **DATN-KI8-3** – Kiểm thử E2E (TODO) [R1]\nMọi người xem bảng bên phải nhé.';
+    const brief = extractSpokenBrief(verbose, {
+      maxSentences: 2,
+      stripListItems: true,
+    });
+    expect(brief).toContain('Dự án hiện có 3 nhiệm vụ [R1]');
+    expect(brief).not.toContain('DATN-KI8-2');
+
+    // Compound project-task key DATN-KI8-3 humanizes cleanly instead of spelling D A T N K I 8 3
+    const normCompound = normalizeForVietnameseSpeech(
+      'Đã tạo xong DATN-KI8-3 ở trạng thái TODO [R1].',
+    );
+    expect(normCompound).toContain('mã số 3');
+    expect(normCompound).not.toContain('D A T N');
+
+    // Sidecar VieNeu ('Hải Đăng') takes priority over Azure/Piper when sidecarSynthesize is configured
+    const pcmBytes = Buffer.alloc(1920, 4); // exact 1 frame of 960 16-bit samples
+    const engine = new AzureOrPiperTtsEngine({
+      ttsProvider: 'vieneu',
+      ttsVoice: 'Hải Đăng',
+      sidecarSynthesize: () =>
+        Promise.resolve({
+          async *[Symbol.asyncIterator]() {
+            await Promise.resolve();
+            yield new Uint8Array(pcmBytes);
+          },
+        }),
+    });
+    const out: Int16Array[] = [];
+    for await (const f of engine.synthesizeStream(
+      'Mình đã ghim danh sách bên phải nhé [R1].',
+      new AbortController().signal,
+    )) {
+      out.push(f.pcm960);
+    }
+    expect(out).toHaveLength(1);
+    expect(engine.activeProvider).toBe('sidecar_vieneu');
+  });
 });

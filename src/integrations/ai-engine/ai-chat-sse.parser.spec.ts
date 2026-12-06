@@ -600,4 +600,202 @@ describe('transformSagSseStream', () => {
       },
     });
   });
+
+  it('forwards transparent cognitive phases, subTools, refs, and sanitized retryReason without leaking raw exceptions', async () => {
+    const encoder = new TextEncoder();
+    const rawSse =
+      'event: turn.started\n' +
+      'data: {"turn":1,"payload":{"tool_count":3,"phase":"plan"}}\n\n' +
+      'event: message.completed\n' +
+      'data: {"turn":1,"payload":{"message":{"role":"assistant"},"has_tool_calls":true,"duration_ms":320,"phase":"plan","sub_tools":["continuum_get_task"]}}\n\n' +
+      'event: tool.completed\n' +
+      'data: {"turn":1,"payload":{"tool_call_id":"tc-1","name":"execute_code","label":"Thực thi truy vấn vận hành","duration_ms":190,"details":{"count":0,"sub_tools":["continuum_get_task"],"error":"MCP_INVALID_ARGUMENTS: postgres://admin:secret@10.0.0.5","error_category":"invalid_argument"}}}\n\n' +
+      'event: turn.started\n' +
+      'data: {"turn":2,"payload":{"tool_count":3,"phase":"replan_error"}}\n\n' +
+      'event: tool.completed\n' +
+      'data: {"turn":2,"payload":{"tool_call_id":"tc-2","name":"execute_code","label":"Thực thi truy vấn vận hành","duration_ms":410,"details":{"count":2,"sub_tools":["continuum_list_tasks","continuum_list_project_members"],"refs":["[R1]","[R2]"]}}}\n\n' +
+      'event: run.completed\n' +
+      'data: {"payload":{"message_id":"msg-tr-1","output":"Done [R1].","answer_status":"answered","citations":[],"steps":[]}}\n\n';
+
+    const frames: AiChatSseFrame[] = [];
+    for await (const frame of transformSagSseStream(
+      streamFromByteChunks([encoder.encode(rawSse)]),
+      { threadId: 't-trans' },
+    )) {
+      frames.push(frame);
+    }
+
+    const turn2Start = frames.find(
+      (f) => f.event === 'step' && f.data.id === 'model-turn-2',
+    );
+    expect(turn2Start).toEqual({
+      event: 'step',
+      data: {
+        id: 'model-turn-2',
+        status: 'running',
+        kind: 'thinking',
+        label: 'Reasoning',
+        durationMs: 0,
+        phase: 'replan_error',
+      },
+    });
+    const completed = frames.find((f) => f.event === 'completed');
+    expect(completed?.event).toBe('completed');
+    if (completed?.event === 'completed') {
+      expect(completed.data.retrievalSteps).toEqual([
+        {
+          kind: 'thinking',
+          label: 'Reasoning',
+          durationMs: 320,
+          phase: 'plan',
+          subTools: ['continuum_get_task'],
+        },
+        {
+          status: 'failed',
+          kind: 'tool',
+          label: 'Thực thi truy vấn vận hành',
+          durationMs: 190,
+          count: 0,
+          subTools: ['continuum_get_task'],
+          retryReason: 'invalid_argument',
+        },
+        {
+          kind: 'tool',
+          label: 'Thực thi truy vấn vận hành',
+          durationMs: 410,
+          count: 2,
+          subTools: ['continuum_list_tasks', 'continuum_list_project_members'],
+          refs: ['R1', 'R2'],
+        },
+      ]);
+    }
+    expect(JSON.stringify(frames)).not.toContain('admin:secret');
+  });
+
+  it('streams sanitized live thought deltas, attaches final thought and tool resultSummary, and redacts credentials/hosts', async () => {
+    const encoder = new TextEncoder();
+    const rawSse =
+      'event: turn.started\n' +
+      'data: {"turn":1,"payload":{"tool_count":2,"phase":"plan"}}\n\n' +
+      'event: reasoning.delta\n' +
+      'data: {"turn":1,"payload":{"role":"assistant","delta":"Người dùng hỏi mục tiêu dự án; cần đọc get_project và tài liệu trước. "}}\n\n' +
+      'event: reasoning.delta\n' +
+      'data: {"turn":1,"payload":{"role":"assistant","delta":"Không để lộ postgres://admin:secret@10.0.0.5 hay sk-secret123456."}}\n\n' +
+      'event: message.completed\n' +
+      'data: {"turn":1,"payload":{"message":{"role":"assistant"},"has_tool_calls":true,"duration_ms":420,"phase":"plan","sub_tools":["continuum_get_project"],"thought":"Người dùng hỏi mục tiêu dự án; kiểm tra get_project và tài liệu trước (không lộ postgres://admin:secret@10.0.0.5)."}}\n\n' +
+      'event: tool.completed\n' +
+      'data: {"turn":1,"payload":{"tool_call_id":"tc-sum-1","name":"execute_code","label":"Thực thi truy vấn vận hành","duration_ms":210,"details":{"count":2,"sub_tools":["continuum_get_project","continuum_list_documents"],"result_summary":"project: Đồ án tốt nghiệp – Kỳ 8 · docs (4) via 10.0.0.5"}}}\n\n' +
+      'event: run.completed\n' +
+      'data: ' +
+      JSON.stringify({
+        payload: {
+          message_id: 'msg-thought-1',
+          output: 'Dự án đang triển khai Đồ án tốt nghiệp – Kỳ 8 [R1].',
+          answer_status: 'answered',
+          citations: [],
+          steps: [
+            {
+              kind: 'thinking',
+              step: 1,
+              ms: 420,
+              phase: 'plan',
+              sub_tools: ['continuum_get_project'],
+              thought:
+                'Người dùng hỏi mục tiêu dự án; kiểm tra get_project trước (sk-secret123456).',
+            },
+            {
+              kind: 'tool',
+              step: 1,
+              name: 'execute_code',
+              label: 'Thực thi truy vấn vận hành',
+              ms: 210,
+              count: 2,
+              details: {
+                sub_tools: [
+                  'continuum_get_project',
+                  'continuum_list_documents',
+                ],
+                result_summary:
+                  'project: Đồ án tốt nghiệp – Kỳ 8 · docs (4) via postgres://admin:secret@10.0.0.5',
+              },
+            },
+          ],
+        },
+      }) +
+      '\n\n';
+
+    const frames: AiChatSseFrame[] = [];
+    for await (const frame of transformSagSseStream(
+      streamFromByteChunks([encoder.encode(rawSse)]),
+      { threadId: 't-thought' },
+    )) {
+      frames.push(frame);
+    }
+
+    const thoughtFrames = frames.filter((f) => f.event === 'thought');
+    expect(thoughtFrames).toHaveLength(2);
+    expect(thoughtFrames[0]).toEqual({
+      event: 'thought',
+      data: {
+        stepId: 'model-turn-1',
+        text: 'Người dùng hỏi mục tiêu dự án; cần đọc get_project và tài liệu trước. ',
+      },
+    });
+    expect(thoughtFrames[1]?.event).toBe('thought');
+    if (thoughtFrames[1]?.event === 'thought') {
+      expect(thoughtFrames[1].data.text).toContain('[redacted]@');
+      expect(thoughtFrames[1].data.text).toContain('[redacted-secret]');
+    }
+
+    const completed = frames.find((f) => f.event === 'completed');
+    expect(completed?.event).toBe('completed');
+    if (completed?.event === 'completed') {
+      expect(completed.data.retrievalSteps[0]?.thought).toContain(
+        'Người dùng hỏi mục tiêu dự án',
+      );
+      expect(completed.data.retrievalSteps[1]?.resultSummary).toContain(
+        'project: Đồ án tốt nghiệp – Kỳ 8',
+      );
+    }
+
+    const serialized = JSON.stringify(frames);
+    expect(serialized).not.toContain('admin:secret');
+    expect(serialized).not.toContain('10.0.0.5');
+    expect(serialized).not.toContain('sk-secret123456');
+
+    const persisted = mapSagMessage({
+      id: 'msg-thought-1',
+      role: 'assistant',
+      content: 'Done.',
+      status: 'ok',
+      citations: [],
+      steps: [
+        {
+          kind: 'thinking',
+          step: 1,
+          ms: 300,
+          thought: 'Phân tích câu hỏi với password=topsecret',
+        },
+        {
+          kind: 'tool',
+          step: 1,
+          name: 'search_context',
+          label: 'Tìm trong kho tri thức',
+          ms: 150,
+          count: 4,
+          details: {
+            result_summary: '4: Security Faq, Runbook Rollout',
+          },
+        },
+      ],
+      created_at: '2026-12-06T10:00:00Z',
+    });
+    expect(persisted?.retrievalSteps[0]?.thought).toBe(
+      'Phân tích câu hỏi với password=[redacted]',
+    );
+    expect(persisted?.retrievalSteps[1]?.resultSummary).toBe(
+      '4: Security Faq, Runbook Rollout',
+    );
+    expect(JSON.stringify(persisted)).not.toContain('topsecret');
+  });
 });

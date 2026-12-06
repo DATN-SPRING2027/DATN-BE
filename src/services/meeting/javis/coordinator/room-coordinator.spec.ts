@@ -373,4 +373,97 @@ describe('Phase V2 Wake-Word, Echo Filter, Rolling Context & Room Arbiter (O2.1 
     expect(executed).toHaveLength(1);
     coord.dispose();
   });
+
+  it('Human Turn-Taking: supports 1-on-1 natural speech without Hey Javis, 40s follow-up window in group rooms, mid-sentence mention, and closes follow-up when addressing another colleague', async () => {
+    const dispatched: Array<{ actorId: string; text: string }> = [];
+    const coord = new RoomVoiceCoordinator({
+      meetingId: '660000000000000000000002',
+      hostActorId: HOST_ID,
+      followUpWindowMs: 40_000,
+      onExecuteCommand: (cmd) => {
+        dispatched.push({ actorId: cmd.actorId, text: cmd.text });
+        return Promise.resolve();
+      },
+    });
+
+    // 1. Solo 1-on-1 mode (1 human in room): speaks naturally WITHOUT "Hey Javis"
+    coord.setHumanParticipantCount(1);
+    await coord.handleUtterance({
+      participantIdentity: USER_A,
+      speakerName: 'Nguyễn An',
+      text: 'Kiểm tra giúp mình tiến độ sprint hiện tại',
+      samples16k: new Float32Array(8000),
+      startedAt: 1000,
+      endedAt: 2200,
+    });
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0].text).toContain('tiến độ sprint');
+
+    // Pure 1-word filler "ừ" in 1-on-1 mode is ignored politely
+    await coord.handleUtterance({
+      participantIdentity: USER_A,
+      speakerName: 'Nguyễn An',
+      text: 'ừ',
+      samples16k: new Float32Array(2000),
+      startedAt: 2500,
+      endedAt: 2800,
+    });
+    expect(dispatched).toHaveLength(1);
+
+    // 2. Second human joins room (group mode = 2 humans)
+    coord.setHumanParticipantCount(2);
+    // Register colleague Trần Minh in roster via passive speech (ignored because Minh wasn't in follow-up window)
+    await coord.handleUtterance({
+      participantIdentity: USER_B,
+      speakerName: 'Trần Minh',
+      text: 'Mình vừa vào phòng họp mọi người nhé',
+      samples16k: new Float32Array(6000),
+      startedAt: 3000,
+      endedAt: 4000,
+    });
+    expect(dispatched).toHaveLength(1);
+
+    // User A is STILL inside their 40s Active Follow-Up Window -> asks follow-up WITHOUT "Hey Javis"!
+    await coord.handleUtterance({
+      participantIdentity: USER_A,
+      speakerName: 'Nguyễn An',
+      text: 'Thế còn công việc nào đang bị trễ hạn không',
+      samples16k: new Float32Array(8000),
+      startedAt: 4500,
+      endedAt: 5800,
+    });
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched[1].text).toContain('trễ hạn');
+
+    // User A now addresses colleague Minh by name -> closes follow-up window immediately (does NOT trigger Javis!)
+    await coord.handleUtterance({
+      participantIdentity: USER_A,
+      speakerName: 'Nguyễn An',
+      text: 'Minh ơi ông xem lại phần API thanh toán nhé',
+      samples16k: new Float32Array(8000),
+      startedAt: 6200,
+      endedAt: 7500,
+    });
+    expect(dispatched).toHaveLength(2);
+
+    // Subsequent unaddressed sentence from User A after switching to Minh stays passive
+    await coord.handleUtterance({
+      participantIdentity: USER_A,
+      speakerName: 'Nguyễn An',
+      text: 'Chiều nay mình deploy bản staging luôn',
+      samples16k: new Float32Array(8000),
+      startedAt: 8000,
+      endedAt: 9200,
+    });
+    expect(dispatched).toHaveLength(2);
+
+    // 3. Mid-sentence natural mention in group room triggers cleanly
+    expect(
+      detectWakeWordCommand(
+        'Cho anh hỏi xíu Javis ơi sprint này ai đang giữ nhiều việc nhất',
+      ).matched,
+    ).toBe(true);
+
+    coord.dispose();
+  });
 });
