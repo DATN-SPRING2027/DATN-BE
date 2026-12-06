@@ -331,8 +331,7 @@ export class ChatApplicationService {
     const data = page.data.map((conversation) => ({
       ...conversation,
       capabilities: {
-        dmAssistantEnabled:
-          dmAssistantEnabled && conversation.type === 'DIRECT',
+        dmAssistantEnabled,
       },
       members: conversation.members.map((member) => ({
         ...member,

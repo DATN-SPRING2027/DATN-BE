@@ -6,6 +6,7 @@ paths:
   /api/v1/handover/projects/{projectId}/handovers/departing-preview:
     parameters:
       - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
     get:
       description: Active departing member or project leader previews scope. Related project names require read access and source counts describe bounded, authorized preview results.
       parameters:
@@ -23,15 +24,30 @@ paths:
           description: Caller cannot preview the departing member.
         '404':
           description: Handover is outside the caller's scope or does not match the departing member.
+        '409':
+          description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
   /api/v1/handover/projects/{projectId}/handovers:
     parameters:
       - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
     get:
-      description: Project-scoped listing. Participant filters bind to the authenticated active member before cursor pagination.
+      description: Project-scoped listing. Participant filters bind to the authenticated active member before cursor pagination. Returns optional viewer-scoped `progress` metadata on each summary (omitted for non-member Org Managers and follow-up-only viewers).
       parameters:
         - in: query
           name: participantRole
           schema: { type: string, enum: [DEPARTING, SUCCESSOR] }
+        - in: query
+          name: status
+          schema: { type: string, enum: [OPEN, COMPLETED, CANCELLED] }
+        - in: query
+          name: departingUserId
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
+          name: successorUserId
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
+          name: search
+          schema: { type: string, maxLength: 200 }
         - in: query
           name: cursor
           schema: { type: string }
@@ -40,15 +56,32 @@ paths:
           schema: { type: integer, minimum: 1, maximum: 100 }
       responses:
         '200':
-          description: Existing handover summaries and nextCursor.
+          description: Existing handover summaries (with optional `progress`) and nextCursor.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, nextCursor]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        progress:
+                          $ref: '#/components/schemas/HandoverSummaryProgress'
+                  nextCursor: { type: [string, 'null'] }
         '400':
           description: Invalid filter or cursor.
         '403':
           description: Active Project membership required for participant filters.
+        '409':
+          description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`) when `X-Expected-Organization-Id` does not match the active session organization or conflicts with `X-Organization-Id`.
   /api/v1/handover/projects/{projectId}/handovers/{handoverId}:
     parameters:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/Handover'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
     get:
       responses:
         '200':
@@ -58,6 +91,13 @@ paths:
               schema:
                 type: object
                 properties:
+                  handover:
+                    type: object
+                    properties:
+                      progress:
+                        $ref: '#/components/schemas/HandoverSummaryProgress'
+                  readinessSummary:
+                    $ref: '#/components/schemas/HandoverReadinessSummary'
                   participantView:
                     oneOf:
                       - $ref: '#/components/schemas/ParticipantView'
@@ -68,14 +108,75 @@ paths:
                     properties:
                       selectedCount: { type: integer, minimum: 0 }
                       verifiedCount: { type: integer, minimum: 0 }
+                  qaSourceScope:
+                    type: object
+                    description: Viewer-scoped counts of eligible, readable published revision sources matching Handover Q&A eligibility.
+                    required: [officialReadableCount, taskNoteReadableCount]
+                    properties:
+                      officialReadableCount: { type: integer, minimum: 0 }
+                      taskNoteReadableCount: { type: integer, minimum: 0 }
         '404':
           description: Handover outside readable scope.
+        '409':
+          description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
+  /api/v1/handover/projects/{projectId}/handovers/{handoverId}/items/{itemId}/evidence:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/Handover'
+      - $ref: '#/components/parameters/Item'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
+    get:
+      description: Active Project Leader or currently assigned Successor lists evidence submissions and latest review outcomes for an item in the current published revision. Enforces current item dependency read ACL.
+      responses:
+        '200':
+          description: Evidence submissions ordered newest-first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ItemEvidenceDetail' }
+        '403':
+          description: Caller is neither an active Project Leader nor the current successor, or item dependencies are restricted (`ITEM_DEPENDENCY_UNAVAILABLE`).
+        '404':
+          description: Handover or item not found.
+        '409':
+          description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
+  /api/v1/handover/projects/{projectId}/handovers/{handoverId}/task-transfers:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/Handover'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
+    get:
+      description: Active Project Leader lists all task transfer operations and per-task child receipts for a handover.
+      responses:
+        '200':
+          description: Task transfer operations ordered newest-first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/TaskTransferOperation' }
+        '403':
+          description: Active Project Leader authority required.
+        '404':
+          description: Handover outside readable scope.
+        '409':
+          description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
   /api/v1/handover/projects/{projectId}/handovers/{handoverId}/auto-bundle:
     parameters:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/Handover'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
     post:
-      description: Project Leader publishes a snapshot. Omitted selections use discovery. Empty arrays explicitly select nothing.
+      description: Project Leader publishes a snapshot. Omitted selections use discovery. Empty arrays explicitly select nothing. Explicit `selectedSources` must be eligible, readable, and current (`422 SOURCE_NOT_ELIGIBLE` or `422 SOURCE_VERSION_NOT_CURRENT`).
       parameters: &command
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -97,17 +198,18 @@ paths:
         '403':
           description: Role or CSRF check failed.
         '409':
-          description: Version, state, or idempotency conflict.
+          description: Version, state, organization context, or idempotency conflict.
         '422':
-          description: Selection violates a workflow rule.
+          description: Selection violates a workflow rule (for example `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, or `SOURCE_VERSION_NOT_CURRENT`).
         '428':
           description: Missing If-Match.
   /api/v1/handover/projects/{projectId}/handovers/{handoverId}/quick-transfer:
     parameters:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/Handover'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
     post:
-      description: Transfers only pinned tasks before successor acceptance. An omitted selection uses the published selection. Task receipts distinguish reassignment and confirmed existing ownership.
+      description: Transfers pinned tasks after the current successor has accepted the published package (409 PACKAGE_NOT_ACCEPTED otherwise). An omitted selection uses the published selection. Task receipts distinguish reassignment and confirmed existing ownership (including safe idempotent retries for tasks previously committed in the same revision and assignment epoch).
       parameters: *command
       requestBody:
         content:
@@ -121,8 +223,9 @@ paths:
     parameters:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/Handover'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
     post:
-      description: The current successor accepts the current package after task transfer is verified. Only a readable, current generated summary without an independent review requirement is eligible for combined acknowledgement.
+      description: The current successor accepts the current published package (unlocking task transfer). Only a readable, current generated summary without an independent review requirement is eligible for combined acknowledgement.
       parameters: *command
       requestBody:
         content:
@@ -144,6 +247,17 @@ components:
       name: handoverId
       required: true
       schema: { $ref: '#/components/schemas/Id' }
+    Item:
+      in: path
+      name: itemId
+      required: true
+      schema: { $ref: '#/components/schemas/Id' }
+    ExpectedOrganizationId:
+      in: header
+      name: X-Expected-Organization-Id
+      required: false
+      description: Active organization context guard. Returns `409 ORGANIZATION_CONTEXT_MISMATCH` if it differs from the authenticated session organization or conflicts with `X-Organization-Id`.
+      schema: { $ref: '#/components/schemas/Id' }
     IfMatch:
       in: header
       name: If-Match
@@ -157,7 +271,8 @@ components:
     Csrf:
       in: header
       name: X-CSRF-Token
-      required: true
+      required: false
+      description: Required for cookie-authenticated mutations; skipped when authenticated with a Bearer token.
       schema: { type: string }
   schemas:
     Id:
@@ -175,6 +290,81 @@ components:
         kind: { type: string, enum: [TASK_NOTE, PROJECT_DOCUMENT, WORK_REPORT, KNOWLEDGE_OBJECT] }
         id: { $ref: '#/components/schemas/Id' }
         version: { type: string }
+    HandoverSummaryProgress:
+      type: object
+      description: Viewer-scoped streamlined 4-step workflow progress (1=bundle, 2=accept, 3=transfer, 4=complete/closed). Omitted for non-member Org Managers and follow-up-only viewers.
+      required: [step, packageAccepted, selectedTaskCount, verifiedTaskCount]
+      properties:
+        step: { type: integer, enum: [1, 2, 3, 4] }
+        packageAccepted: { type: boolean }
+        selectedTaskCount: { type: integer, minimum: 0 }
+        verifiedTaskCount: { type: integer, minimum: 0 }
+    ItemEvidenceDetail:
+      type: object
+      required: [id, handoverId, itemId, revisionId, contentVersion, submittedBy, assignmentVersion, resultText, links, review, reviewNote, createdAt]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        handoverId: { $ref: '#/components/schemas/Id' }
+        itemId: { $ref: '#/components/schemas/Id' }
+        revisionId: { $ref: '#/components/schemas/Id' }
+        contentVersion: { type: integer, minimum: 1 }
+        submittedBy: { $ref: '#/components/schemas/Id' }
+        assignmentVersion: { type: integer, minimum: 1 }
+        resultText: { type: string }
+        links:
+          type: array
+          items: { type: string, format: uri }
+        review: { type: string, enum: [PENDING, ACCEPTED, CHANGES_REQUESTED] }
+        reviewNote: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+    TaskTransferOperation:
+      type: object
+      required: [id, handoverId, revisionId, assignmentVersion, successorUserId, state, tasks]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        handoverId: { $ref: '#/components/schemas/Id' }
+        revisionId: { $ref: '#/components/schemas/Id' }
+        assignmentVersion: { type: integer, minimum: 1 }
+        successorUserId: { $ref: '#/components/schemas/Id' }
+        state: { type: string, enum: [PENDING, CONFIRMED, PARTIAL, UNKNOWN, CONFLICT, FAILED] }
+        tasks:
+          type: array
+          items:
+            type: object
+            required: [taskId, intentId, state, expectedTaskVersion, committedTaskVersion, safeErrorCode]
+            properties:
+              taskId: { $ref: '#/components/schemas/Id' }
+              intentId: { type: string }
+              state: { type: string, enum: [PENDING, CONFIRMED, UNKNOWN, CONFLICT, FAILED] }
+              expectedTaskVersion: { type: integer, minimum: 1 }
+              committedTaskVersion: { type: [integer, 'null'] }
+              disposition: { type: string, enum: [TRANSFERRED, ALREADY_ASSIGNED] }
+              safeErrorCode: { type: [string, 'null'] }
+    HandoverReadinessSummary:
+      type: object
+      description: Viewer-scoped readiness counters for A (notes coverage), B (item understanding & open clarifications), and D (overall readiness & source drift). Omitted for non-member Org Managers and follow-up-only viewers.
+      required:
+        - selectedTaskCount
+        - tasksWithNotesCount
+        - verifiedTaskCount
+        - totalItemCount
+        - understoodItemCount
+        - clarificationItemCount
+        - pendingItemCount
+        - openFollowUpCount
+        - driftedSourceCount
+        - revokedSourceCount
+      properties:
+        selectedTaskCount: { type: integer, minimum: 0 }
+        tasksWithNotesCount: { type: integer, minimum: 0 }
+        verifiedTaskCount: { type: integer, minimum: 0 }
+        totalItemCount: { type: integer, minimum: 0 }
+        understoodItemCount: { type: integer, minimum: 0 }
+        clarificationItemCount: { type: integer, minimum: 0 }
+        pendingItemCount: { type: integer, minimum: 0 }
+        openFollowUpCount: { type: integer, minimum: 0 }
+        driftedSourceCount: { type: integer, minimum: 0 }
+        revokedSourceCount: { type: integer, minimum: 0 }
     ParticipantView:
       type: object
       required: [role, packageAccepted, canQuickAccept, tasks, sources]
@@ -192,9 +382,12 @@ components:
               key: { type: string }
               title: { type: string }
               status: { type: string }
+              priority: { type: [string, 'null'] }
               dueDate: { type: [string, 'null'], format: date-time }
               disposition: { type: string, enum: [DEPARTING, TRANSFERRED, ALREADY_ASSIGNED] }
               canAddNote: { type: boolean }
+              hasNote: { type: boolean }
+              noteCount: { type: integer, minimum: 0 }
         sources:
           type: array
           items:
@@ -204,3 +397,4 @@ components:
                 required: [title]
                 properties:
                   title: { type: string }
+                  isCurrent: { type: boolean }

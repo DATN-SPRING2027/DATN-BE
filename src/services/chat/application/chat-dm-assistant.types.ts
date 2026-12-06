@@ -103,6 +103,18 @@ export interface ChatOrgMembershipChecker {
     organizationId: string,
     userId: string,
   ): Promise<boolean>;
+  /**
+   * Authoritative ROOM delivery check for WebSocket AI fan-out.
+   * Returns `true` for active DIRECT conversations (unchanged DIRECT contract)
+   * and for ACTIVE ROOM conversations where `userId` has an ACTIVE `chat_members` row.
+   * Returns `false` when the conversation is missing/inactive or the user is not an ACTIVE ROOM member.
+   * Throws when the backing store is unavailable so callers fail closed.
+   */
+  isActiveRoomDeliveryRecipient?(
+    organizationId: string,
+    conversationId: string,
+    userId: string,
+  ): Promise<boolean>;
 }
 
 export interface SagDmAssistantMessageInput {

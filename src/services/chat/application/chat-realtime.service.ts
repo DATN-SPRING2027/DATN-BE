@@ -19,6 +19,7 @@ import {
 import { ChatIamClient, type ChatCredentials } from './chat-iam.client';
 import {
   CHAT_ORG_MEMBERSHIP_CHECKER,
+  CONTINUUM_AI_SENDER_ID,
   type ChatOrgMembershipChecker,
 } from './chat-dm-assistant.types';
 import { RedisService } from '../infrastructure/redis/redis.service';
@@ -535,11 +536,19 @@ export class ChatRealtimeService implements OnModuleInit, OnModuleDestroy {
     recipientIds: string[],
     data: unknown,
   ): Promise<void> {
-    const authorizedRecipients = await this.filterActiveRecipients(
+    let authorizedRecipients = await this.filterActiveRecipients(
       organizationId,
       recipientIds,
     );
     if (authorizedRecipients.length === 0) return;
+    if (this.isAssistantConversationEvent(event, data)) {
+      authorizedRecipients = await this.filterActiveRoomRecipients(
+        organizationId,
+        conversationId,
+        authorizedRecipients,
+      );
+      if (authorizedRecipients.length === 0) return;
+    }
     await this.publish({
       type: 'conversation',
       event,
@@ -1034,7 +1043,77 @@ export class ChatRealtimeService implements OnModuleInit, OnModuleDestroy {
       event.recipientIds,
       event.event,
       event.data,
+      event.conversationId,
     );
+  }
+
+  private isAssistantConversationEvent(
+    eventName: string,
+    data: unknown,
+  ): boolean {
+    if (eventName === 'assistant.status') {
+      return true;
+    }
+    if (eventName !== 'message.created') {
+      return false;
+    }
+    if (typeof data !== 'object' || data === null) {
+      return false;
+    }
+    const payload = data as {
+      authorType?: unknown;
+      senderId?: unknown;
+    };
+    return (
+      payload.authorType === 'ASSISTANT' ||
+      payload.senderId === CONTINUUM_AI_SENDER_ID
+    );
+  }
+
+  private async filterActiveRoomRecipients(
+    organizationId: string,
+    conversationId: string,
+    recipientIds: readonly string[],
+  ): Promise<string[]> {
+    const uniqueIds = [...new Set(recipientIds)].filter(
+      (id): id is string => typeof id === 'string' && id.length > 0,
+    );
+    if (
+      uniqueIds.length === 0 ||
+      typeof this.orgMembershipChecker?.isActiveRoomDeliveryRecipient !==
+        'function'
+    ) {
+      return [];
+    }
+    const authorized: string[] = [];
+    for (const userId of uniqueIds) {
+      try {
+        const active =
+          await this.orgMembershipChecker.isActiveRoomDeliveryRecipient(
+            organizationId,
+            conversationId,
+            userId,
+          );
+        if (active) {
+          authorized.push(userId);
+        } else {
+          this.applyConversationEviction({
+            type: 'conversation.evict',
+            organizationId,
+            conversationId,
+            userIds: [userId],
+          });
+        }
+      } catch (error) {
+        // Fail-closed: never deliver room AI payloads when room membership verification fails.
+        this.logger.warn(
+          `Fail-closed Chat WS room membership check failed for user ${userId} in conv ${conversationId} (org ${organizationId}): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    return authorized;
   }
 
   private async filterActiveRecipients(
@@ -1081,11 +1160,21 @@ export class ChatRealtimeService implements OnModuleInit, OnModuleDestroy {
     recipientIds: readonly string[],
     eventName: string,
     data: unknown,
+    conversationId?: string,
   ): Promise<void> {
     const uniqueIds = [...new Set(recipientIds)].filter(
       (id): id is string => typeof id === 'string' && id.length > 0,
     );
     if (uniqueIds.length === 0) return;
+
+    const isAssistantEvent = this.isAssistantConversationEvent(eventName, data);
+    if (
+      isAssistantEvent &&
+      (!conversationId ||
+        !this.orgMembershipChecker?.isActiveRoomDeliveryRecipient)
+    ) {
+      return;
+    }
 
     if (!this.orgMembershipChecker) {
       for (const recipientId of uniqueIds) {
@@ -1117,11 +1206,28 @@ export class ChatRealtimeService implements OnModuleInit, OnModuleDestroy {
     }
     if (candidatesWithOpenSockets.length === 0) return;
 
-    const authorizedRecipients = await this.filterActiveRecipients(
-      organizationId,
-      candidatesWithOpenSockets,
-    );
-    for (const recipientId of authorizedRecipients) {
+    const candidates = isAssistantEvent
+      ? candidatesWithOpenSockets
+      : await this.filterActiveRecipients(
+          organizationId,
+          candidatesWithOpenSockets,
+        );
+    for (const recipientId of candidates) {
+      if (isAssistantEvent && conversationId) {
+        const [organizationRecipient] = await this.filterActiveRecipients(
+          organizationId,
+          [recipientId],
+        );
+        if (!organizationRecipient) continue;
+
+        // Check the room immediately before delivering to this user's sockets.
+        const [roomRecipient] = await this.filterActiveRoomRecipients(
+          organizationId,
+          conversationId,
+          [recipientId],
+        );
+        if (!roomRecipient) continue;
+      }
       for (const socket of [
         ...(this.userSockets.get(this.userKey(organizationId, recipientId)) ??
           []),

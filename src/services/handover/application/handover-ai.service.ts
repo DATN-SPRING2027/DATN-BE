@@ -605,101 +605,136 @@ export class HandoverAiService implements OnModuleInit, OnModuleDestroy {
       input.handover.selectedSources,
     );
 
-    const committed = await this.repository.withTransaction(async (session) => {
-      const nextVersion = input.expectedVersion + 1;
-      const upd = await this.repository.handovers.updateOne(
-        {
-          _id: input.handover._id,
-          organizationId: input.handover.organizationId,
-          projectId: input.handover.projectId,
-          status: 'OPEN',
-          version: input.expectedVersion,
-        },
-        { $set: { version: nextVersion } },
-        { session },
-      );
-      if (upd.matchedCount !== 1) {
-        throw new ConflictException({
-          code: 'VERSION_CONFLICT',
-          message: 'Concurrent handover version update detected.',
-          details: {},
-        });
-      }
-
-      const jobId = new Types.ObjectId();
-      const commandId = new Types.ObjectId();
-      const [createdJob] = await this.repository.jobs.create(
-        [
+    let committed: { job: StoredJobDoc; version: number };
+    try {
+      committed = await this.repository.withTransaction(async (session) => {
+        const nextVersion = input.expectedVersion + 1;
+        const upd = await this.repository.handovers.updateOne(
           {
-            _id: jobId,
-            schemaVersion: 2,
+            _id: input.handover._id,
             organizationId: input.handover.organizationId,
             projectId: input.handover.projectId,
+            status: 'OPEN',
+            version: input.expectedVersion,
+          },
+          { $set: { version: nextVersion } },
+          { session },
+        );
+        if (upd.matchedCount !== 1) {
+          throw new ConflictException({
+            code: 'VERSION_CONFLICT',
+            message: 'Concurrent handover version update detected.',
+            details: {},
+          });
+        }
+
+        const jobId = new Types.ObjectId();
+        const commandId = new Types.ObjectId();
+        const [createdJob] = await this.repository.jobs.create(
+          [
+            {
+              _id: jobId,
+              schemaVersion: 2,
+              organizationId: input.handover.organizationId,
+              projectId: input.handover.projectId,
+              handoverId: input.handover._id,
+              initiatedBy: input.actor.userId,
+              commandId,
+              kind: 'SOURCE_PROPOSAL',
+              state: 'PENDING',
+              inputDraftVersion: input.handover.draftVersion,
+              query: input.dto.query,
+              sourceFingerprint: sourceFp,
+              selectedSources: input.handover.selectedSources,
+              attempt: 1,
+            },
+          ],
+          { session },
+        );
+
+        await this.repository.createOrClaimCommandOperation(
+          {
+            organizationId: input.actor.organizationId,
+            projectId: input.actor.projectId,
             handoverId: input.handover._id,
-            initiatedBy: input.actor.userId,
-            commandId,
-            kind: 'SOURCE_PROPOSAL',
-            state: 'PENDING',
-            inputDraftVersion: input.handover.draftVersion,
-            query: input.dto.query,
-            sourceFingerprint: sourceFp,
-            selectedSources: input.handover.selectedSources,
-            attempt: 1,
+            actorUserId: input.actor.userId,
+            namespace,
+            key: input.idempotencyKey,
+            fingerprint,
+            expectedVersion: input.expectedVersion,
+            receipt: {
+              resourceId: input.handover._id,
+              resourceVersion: nextVersion,
+              jobId,
+              outcome: 'ACCEPTED',
+            },
           },
-        ],
-        { session },
-      );
+          session,
+        );
 
-      await this.repository.createOrClaimCommandOperation(
-        {
-          organizationId: input.actor.organizationId,
-          projectId: input.actor.projectId,
-          handoverId: input.handover._id,
-          actorUserId: input.actor.userId,
-          namespace,
-          key: input.idempotencyKey,
-          fingerprint,
-          expectedVersion: input.expectedVersion,
-          receipt: {
-            resourceId: input.handover._id,
-            resourceVersion: nextVersion,
-            jobId,
-            outcome: 'ACCEPTED',
+        await this.repository.appendAuditAndOutbox(
+          {
+            organizationId: input.actor.organizationId,
+            projectId: input.actor.projectId,
+            actorUserId: input.actor.userId,
+            action: 'handover.source_proposal.queued',
+            targetResource: 'handover_job',
+            targetResourceId: jobId.toHexString(),
+            metadata: {
+              handoverId: input.handover._id.toHexString(),
+              version: nextVersion,
+            },
           },
-        },
-        session,
-      );
+          {
+            eventName: 'handover.job.queued',
+            aggregateType: 'handover',
+            aggregateId: input.handover._id.toHexString(),
+            payload: {
+              jobId: jobId.toHexString(),
+              kind: 'SOURCE_PROPOSAL',
+            },
+          },
+          session,
+        );
 
-      await this.repository.appendAuditAndOutbox(
-        {
-          organizationId: input.actor.organizationId,
-          projectId: input.actor.projectId,
-          actorUserId: input.actor.userId,
-          action: 'handover.source_proposal.queued',
-          targetResource: 'handover_job',
-          targetResourceId: jobId.toHexString(),
-          metadata: {
-            handoverId: input.handover._id.toHexString(),
-            version: nextVersion,
-          },
-        },
-        {
-          eventName: 'handover.job.queued',
-          aggregateType: 'handover',
-          aggregateId: input.handover._id.toHexString(),
-          payload: {
-            jobId: jobId.toHexString(),
-            kind: 'SOURCE_PROPOSAL',
-          },
-        },
-        session,
-      );
-
-      return {
-        job: createdJob.toObject(),
-        version: nextVersion,
-      };
-    });
+        return {
+          job: createdJob.toObject(),
+          version: nextVersion,
+        };
+      });
+    } catch (err: unknown) {
+      const racedOp = await this.repository.findExistingOperation({
+        organizationId: input.actor.organizationId,
+        projectId: input.actor.projectId,
+        actorUserId: input.actor.userId,
+        namespace,
+        key: input.idempotencyKey,
+      });
+      if (
+        racedOp &&
+        this.repository.assertIdempotencyMatchOrReplay(racedOp, fingerprint) ===
+          'REPLAY_COMMITTED' &&
+        racedOp.receipt?.jobId
+      ) {
+        const existingJob = await this.repository.jobs
+          .findOne({
+            _id: racedOp.receipt.jobId,
+            handoverId: input.handover._id,
+            organizationId: input.handover.organizationId,
+            projectId: input.handover.projectId,
+          })
+          .lean<StoredJobDoc>()
+          .exec();
+        if (existingJob) {
+          return {
+            job: await this.toActorJobDto(existingJob, input.actor),
+            version: racedOp.receipt.resourceVersion ?? input.handover.version,
+            replayed: true,
+          };
+        }
+      }
+      throw err;
+    }
 
     this.scheduleBackgroundJob(committed.job._id);
 
@@ -821,100 +856,135 @@ export class HandoverAiService implements OnModuleInit, OnModuleDestroy {
       input.handover.selectedSources,
     );
 
-    const committed = await this.repository.withTransaction(async (session) => {
-      const nextVersion = input.expectedVersion + 1;
-      const upd = await this.repository.handovers.updateOne(
-        {
-          _id: input.handover._id,
-          organizationId: input.handover.organizationId,
-          projectId: input.handover.projectId,
-          status: 'OPEN',
-          version: input.expectedVersion,
-        },
-        { $set: { version: nextVersion } },
-        { session },
-      );
-      if (upd.matchedCount !== 1) {
-        throw new ConflictException({
-          code: 'VERSION_CONFLICT',
-          message: 'Concurrent handover version update detected.',
-          details: {},
-        });
-      }
-
-      const jobId = new Types.ObjectId();
-      const commandId = new Types.ObjectId();
-      const [createdJob] = await this.repository.jobs.create(
-        [
+    let committed: { job: StoredJobDoc; version: number };
+    try {
+      committed = await this.repository.withTransaction(async (session) => {
+        const nextVersion = input.expectedVersion + 1;
+        const upd = await this.repository.handovers.updateOne(
           {
-            _id: jobId,
-            schemaVersion: 2,
+            _id: input.handover._id,
             organizationId: input.handover.organizationId,
             projectId: input.handover.projectId,
+            status: 'OPEN',
+            version: input.expectedVersion,
+          },
+          { $set: { version: nextVersion } },
+          { session },
+        );
+        if (upd.matchedCount !== 1) {
+          throw new ConflictException({
+            code: 'VERSION_CONFLICT',
+            message: 'Concurrent handover version update detected.',
+            details: {},
+          });
+        }
+
+        const jobId = new Types.ObjectId();
+        const commandId = new Types.ObjectId();
+        const [createdJob] = await this.repository.jobs.create(
+          [
+            {
+              _id: jobId,
+              schemaVersion: 2,
+              organizationId: input.handover.organizationId,
+              projectId: input.handover.projectId,
+              handoverId: input.handover._id,
+              initiatedBy: input.actor.userId,
+              commandId,
+              kind: 'GENERATION',
+              state: 'PENDING',
+              inputDraftVersion: input.handover.draftVersion,
+              sourceFingerprint: sourceFp,
+              selectedSources: input.handover.selectedSources,
+              attempt: 1,
+            },
+          ],
+          { session },
+        );
+
+        await this.repository.createOrClaimCommandOperation(
+          {
+            organizationId: input.actor.organizationId,
+            projectId: input.actor.projectId,
             handoverId: input.handover._id,
-            initiatedBy: input.actor.userId,
-            commandId,
-            kind: 'GENERATION',
-            state: 'PENDING',
-            inputDraftVersion: input.handover.draftVersion,
-            sourceFingerprint: sourceFp,
-            selectedSources: input.handover.selectedSources,
-            attempt: 1,
+            actorUserId: input.actor.userId,
+            namespace,
+            key: input.idempotencyKey,
+            fingerprint,
+            expectedVersion: input.expectedVersion,
+            receipt: {
+              resourceId: input.handover._id,
+              resourceVersion: nextVersion,
+              jobId,
+              outcome: 'ACCEPTED',
+            },
           },
-        ],
-        { session },
-      );
+          session,
+        );
 
-      await this.repository.createOrClaimCommandOperation(
-        {
-          organizationId: input.actor.organizationId,
-          projectId: input.actor.projectId,
-          handoverId: input.handover._id,
-          actorUserId: input.actor.userId,
-          namespace,
-          key: input.idempotencyKey,
-          fingerprint,
-          expectedVersion: input.expectedVersion,
-          receipt: {
-            resourceId: input.handover._id,
-            resourceVersion: nextVersion,
-            jobId,
-            outcome: 'ACCEPTED',
+        await this.repository.appendAuditAndOutbox(
+          {
+            organizationId: input.actor.organizationId,
+            projectId: input.actor.projectId,
+            actorUserId: input.actor.userId,
+            action: 'handover.draft_generation.queued',
+            targetResource: 'handover_job',
+            targetResourceId: jobId.toHexString(),
+            metadata: {
+              handoverId: input.handover._id.toHexString(),
+              version: nextVersion,
+            },
           },
-        },
-        session,
-      );
+          {
+            eventName: 'handover.job.queued',
+            aggregateType: 'handover',
+            aggregateId: input.handover._id.toHexString(),
+            payload: {
+              jobId: jobId.toHexString(),
+              kind: 'GENERATION',
+            },
+          },
+          session,
+        );
 
-      await this.repository.appendAuditAndOutbox(
-        {
-          organizationId: input.actor.organizationId,
-          projectId: input.actor.projectId,
-          actorUserId: input.actor.userId,
-          action: 'handover.draft_generation.queued',
-          targetResource: 'handover_job',
-          targetResourceId: jobId.toHexString(),
-          metadata: {
-            handoverId: input.handover._id.toHexString(),
-            version: nextVersion,
-          },
-        },
-        {
-          eventName: 'handover.job.queued',
-          aggregateType: 'handover',
-          aggregateId: input.handover._id.toHexString(),
-          payload: {
-            jobId: jobId.toHexString(),
-            kind: 'GENERATION',
-          },
-        },
-        session,
-      );
-
-      return {
-        job: createdJob.toObject(),
-        version: nextVersion,
-      };
-    });
+        return {
+          job: createdJob.toObject(),
+          version: nextVersion,
+        };
+      });
+    } catch (err: unknown) {
+      const racedOp = await this.repository.findExistingOperation({
+        organizationId: input.actor.organizationId,
+        projectId: input.actor.projectId,
+        actorUserId: input.actor.userId,
+        namespace,
+        key: input.idempotencyKey,
+      });
+      if (
+        racedOp &&
+        this.repository.assertIdempotencyMatchOrReplay(racedOp, fingerprint) ===
+          'REPLAY_COMMITTED' &&
+        racedOp.receipt?.jobId
+      ) {
+        const existingJob = await this.repository.jobs
+          .findOne({
+            _id: racedOp.receipt.jobId,
+            handoverId: input.handover._id,
+            organizationId: input.handover.organizationId,
+            projectId: input.handover.projectId,
+          })
+          .lean<StoredJobDoc>()
+          .exec();
+        if (existingJob) {
+          return {
+            job: await this.toActorJobDto(existingJob, input.actor),
+            version: racedOp.receipt.resourceVersion ?? input.handover.version,
+            replayed: true,
+          };
+        }
+      }
+      throw err;
+    }
 
     this.scheduleBackgroundJob(committed.job._id);
 
@@ -1038,108 +1108,143 @@ export class HandoverAiService implements OnModuleInit, OnModuleDestroy {
       input.handover.selectedSources,
     );
 
-    const committed = await this.repository.withTransaction(async (session) => {
-      const nextVersion = input.expectedVersion + 1;
-      const updHandover = await this.repository.handovers.updateOne(
-        {
-          _id: input.handover._id,
-          organizationId: input.handover.organizationId,
-          projectId: input.handover.projectId,
-          status: 'OPEN',
-          version: input.expectedVersion,
-        },
-        { $set: { version: nextVersion } },
-        { session },
-      );
-      if (updHandover.matchedCount !== 1) {
-        throw new ConflictException({
-          code: 'VERSION_CONFLICT',
-          message: 'Concurrent handover version update detected.',
-          details: {},
-        });
-      }
-
-      const updJob = await this.repository.jobs
-        .findOneAndUpdate(
+    let committed: { job: StoredJobDoc; version: number };
+    try {
+      committed = await this.repository.withTransaction(async (session) => {
+        const nextVersion = input.expectedVersion + 1;
+        const updHandover = await this.repository.handovers.updateOne(
           {
-            _id: job._id,
+            _id: input.handover._id,
             organizationId: input.handover.organizationId,
             projectId: input.handover.projectId,
-            $or: [
-              { state: 'FAILED' },
-              { state: 'RUNNING', leaseExpiresAt: { $lte: retryNow } },
-            ],
+            status: 'OPEN',
+            version: input.expectedVersion,
           },
+          { $set: { version: nextVersion } },
+          { session },
+        );
+        if (updHandover.matchedCount !== 1) {
+          throw new ConflictException({
+            code: 'VERSION_CONFLICT',
+            message: 'Concurrent handover version update detected.',
+            details: {},
+          });
+        }
+
+        const updJob = await this.repository.jobs
+          .findOneAndUpdate(
+            {
+              _id: job._id,
+              organizationId: input.handover.organizationId,
+              projectId: input.handover.projectId,
+              $or: [
+                { state: 'FAILED' },
+                { state: 'RUNNING', leaseExpiresAt: { $lte: retryNow } },
+              ],
+            },
+            {
+              $set: {
+                state: 'PENDING',
+                initiatedBy: input.actor.userId,
+                inputDraftVersion: input.handover.draftVersion,
+                sourceFingerprint: sourceFp,
+                selectedSources: input.handover.selectedSources,
+              },
+              $unset: {
+                safeErrorCode: 1,
+                finishedAt: 1,
+                leaseOwner: 1,
+                leaseExpiresAt: 1,
+              },
+              $inc: { attempt: 1 },
+            },
+            { new: true, session },
+          )
+          .lean<StoredJobDoc>()
+          .exec();
+        if (!updJob) {
+          throw new ConflictException({
+            code: 'JOB_NOT_RETRYABLE',
+            message: 'Job state changed concurrently.',
+            details: {},
+          });
+        }
+
+        await this.repository.createOrClaimCommandOperation(
           {
-            $set: {
-              state: 'PENDING',
-              initiatedBy: input.actor.userId,
-              inputDraftVersion: input.handover.draftVersion,
-              sourceFingerprint: sourceFp,
-              selectedSources: input.handover.selectedSources,
+            organizationId: input.actor.organizationId,
+            projectId: input.actor.projectId,
+            handoverId: input.handover._id,
+            actorUserId: input.actor.userId,
+            namespace,
+            key: input.idempotencyKey,
+            fingerprint,
+            expectedVersion: input.expectedVersion,
+            receipt: {
+              resourceId: input.handover._id,
+              resourceVersion: nextVersion,
+              jobId: job._id,
+              outcome: 'RETRIED',
             },
-            $unset: {
-              safeErrorCode: 1,
-              finishedAt: 1,
-              leaseOwner: 1,
-              leaseExpiresAt: 1,
-            },
-            $inc: { attempt: 1 },
           },
-          { new: true, session },
-        )
-        .lean<StoredJobDoc>()
-        .exec();
-      if (!updJob) {
-        throw new ConflictException({
-          code: 'JOB_NOT_RETRYABLE',
-          message: 'Job state changed concurrently.',
-          details: {},
-        });
+          session,
+        );
+
+        await this.repository.appendAuditAndOutbox(
+          {
+            organizationId: input.actor.organizationId,
+            projectId: input.actor.projectId,
+            actorUserId: input.actor.userId,
+            action: 'handover.job.retried',
+            targetResource: 'handover_job',
+            targetResourceId: job._id.toHexString(),
+            metadata: {
+              handoverId: input.handover._id.toHexString(),
+              attempt: job.attempt + 1,
+            },
+          },
+          null,
+          session,
+        );
+
+        return {
+          job: updJob,
+          version: nextVersion,
+        };
+      });
+    } catch (err: unknown) {
+      const racedOp = await this.repository.findExistingOperation({
+        organizationId: input.actor.organizationId,
+        projectId: input.actor.projectId,
+        actorUserId: input.actor.userId,
+        namespace,
+        key: input.idempotencyKey,
+      });
+      if (
+        racedOp &&
+        this.repository.assertIdempotencyMatchOrReplay(racedOp, fingerprint) ===
+          'REPLAY_COMMITTED' &&
+        racedOp.receipt?.jobId
+      ) {
+        const existingJob = await this.repository.jobs
+          .findOne({
+            _id: racedOp.receipt.jobId,
+            handoverId: input.handover._id,
+            organizationId: input.handover.organizationId,
+            projectId: input.handover.projectId,
+          })
+          .lean<StoredJobDoc>()
+          .exec();
+        if (existingJob) {
+          return {
+            job: await this.toActorJobDto(existingJob, input.actor),
+            version: racedOp.receipt.resourceVersion ?? input.handover.version,
+            replayed: true,
+          };
+        }
       }
-
-      await this.repository.createOrClaimCommandOperation(
-        {
-          organizationId: input.actor.organizationId,
-          projectId: input.actor.projectId,
-          handoverId: input.handover._id,
-          actorUserId: input.actor.userId,
-          namespace,
-          key: input.idempotencyKey,
-          fingerprint,
-          expectedVersion: input.expectedVersion,
-          receipt: {
-            resourceId: input.handover._id,
-            resourceVersion: nextVersion,
-            jobId: job._id,
-            outcome: 'RETRIED',
-          },
-        },
-        session,
-      );
-
-      await this.repository.appendAuditAndOutbox(
-        {
-          organizationId: input.actor.organizationId,
-          projectId: input.actor.projectId,
-          actorUserId: input.actor.userId,
-          action: 'handover.job.retried',
-          targetResource: 'handover_job',
-          targetResourceId: job._id.toHexString(),
-          metadata: {
-            handoverId: input.handover._id.toHexString(),
-            attempt: job.attempt + 1,
-          },
-        },
-        null,
-        session,
-      );
-
-      return {
-        job: updJob,
-        version: nextVersion,
-      };
-    });
+      throw err;
+    }
 
     this.scheduleBackgroundJob(committed.job._id);
 

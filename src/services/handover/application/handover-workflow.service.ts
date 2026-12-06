@@ -10,6 +10,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { Types } from 'mongoose';
+import { isBearerAuthorizationHeader } from '../../../common/security/csrf';
 import type {
   EvaluatedHandoverSource,
   HandoverSourceViewer,
@@ -51,8 +52,10 @@ import type {
   HandoverDetailDto,
   HandoverListDto,
   HandoverParticipantView,
+  HandoverReadinessSummaryDto,
   HandoverRequestHeaders,
   HandoverSummaryDto,
+  HandoverSummaryProgressDto,
   ItemEvidenceDetailDto,
   JobDto,
   ReceiptDto,
@@ -75,6 +78,7 @@ import {
   assertHexId,
   formatFollowUpEtag,
   formatHandoverEtag,
+  parseHandoverListQuery,
   parseListPagination,
   parseRequiredIfMatch,
   validateAcceptRequest,
@@ -158,6 +162,80 @@ function isIdempotencyKeyConflictError(err: unknown): boolean {
     res !== null &&
     (res as { code?: unknown }).code === 'IDEMPOTENCY_KEY_CONFLICT'
   );
+}
+
+function isConcurrentIdempotencyRaceError(err: unknown): boolean {
+  if (isDuplicateKeyError(err) || isIdempotencyKeyConflictError(err)) {
+    return true;
+  }
+  if (err instanceof ConflictException) {
+    const res = err.getResponse();
+    const code =
+      typeof res === 'object' && res !== null
+        ? (res as { code?: unknown }).code
+        : undefined;
+    if (
+      code === 'VERSION_CONFLICT' ||
+      code === 'HANDOVER_NOT_OPEN' ||
+      code === 'FOLLOW_UP_ALREADY_RESOLVED'
+    ) {
+      return true;
+    }
+  }
+  if (typeof err === 'object' && err !== null) {
+    const record = err as { code?: unknown; errorLabels?: unknown };
+    if (record.code === 112) return true;
+    if (
+      Array.isArray(record.errorLabels) &&
+      record.errorLabels.includes('TransientTransactionError')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildHandoverProgress(input: {
+  status: StoredHandoverDoc['status'];
+  publishedRevisionId: Types.ObjectId | null;
+  packageAccepted: boolean;
+  selectedTaskCount: number;
+  verifiedTaskCount: number;
+}): HandoverSummaryProgressDto {
+  const selectedTaskCount = Math.max(0, input.selectedTaskCount);
+  const verifiedTaskCount = Math.min(
+    selectedTaskCount,
+    Math.max(0, input.verifiedTaskCount),
+  );
+  if (input.status === 'COMPLETED') {
+    return {
+      step: 4,
+      packageAccepted: true,
+      selectedTaskCount,
+      verifiedTaskCount: selectedTaskCount,
+    };
+  }
+  if (input.status === 'CANCELLED') {
+    return {
+      step: 4,
+      packageAccepted: input.packageAccepted,
+      selectedTaskCount,
+      verifiedTaskCount,
+    };
+  }
+  const step: 1 | 2 | 3 | 4 = !input.publishedRevisionId
+    ? 1
+    : !input.packageAccepted
+      ? 2
+      : selectedTaskCount > 0 && verifiedTaskCount < selectedTaskCount
+        ? 3
+        : 4;
+  return {
+    step,
+    packageAccepted: input.packageAccepted,
+    selectedTaskCount,
+    verifiedTaskCount,
+  };
 }
 
 export interface HttpPayloadWithHeaders<TBody> {
@@ -250,23 +328,120 @@ export class HandoverWorkflowService {
     requireCsrf: boolean,
     rateLimitBucket?: HandoverRateLimitBucket,
   ): Promise<HandoverProjectActorContext> {
-    if (requireCsrf) {
-      this.iamScope.assertValidCsrf(headers.cookie, headers.csrfToken);
-    }
     const identity = await this.iamScope.authenticateActor(
       headers.authorization,
       headers.cookie,
     );
+    if (requireCsrf && !isBearerAuthorizationHeader(headers.authorization)) {
+      this.iamScope.assertValidCsrf(headers.cookie, headers.csrfToken);
+    }
     const actor = await this.iamScope.resolveProjectActorContext({
       actor: identity,
       projectId,
       organizationHeader: headers.organizationId,
+      expectedOrganizationId: headers.expectedOrganizationId,
     });
     await this.assertRateLimit(
       actor,
       rateLimitBucket ?? (requireCsrf ? 'mutate' : 'read'),
     );
     return actor;
+  }
+
+  private async findCommittedReplayOperation(input: {
+    organizationId: string;
+    projectId: string;
+    actorUserId: string;
+    namespace: string;
+    key: string;
+    fingerprint: string;
+  }): Promise<StoredOperationDoc | null> {
+    if (
+      typeof this.repository.findExistingOperation !== 'function' ||
+      typeof this.repository.assertIdempotencyMatchOrReplay !== 'function'
+    ) {
+      return null;
+    }
+    const racedOp = await this.repository.findExistingOperation({
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      actorUserId: input.actorUserId,
+      namespace: input.namespace,
+      key: input.key,
+    });
+    if (!racedOp) return null;
+    if (
+      this.repository.assertIdempotencyMatchOrReplay(
+        racedOp,
+        input.fingerprint,
+      ) === 'REPLAY_COMMITTED'
+    ) {
+      return racedOp;
+    }
+    return null;
+  }
+
+  private async runWithHandoverReceiptReplay(input: {
+    actor: HandoverProjectActorContext;
+    handover: StoredHandoverDoc;
+    namespace: string;
+    key: string;
+    fingerprint: string;
+    statusOverride?: StoredHandoverDoc['status'];
+    execute: () => Promise<{
+      version: number;
+      revisionId?: Types.ObjectId | null;
+      status?: StoredHandoverDoc['status'];
+    }>;
+  }): Promise<HttpPayloadWithHeaders<ReceiptDto>> {
+    try {
+      const res = await input.execute();
+      const targetHandover = res.status
+        ? { ...input.handover, status: res.status }
+        : input.handover;
+      return {
+        body: this.toReceiptDto({
+          operationId: input.key,
+          handover: targetHandover,
+          versionOverride: res.version,
+          ...(res.revisionId !== undefined
+            ? { revisionIdOverride: res.revisionId }
+            : {}),
+          replayed: false,
+        }),
+        etag: formatHandoverEtag(input.handover._id.toHexString(), res.version),
+      };
+    } catch (err: unknown) {
+      if (isConcurrentIdempotencyRaceError(err)) {
+        const racedOp = await this.findCommittedReplayOperation({
+          organizationId: input.actor.organizationId,
+          projectId: input.actor.projectId,
+          actorUserId: input.actor.userId,
+          namespace: input.namespace,
+          key: input.key,
+          fingerprint: input.fingerprint,
+        });
+        if (racedOp) {
+          const ver =
+            racedOp.receipt?.resourceVersion ?? input.handover.version;
+          const targetHandover = input.statusOverride
+            ? { ...input.handover, status: input.statusOverride }
+            : input.handover;
+          return {
+            body: this.toReceiptDto({
+              operationId: input.key,
+              handover: targetHandover,
+              versionOverride: ver,
+              revisionIdOverride: racedOp.receipt?.revisionId ?? null,
+              replayed: true,
+            }),
+            etag: formatHandoverEtag(input.handover._id.toHexString(), ver),
+            replayed: true,
+          };
+        }
+      }
+      throw err;
+    }
   }
 
   private assertLeaderAuthority(actor: HandoverProjectActorContext): void {
@@ -305,7 +480,10 @@ export class HandoverWorkflowService {
     return doc;
   }
 
-  private toSummaryDto(doc: StoredHandoverDoc): HandoverSummaryDto {
+  private toSummaryDto(
+    doc: StoredHandoverDoc,
+    progress?: HandoverSummaryProgressDto,
+  ): HandoverSummaryDto {
     const now = Date.now();
     const overdue =
       doc.status === 'OPEN' && doc.targetCompletionDate.getTime() < now;
@@ -326,9 +504,205 @@ export class HandoverWorkflowService {
       draftVersion: doc.draftVersion,
       targetCompletionDate: doc.targetCompletionDate.toISOString(),
       overdue,
+      ...(progress ? { progress } : {}),
       createdAt: doc.createdAt.toISOString(),
       updatedAt: doc.updatedAt.toISOString(),
     };
+  }
+
+  private async resolveListProgressMap(
+    actor: HandoverProjectActorContext,
+    pageRows: readonly StoredHandoverDoc[],
+  ): Promise<Map<string, HandoverSummaryProgressDto>> {
+    const progressById = new Map<string, HandoverSummaryProgressDto>();
+    if (
+      !actor.isProjectMember ||
+      pageRows.length === 0 ||
+      !this.repository.revisions ||
+      !this.repository.acceptances ||
+      !this.repository.operations
+    ) {
+      return progressById;
+    }
+
+    const actorLower = actor.userId.toLowerCase();
+    const eligibleRows = pageRows.filter(
+      (doc) =>
+        actor.isProjectLeader ||
+        doc.successorUserId?.toLowerCase() === actorLower ||
+        doc.departingUserId.toLowerCase() === actorLower,
+    );
+    if (eligibleRows.length === 0) {
+      return progressById;
+    }
+
+    const orgObj = new Types.ObjectId(actor.organizationId);
+    const projObj = new Types.ObjectId(actor.projectId);
+    const publishedRows = eligibleRows.filter(
+      (doc) => doc.publishedRevisionId !== null,
+    );
+    const publishedRevIds = publishedRows.map(
+      (doc) => doc.publishedRevisionId!,
+    );
+    const publishedHandoverIds = publishedRows.map((doc) => doc._id);
+
+    const [revisions, acceptances, committedChildren] =
+      publishedRevIds.length > 0
+        ? await Promise.all([
+            this.repository.revisions
+              .find({
+                _id: { $in: publishedRevIds },
+                organizationId: orgObj,
+                projectId: projObj,
+              })
+              .select({ _id: 1, selectedTasks: 1 })
+              .lean<Array<Pick<StoredRevisionDoc, '_id' | 'selectedTasks'>>>()
+              .exec(),
+            this.repository.acceptances
+              .find({
+                organizationId: orgObj,
+                projectId: projObj,
+                handoverId: { $in: publishedHandoverIds },
+                revisionId: { $in: publishedRevIds },
+                kind: 'PACKAGE',
+                decision: 'ACCEPTED',
+              })
+              .select({
+                handoverId: 1,
+                revisionId: 1,
+                successorUserId: 1,
+                assignmentVersion: 1,
+              })
+              .lean<
+                Array<
+                  Pick<
+                    StoredAcceptanceDoc,
+                    | 'handoverId'
+                    | 'revisionId'
+                    | 'successorUserId'
+                    | 'assignmentVersion'
+                  >
+                >
+              >()
+              .exec(),
+            this.repository.operations
+              .find({
+                organizationId: orgObj,
+                projectId: projObj,
+                handoverId: { $in: publishedHandoverIds },
+                kind: 'TASK_TRANSFER_CHILD',
+                state: 'COMMITTED',
+                revisionId: { $in: publishedRevIds },
+              })
+              .select({
+                handoverId: 1,
+                revisionId: 1,
+                assignmentVersion: 1,
+                successorUserId: 1,
+                taskIntent: 1,
+                taskOutcome: 1,
+              })
+              .lean<
+                Array<
+                  Pick<
+                    StoredOperationDoc,
+                    | 'handoverId'
+                    | 'revisionId'
+                    | 'assignmentVersion'
+                    | 'successorUserId'
+                    | 'taskIntent'
+                    | 'taskOutcome'
+                  >
+                >
+              >()
+              .exec(),
+          ])
+        : [[], [], []];
+
+    const revisionById = new Map(
+      revisions.map((rev) => [rev._id.toHexString(), rev]),
+    );
+
+    const openSelectedTaskIds = new Set<string>();
+    for (const doc of publishedRows) {
+      if (doc.status !== 'OPEN' || !doc.successorUserId) continue;
+      const rev = revisionById.get(doc.publishedRevisionId!.toHexString());
+      for (const task of rev?.selectedTasks ?? []) {
+        openSelectedTaskIds.add(task.taskId.toHexString());
+      }
+    }
+
+    const liveTaskStateMap =
+      openSelectedTaskIds.size > 0 &&
+      typeof this.taskAssignmentService?.inspectTasksCurrentState === 'function'
+        ? await this.taskAssignmentService.inspectTasksCurrentState(
+            actor.organizationId,
+            actor.projectId,
+            [...openSelectedTaskIds],
+          )
+        : undefined;
+
+    for (const doc of eligibleRows) {
+      const handoverHex = doc._id.toHexString();
+      const revHex = doc.publishedRevisionId?.toHexString() ?? null;
+      const rev = revHex ? revisionById.get(revHex) : undefined;
+      const selectedTaskIds = (rev?.selectedTasks ?? []).map((t) =>
+        t.taskId.toHexString(),
+      );
+      const succLower = doc.successorUserId?.toLowerCase() ?? null;
+      const packageAccepted = Boolean(
+        revHex &&
+        succLower &&
+        acceptances.some(
+          (a) =>
+            a.handoverId.toHexString() === handoverHex &&
+            a.revisionId.toHexString() === revHex &&
+            a.successorUserId.toLowerCase() === succLower &&
+            a.assignmentVersion === doc.assignmentVersion,
+        ),
+      );
+
+      let verifiedTaskCount = 0;
+      if (revHex && succLower && selectedTaskIds.length > 0) {
+        const selectedSet = new Set(selectedTaskIds);
+        const confirmedIds = new Set<string>();
+        for (const child of committedChildren) {
+          const childTaskId = child.taskIntent?.taskId?.toHexString();
+          if (
+            !childTaskId ||
+            !selectedSet.has(childTaskId) ||
+            child.handoverId?.toHexString() !== handoverHex ||
+            child.revisionId?.toHexString() !== revHex ||
+            child.assignmentVersion !== doc.assignmentVersion ||
+            child.successorUserId?.toLowerCase() !== succLower ||
+            child.taskOutcome?.state !== 'COMMITTED'
+          ) {
+            continue;
+          }
+          if (liveTaskStateMap) {
+            const live = liveTaskStateMap.get(childTaskId);
+            if (!live?.exists || live.assigneeId?.toLowerCase() !== succLower) {
+              continue;
+            }
+          }
+          confirmedIds.add(childTaskId);
+        }
+        verifiedTaskCount = confirmedIds.size;
+      }
+
+      progressById.set(
+        handoverHex,
+        buildHandoverProgress({
+          status: doc.status,
+          publishedRevisionId: doc.publishedRevisionId,
+          packageAccepted,
+          selectedTaskCount: selectedTaskIds.length,
+          verifiedTaskCount,
+        }),
+      );
+    }
+
+    return progressById;
   }
 
   private async assertFollowUpReadable(
@@ -386,7 +760,10 @@ export class HandoverWorkflowService {
       reason: doc.reason,
       status: doc.status,
       version: doc.version,
+      createdBy: doc.createdBy,
       resolvedAt: doc.resolvedAt ? doc.resolvedAt.toISOString() : null,
+      resolvedBy: doc.resolvedBy ?? null,
+      resolutionNote: doc.resolutionNote ?? null,
     };
   }
 
@@ -478,19 +855,15 @@ export class HandoverWorkflowService {
       });
     }
 
-    const { participantRole, ...pagination } = query;
-    const { cursor, limit } = parseListPagination(pagination);
-    if (
-      participantRole !== undefined &&
-      participantRole !== 'DEPARTING' &&
-      participantRole !== 'SUCCESSOR'
-    ) {
-      throw new BadRequestException({
-        code: 'VALIDATION_FAILED',
-        message: 'Invalid participantRole.',
-        details: { field: 'participantRole' },
-      });
-    }
+    const {
+      cursor,
+      limit,
+      participantRole,
+      status,
+      departingUserId,
+      successorUserId,
+      search,
+    } = parseHandoverListQuery(query);
     if (participantRole && !actor.isProjectMember) {
       throw new ForbiddenException({
         code: 'HANDOVER_FORBIDDEN',
@@ -501,6 +874,7 @@ export class HandoverWorkflowService {
     const orgObj = new Types.ObjectId(actor.organizationId);
     const projObj = new Types.ObjectId(actor.projectId);
 
+    const andClauses: Record<string, unknown>[] = [];
     const mongoFilter: Record<string, unknown> = {
       schemaVersion: 2,
       organizationId: orgObj,
@@ -508,9 +882,11 @@ export class HandoverWorkflowService {
     };
 
     if (participantRole) {
-      mongoFilter[
-        participantRole === 'DEPARTING' ? 'departingUserId' : 'successorUserId'
-      ] = actor.userId;
+      andClauses.push({
+        [participantRole === 'DEPARTING'
+          ? 'departingUserId'
+          : 'successorUserId']: actor.userId,
+      });
     } else if (!actor.isProjectLeader && !actor.canAdministerCoordinator) {
       const ownedFollowUps = await this.repository.followUps
         .find({
@@ -524,20 +900,40 @@ export class HandoverWorkflowService {
         .exec();
 
       const followUpHandoverIds = ownedFollowUps.map((f) => f.handoverId);
-      mongoFilter.$or = [
-        { successorUserId: actor.userId },
-        { departingUserId: actor.userId },
-        ...(followUpHandoverIds.length > 0
-          ? [{ _id: { $in: followUpHandoverIds } }]
-          : []),
-      ];
+      andClauses.push({
+        $or: [
+          { successorUserId: actor.userId },
+          { departingUserId: actor.userId },
+          ...(followUpHandoverIds.length > 0
+            ? [{ _id: { $in: followUpHandoverIds } }]
+            : []),
+        ],
+      });
+    }
+
+    if (status) {
+      andClauses.push({ status });
+    }
+    if (departingUserId) {
+      andClauses.push({ departingUserId });
+    }
+    if (successorUserId) {
+      andClauses.push({ successorUserId });
+    }
+    if (search) {
+      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      andClauses.push({
+        title: { $regex: escapedSearch, $options: 'i' },
+      });
     }
 
     if (cursor) {
       const cursorObjId = this.decodeCursor(cursor);
-      mongoFilter._id = mongoFilter._id
-        ? { $and: [{ _id: mongoFilter._id }, { _id: { $lt: cursorObjId } }] }
-        : { $lt: cursorObjId };
+      andClauses.push({ _id: { $lt: cursorObjId } });
+    }
+
+    if (andClauses.length > 0) {
+      mongoFilter.$and = andClauses;
     }
 
     const rows = await this.repository.handovers
@@ -554,10 +950,13 @@ export class HandoverWorkflowService {
         ? this.encodeCursor(pageRows[pageRows.length - 1]._id)
         : null;
 
+    const progressById = await this.resolveListProgressMap(actor, pageRows);
     const headVer = pageRows.reduce((acc, r) => acc + r.version, 1);
     return {
       body: {
-        data: pageRows.map((r) => this.toSummaryDto(r)),
+        data: pageRows.map((r) =>
+          this.toSummaryDto(r, progressById.get(r._id.toHexString())),
+        ),
         nextCursor,
       },
       etag: formatHandoverEtag(actor.projectId, headVer),
@@ -746,7 +1145,7 @@ export class HandoverWorkflowService {
       // BE-DATA-007: Re-read handover_operations outside the aborted transaction
       // so concurrent retries with the same Idempotency-Key replay cleanly instead
       // of being misclassified as OPEN_HANDOVER_ALREADY_EXISTS.
-      if (isDuplicateKeyError(err) || isIdempotencyKeyConflictError(err)) {
+      if (isConcurrentIdempotencyRaceError(err)) {
         const racedOp = await this.repository.findExistingOperation({
           organizationId: actor.organizationId,
           projectId: actor.projectId,
@@ -918,6 +1317,7 @@ export class HandoverWorkflowService {
     canComplete: boolean;
     packageAccepted: boolean;
     children: StoredOperationDoc[];
+    followUps: StoredFollowUpDoc[];
     liveTaskStateMap?: Map<
       string,
       {
@@ -927,10 +1327,12 @@ export class HandoverWorkflowService {
         status: string | null;
         key?: string | null;
         title?: string | null;
+        priority?: string | null;
         dueDate?: string | null;
       }
     >;
     viewerSourceMap: Map<string, EvaluatedHandoverSource>;
+    hasFullContentReadAccess: boolean;
   }> {
     const scope = {
       organizationId: input.handover.organizationId,
@@ -1036,17 +1438,27 @@ export class HandoverWorkflowService {
       isProjectLeader: input.viewer.isProjectLeader,
     };
 
+    // AUD-BE-MED-04: When an active Project Leader views the handover, evaluate
+    // completion readiness using that calling Leader's source ACL (matching
+    // completeHandover). Non-leader viewers fall back to assignedLeaderId.
+    const viewerIsActiveLeader =
+      input.viewer.isProjectMember && input.viewer.isProjectLeader;
     const [leaderScope, successorScope] = await Promise.all([
-      assignedLeaderLower === viewerLower
+      viewerIsActiveLeader
         ? Promise.resolve({
             isProjectMember: input.viewer.isProjectMember,
             isProjectLeader: input.viewer.isProjectLeader,
           })
-        : this.iamScope.resolveActiveProjectMemberScope(
-            input.viewer.organizationId,
-            input.viewer.projectId,
-            input.handover.assignedLeaderId,
-          ),
+        : assignedLeaderLower === viewerLower
+          ? Promise.resolve({
+              isProjectMember: input.viewer.isProjectMember,
+              isProjectLeader: input.viewer.isProjectLeader,
+            })
+          : this.iamScope.resolveActiveProjectMemberScope(
+              input.viewer.organizationId,
+              input.viewer.projectId,
+              input.handover.assignedLeaderId,
+            ),
       !input.handover.successorUserId
         ? Promise.resolve({ isProjectMember: false, isProjectLeader: false })
         : successorLower === viewerLower
@@ -1061,13 +1473,15 @@ export class HandoverWorkflowService {
             ),
     ]);
 
-    const leaderCtx: HandoverSourceViewer = {
-      organizationId: input.viewer.organizationId,
-      projectId: input.viewer.projectId,
-      userId: input.handover.assignedLeaderId,
-      isProjectMember: leaderScope.isProjectMember,
-      isProjectLeader: leaderScope.isProjectLeader,
-    };
+    const leaderCtx: HandoverSourceViewer = viewerIsActiveLeader
+      ? viewerCtx
+      : {
+          organizationId: input.viewer.organizationId,
+          projectId: input.viewer.projectId,
+          userId: input.handover.assignedLeaderId,
+          isProjectMember: leaderScope.isProjectMember,
+          isProjectLeader: leaderScope.isProjectLeader,
+        };
 
     const successorMemberActive = successorScope.isProjectMember;
     const evalRefs = hasFullContentReadAccess
@@ -1180,8 +1594,10 @@ export class HandoverWorkflowService {
         provenance.unverified.size === 0,
       packageAccepted: readiness.packageAccepted,
       children,
+      followUps,
       liveTaskStateMap,
       viewerSourceMap,
+      hasFullContentReadAccess,
     };
   }
 
@@ -1200,15 +1616,18 @@ export class HandoverWorkflowService {
         status: string | null;
         key?: string | null;
         title?: string | null;
+        priority?: string | null;
         dueDate?: string | null;
       }
     >,
     preloadedSourceMap?: Map<string, EvaluatedHandoverSource>,
+    preloadedNoteCounts?: Map<string, number>,
   ): Promise<HandoverParticipantView | undefined> {
     if (!actor.isProjectMember) return;
     const actorLower = actor.userId.toLowerCase();
+    const departingLower = handover.departingUserId.toLowerCase();
     const isSuccessor = handover.successorUserId?.toLowerCase() === actorLower;
-    if (!isSuccessor && handover.departingUserId.toLowerCase() !== actorLower) {
+    if (!isSuccessor && departingLower !== actorLower) {
       return;
     }
     const role = isSuccessor ? 'SUCCESSOR' : 'DEPARTING';
@@ -1244,13 +1663,23 @@ export class HandoverWorkflowService {
         : Promise.resolve(new Map<string, EvaluatedHandoverSource>()),
     ]);
     const taskIds = isSuccessor
-      ? [...verified.keys()]
+      ? [
+          ...new Set([
+            ...verified.keys(),
+            ...(revision?.selectedTasks.map((task) =>
+              task.taskId.toHexString(),
+            ) ?? []),
+          ]),
+        ]
       : (revision?.selectedTasks.map((task) => task.taskId.toHexString()) ??
         departingTasks.map((task) => task.id));
     const hasAllLiveTasks =
       Boolean(preloadedLiveTasks) &&
       taskIds.every((id) => preloadedLiveTasks!.has(id));
-    const [liveTasks, draftSources] = await Promise.all([
+    const hasAllNoteCounts =
+      Boolean(preloadedNoteCounts) &&
+      taskIds.every((id) => preloadedNoteCounts!.has(id.toLowerCase()));
+    const [liveTasks, draftSources, noteCounts] = await Promise.all([
       taskIds.length === 0
         ? Promise.resolve(
             new Map<
@@ -1262,6 +1691,7 @@ export class HandoverWorkflowService {
                 status: string | null;
                 key?: string | null;
                 title?: string | null;
+                priority?: string | null;
                 dueDate?: string | null;
               }
             >(),
@@ -1283,8 +1713,21 @@ export class HandoverWorkflowService {
                 id,
                 version,
                 title,
+                isCurrent: true,
               })),
             ),
+      taskIds.length === 0
+        ? Promise.resolve(new Map<string, number>())
+        : hasAllNoteCounts
+          ? Promise.resolve(preloadedNoteCounts!)
+          : typeof this.sourcesService.countConfirmedNotesByTaskIds ===
+              'function'
+            ? this.sourcesService.countConfirmedNotesByTaskIds(
+                actor.organizationId,
+                actor.projectId,
+                taskIds,
+              )
+            : Promise.resolve(new Map<string, number>()),
     ]);
     const tasks: HandoverParticipantView['tasks'] = taskIds.flatMap((id) => {
       const task = liveTasks.get(id);
@@ -1293,30 +1736,40 @@ export class HandoverWorkflowService {
       const departingCanReadTask =
         actor.isProjectMember &&
         (actor.isProjectLeader || taskAssigneeLower === actorLower);
+      const successorCanPreviewTask =
+        actor.isProjectMember &&
+        (taskAssigneeLower === actorLower ||
+          taskAssigneeLower === departingLower);
       if (
         !task?.exists ||
         !task.status ||
         !task.title ||
-        (isSuccessor && taskAssigneeLower !== actorLower) ||
+        (isSuccessor && !successorCanPreviewTask) ||
         (!isSuccessor &&
           (!departingCanReadTask ||
             task.status === 'DONE' ||
             task.status === 'CANCELLED'))
       )
         return [];
+      const noteCount = noteCounts.get(id.toLowerCase()) ?? 0;
       return [
         {
           id,
           key: task.key ?? id.slice(-6).toUpperCase(),
           title: task.title,
           status: task.status,
+          priority: task.priority ?? null,
           dueDate: task.dueDate ?? null,
           disposition:
-            (isSuccessor ? verified.get(id) : undefined) ?? 'DEPARTING',
+            (isSuccessor && taskAssigneeLower === actorLower
+              ? verified.get(id)
+              : undefined) ?? 'DEPARTING',
           canAddNote:
             !isSuccessor &&
             handover.status === 'OPEN' &&
             taskAssigneeLower === actorLower,
+          hasNote: noteCount > 0,
+          noteCount,
         },
       ];
     });
@@ -1324,7 +1777,7 @@ export class HandoverWorkflowService {
       revision?.selectedSources.flatMap((ref) => {
         const source = sourceMap.get(sourceRefKey(ref));
         return source?.eligible && source.readable
-          ? [{ ...ref, title: source.title }]
+          ? [{ ...ref, title: source.title, isCurrent: source.isCurrent }]
           : [];
       }) ?? draftSources;
     return {
@@ -1348,6 +1801,14 @@ export class HandoverWorkflowService {
   ): Promise<HttpPayloadWithHeaders<HandoverDetailDto>> {
     const actor = await this.resolveActor(projectId, headers, false);
     const handover = await this.loadHandoverOrNotFound(actor, handoverId);
+    return this.buildHandoverDetailForActor(actor, handover);
+  }
+
+  private async buildHandoverDetailForActor(
+    actor: HandoverProjectActorContext,
+    handover: StoredHandoverDoc,
+    etagVersionOverride?: number,
+  ): Promise<HttpPayloadWithHeaders<HandoverDetailDto>> {
     const scope = {
       organizationId: handover.organizationId,
       projectId: handover.projectId,
@@ -1385,6 +1846,7 @@ export class HandoverWorkflowService {
     let canComplete = false;
     let packageAccepted = false;
     let preloadedChildren: StoredOperationDoc[] | undefined;
+    let preloadedFollowUps: StoredFollowUpDoc[] = [];
     let preloadedLiveTasks:
       | Map<
           string,
@@ -1395,12 +1857,19 @@ export class HandoverWorkflowService {
             status: string | null;
             key?: string | null;
             title?: string | null;
+            priority?: string | null;
             dueDate?: string | null;
           }
         >
       | undefined;
     let preloadedViewerSources:
       Map<string, EvaluatedHandoverSource> | undefined;
+    const actorLower = actor.userId.toLowerCase();
+    let hasFullContentReadAccess =
+      actor.isProjectMember &&
+      (actor.isProjectLeader ||
+        handover.successorUserId?.toLowerCase() === actorLower ||
+        handover.departingUserId.toLowerCase() === actorLower);
 
     if (handover.publishedRevisionId) {
       const revDoc = await this.repository.revisions
@@ -1426,8 +1895,10 @@ export class HandoverWorkflowService {
         canComplete = built.canComplete;
         packageAccepted = built.packageAccepted;
         preloadedChildren = built.children;
+        preloadedFollowUps = built.followUps;
         preloadedLiveTasks = built.liveTaskStateMap;
         preloadedViewerSources = built.viewerSourceMap;
+        hasFullContentReadAccess = built.hasFullContentReadAccess;
       }
     }
 
@@ -1453,6 +1924,18 @@ export class HandoverWorkflowService {
             preloadedLiveTasks,
           )
         : new Map<string, 'TRANSFERRED' | 'ALREADY_ASSIGNED'>();
+    const revisionTaskIds =
+      currentRevision?.selectedTasks.map((t) => t.taskId.toHexString()) ?? [];
+    const preloadedNoteCounts =
+      hasFullContentReadAccess &&
+      revisionTaskIds.length > 0 &&
+      typeof this.sourcesService.countConfirmedNotesByTaskIds === 'function'
+        ? await this.sourcesService.countConfirmedNotesByTaskIds(
+            actor.organizationId,
+            actor.projectId,
+            revisionTaskIds,
+          )
+        : undefined;
     const participantView = await this.getParticipantView(
       actor,
       handover,
@@ -1461,10 +1944,132 @@ export class HandoverWorkflowService {
       verified,
       preloadedLiveTasks,
       preloadedViewerSources,
+      preloadedNoteCounts,
     );
+    let qaSourceScope: HandoverDetailDto['qaSourceScope'];
+    if (currentRevision && hasFullContentReadAccess) {
+      let officialReadableCount = 0;
+      let taskNoteReadableCount = 0;
+      for (const ref of currentRevision.selectedSources) {
+        const evaluated = preloadedViewerSources?.get(sourceRefKey(ref));
+        if (!evaluated || !evaluated.eligible || !evaluated.readable) continue;
+        if (ref.kind === 'TASK_NOTE') {
+          taskNoteReadableCount += 1;
+        } else if (parseSourceVersionNumber(ref.version) && evaluated.title) {
+          officialReadableCount += 1;
+        }
+      }
+      qaSourceScope = { officialReadableCount, taskNoteReadableCount };
+    }
+    let summaryProgress: HandoverSummaryProgressDto | undefined;
+    if (hasFullContentReadAccess) {
+      const selectedTaskCount = currentRevision?.selectedTasks.length ?? 0;
+      let verifiedTaskCount = verified.size;
+      // Departing member does not call verifiedTaskDispositions above; derive count from preloadedChildren + live tasks.
+      if (
+        !actor.isProjectLeader &&
+        actorLower !== handover.successorUserId?.toLowerCase() &&
+        currentRevision &&
+        selectedTaskCount > 0 &&
+        handover.successorUserId &&
+        preloadedChildren
+      ) {
+        const succLower = handover.successorUserId.toLowerCase();
+        const revHex = currentRevision._id.toHexString();
+        const selectedSet = new Set(
+          currentRevision.selectedTasks.map((t) => t.taskId.toHexString()),
+        );
+        const confirmedSet = new Set<string>();
+        for (const child of preloadedChildren) {
+          const childTaskId = child.taskIntent?.taskId?.toHexString();
+          if (
+            !childTaskId ||
+            !selectedSet.has(childTaskId) ||
+            child.state !== 'COMMITTED' ||
+            child.taskOutcome?.state !== 'COMMITTED' ||
+            child.revisionId?.toHexString() !== revHex ||
+            child.assignmentVersion !== handover.assignmentVersion ||
+            child.successorUserId?.toLowerCase() !== succLower
+          ) {
+            continue;
+          }
+          if (preloadedLiveTasks) {
+            const live = preloadedLiveTasks.get(childTaskId);
+            if (!live?.exists || live.assigneeId?.toLowerCase() !== succLower) {
+              continue;
+            }
+          }
+          confirmedSet.add(childTaskId);
+        }
+        verifiedTaskCount = confirmedSet.size;
+      }
+      summaryProgress = buildHandoverProgress({
+        status: handover.status,
+        publishedRevisionId: handover.publishedRevisionId,
+        packageAccepted,
+        selectedTaskCount,
+        verifiedTaskCount,
+      });
+    }
+    let readinessSummary: HandoverReadinessSummaryDto | undefined;
+    if (hasFullContentReadAccess) {
+      const selectedTaskCount = currentRevision
+        ? currentRevision.selectedTasks.length
+        : (participantView?.tasks.length ?? 0);
+      const tasksWithNotesCount = currentRevision
+        ? revisionTaskIds.filter(
+            (id) => (preloadedNoteCounts?.get(id.toLowerCase()) ?? 0) > 0,
+          ).length
+        : (participantView?.tasks.filter((t) => t.hasNote).length ?? 0);
+      const availableItems = (publishedRevision?.items ?? []).filter(
+        (it) => it.access === 'AVAILABLE',
+      );
+      const understoodItemCount = availableItems.filter(
+        (it) => it.acknowledgement === 'UNDERSTOOD',
+      ).length;
+      const clarificationItemCount = availableItems.filter(
+        (it) => it.acknowledgement === 'NEEDS_CLARIFICATION',
+      ).length;
+      const pendingItemCount = availableItems.filter(
+        (it) => it.acknowledgement === 'PENDING',
+      ).length;
+      const isLeaderOrSucc =
+        actor.isProjectLeader ||
+        handover.successorUserId?.toLowerCase() === actorLower;
+      const openFollowUpCount = preloadedFollowUps.filter(
+        (f) =>
+          f.status === 'OPEN' &&
+          (isLeaderOrSucc || f.ownerUserId.toLowerCase() === actorLower),
+      ).length;
+      let driftedSourceCount = 0;
+      let revokedSourceCount = 0;
+      if (currentRevision && preloadedViewerSources) {
+        for (const ref of currentRevision.selectedSources) {
+          const ev = preloadedViewerSources.get(sourceRefKey(ref));
+          if (!ev || !ev.eligible || !ev.readable) {
+            revokedSourceCount += 1;
+          } else if (!ev.isCurrent) {
+            driftedSourceCount += 1;
+          }
+        }
+      }
+      readinessSummary = {
+        selectedTaskCount,
+        tasksWithNotesCount,
+        verifiedTaskCount: summaryProgress?.verifiedTaskCount ?? 0,
+        totalItemCount: availableItems.length,
+        understoodItemCount,
+        clarificationItemCount,
+        pendingItemCount,
+        openFollowUpCount,
+        driftedSourceCount,
+        revokedSourceCount,
+      };
+    }
+    const etagVer = etagVersionOverride ?? handover.version;
     return {
       body: {
-        handover: this.toSummaryDto(handover),
+        handover: this.toSummaryDto(handover, summaryProgress),
         publishedRevision,
         capabilities,
         requiredPendingCount,
@@ -1478,8 +2083,10 @@ export class HandoverWorkflowService {
               },
             }
           : {}),
+        ...(qaSourceScope ? { qaSourceScope } : {}),
+        ...(readinessSummary ? { readinessSummary } : {}),
       },
-      etag: formatHandoverEtag(handover._id.toHexString(), handover.version),
+      etag: formatHandoverEtag(handover._id.toHexString(), etagVer),
     };
   }
 
@@ -1620,82 +2227,84 @@ export class HandoverWorkflowService {
       });
     }
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const setFields: Record<string, unknown> = { version: nextVer };
-        if (dto.title !== undefined) setFields.title = dto.title.trim();
-        if (dto.targetCompletionDate !== undefined) {
-          setFields.targetCompletionDate = new Date(dto.targetCompletionDate);
-        }
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const setFields: Record<string, unknown> = { version: nextVer };
+            if (dto.title !== undefined) setFields.title = dto.title.trim();
+            if (dto.targetCompletionDate !== undefined) {
+              setFields.targetCompletionDate = new Date(
+                dto.targetCompletionDate,
+              );
+            }
 
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            organizationId: handover.organizationId,
-            projectId: handover.projectId,
-            status: 'OPEN',
-            version: expectedVersion,
-          },
-          { $set: setFields },
-          { session },
-        );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message: 'Concurrent handover version update detected.',
-            details: {},
-          });
-        }
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                organizationId: handover.organizationId,
+                projectId: handover.projectId,
+                status: 'OPEN',
+                version: expectedVersion,
+              },
+              { $set: setFields },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message: 'Concurrent handover version update detected.',
+                details: {},
+              });
+            }
 
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              ...(handover.publishedRevisionId
-                ? { revisionId: handover.publishedRevisionId }
-                : {}),
-              outcome: 'UPDATED',
-            },
-          },
-          session,
-        );
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  ...(handover.publishedRevisionId
+                    ? { revisionId: handover.publishedRevisionId }
+                    : {}),
+                  outcome: 'UPDATED',
+                },
+              },
+              session,
+            );
 
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.metadata.updated',
-            targetResource: 'handover',
-            targetResourceId: handover._id.toHexString(),
-            metadata: { version: nextVer },
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.metadata.updated',
+                targetResource: 'handover',
+                targetResourceId: handover._id.toHexString(),
+                metadata: { version: nextVer },
+              },
+              null,
+              session,
+            );
+            return nextVer;
           },
-          null,
-          session,
         );
-        return nextVer;
+        return { version };
       },
-    );
-
-    return {
-      body: this.toReceiptDto({
-        operationId: idempotencyKey,
-        handover,
-        versionOverride: nextVersion,
-        replayed: false,
-      }),
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   async setHandoverSuccessor(
@@ -1789,96 +2398,96 @@ export class HandoverWorkflowService {
       );
     }
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const nextEpoch = handover.assignmentVersion + 1;
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const nextEpoch = handover.assignmentVersion + 1;
 
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            organizationId: handover.organizationId,
-            projectId: handover.projectId,
-            status: 'OPEN',
-            version: expectedVersion,
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                organizationId: handover.organizationId,
+                projectId: handover.projectId,
+                status: 'OPEN',
+                version: expectedVersion,
+              },
+              {
+                $set: {
+                  successorUserId: dto.successorUserId,
+                  assignmentVersion: nextEpoch,
+                  version: nextVer,
+                },
+              },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message: 'Concurrent handover version update detected.',
+                details: {},
+              });
+            }
+
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  ...(handover.publishedRevisionId
+                    ? { revisionId: handover.publishedRevisionId }
+                    : {}),
+                  outcome: 'SUCCESSOR_UPDATED',
+                },
+              },
+              session,
+            );
+
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.successor.updated',
+                targetResource: 'handover',
+                targetResourceId: handover._id.toHexString(),
+                metadata: {
+                  assignmentVersion: nextEpoch,
+                  hasSuccessor: dto.successorUserId !== null,
+                },
+              },
+              {
+                eventName: 'handover.successor.updated',
+                aggregateType: 'handover',
+                aggregateId: handover._id.toHexString(),
+                payload: {
+                  version: nextVer,
+                  assignmentVersion: nextEpoch,
+                },
+              },
+              session,
+            );
+
+            return nextVer;
           },
-          {
-            $set: {
-              successorUserId: dto.successorUserId,
-              assignmentVersion: nextEpoch,
-              version: nextVer,
-            },
-          },
-          { session },
         );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message: 'Concurrent handover version update detected.',
-            details: {},
-          });
-        }
-
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              ...(handover.publishedRevisionId
-                ? { revisionId: handover.publishedRevisionId }
-                : {}),
-              outcome: 'SUCCESSOR_UPDATED',
-            },
-          },
-          session,
-        );
-
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.successor.updated',
-            targetResource: 'handover',
-            targetResourceId: handover._id.toHexString(),
-            metadata: {
-              assignmentVersion: nextEpoch,
-              hasSuccessor: dto.successorUserId !== null,
-            },
-          },
-          {
-            eventName: 'handover.successor.updated',
-            aggregateType: 'handover',
-            aggregateId: handover._id.toHexString(),
-            payload: {
-              version: nextVer,
-              assignmentVersion: nextEpoch,
-            },
-          },
-          session,
-        );
-
-        return nextVer;
+        return { version };
       },
-    );
-
-    return {
-      body: this.toReceiptDto({
-        operationId: idempotencyKey,
-        handover,
-        versionOverride: nextVersion,
-        replayed: false,
-      }),
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   async setHandoverCoordinator(
@@ -1965,84 +2574,84 @@ export class HandoverWorkflowService {
       dto.assignedLeaderId,
     );
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            organizationId: handover.organizationId,
-            projectId: handover.projectId,
-            status: 'OPEN',
-            version: expectedVersion,
-          },
-          {
-            $set: {
-              assignedLeaderId: dto.assignedLeaderId,
-              version: nextVer,
-            },
-          },
-          { session },
-        );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message: 'Concurrent handover version update detected.',
-            details: {},
-          });
-        }
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                organizationId: handover.organizationId,
+                projectId: handover.projectId,
+                status: 'OPEN',
+                version: expectedVersion,
+              },
+              {
+                $set: {
+                  assignedLeaderId: dto.assignedLeaderId,
+                  version: nextVer,
+                },
+              },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message: 'Concurrent handover version update detected.',
+                details: {},
+              });
+            }
 
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              ...(handover.publishedRevisionId
-                ? { revisionId: handover.publishedRevisionId }
-                : {}),
-              outcome: 'COORDINATOR_UPDATED',
-            },
-          },
-          session,
-        );
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  ...(handover.publishedRevisionId
+                    ? { revisionId: handover.publishedRevisionId }
+                    : {}),
+                  outcome: 'COORDINATOR_UPDATED',
+                },
+              },
+              session,
+            );
 
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.coordinator.updated',
-            targetResource: 'handover',
-            targetResourceId: handover._id.toHexString(),
-            metadata: {
-              assignedLeaderId: dto.assignedLeaderId,
-              version: nextVer,
-            },
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.coordinator.updated',
+                targetResource: 'handover',
+                targetResourceId: handover._id.toHexString(),
+                metadata: {
+                  assignedLeaderId: dto.assignedLeaderId,
+                  version: nextVer,
+                },
+              },
+              null,
+              session,
+            );
+            return nextVer;
           },
-          null,
-          session,
         );
-        return nextVer;
+        return { version };
       },
-    );
-
-    return {
-      body: this.toReceiptDto({
-        operationId: idempotencyKey,
-        handover,
-        versionOverride: nextVersion,
-        replayed: false,
-      }),
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   async getHandoverDraft(
@@ -2363,106 +2972,106 @@ export class HandoverWorkflowService {
       },
     );
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const nextDraftVer = dto.expectedDraftVersion + 1;
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            ...scope,
-            status: 'OPEN',
-            version: expectedVersion,
-            draftVersion: dto.expectedDraftVersion,
-          },
-          {
-            $set: {
-              version: nextVer,
-              draftVersion: nextDraftVer,
-              selectedSources: normalizedSelectedSources,
-              selectedTasks,
-            },
-          },
-          { session },
-        );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message: 'Concurrent handover draft/version update detected.',
-            details: {},
-          });
-        }
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const nextDraftVer = dto.expectedDraftVersion + 1;
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                ...scope,
+                status: 'OPEN',
+                version: expectedVersion,
+                draftVersion: dto.expectedDraftVersion,
+              },
+              {
+                $set: {
+                  version: nextVer,
+                  draftVersion: nextDraftVer,
+                  selectedSources: normalizedSelectedSources,
+                  selectedTasks,
+                },
+              },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message: 'Concurrent handover draft/version update detected.',
+                details: {},
+              });
+            }
 
-        await this.repository.draftItems.deleteMany(
-          { handoverId: handover._id, ...scope, schemaVersion: 2 },
-          { session },
-        );
-        if (normalizedItems.length > 0) {
-          await this.repository.draftItems.create(
-            normalizedItems.map((snap) => ({
-              ...snap,
-              schemaVersion: 2 as const,
-              organizationId: handover.organizationId,
-              projectId: handover.projectId,
-              handoverId: handover._id,
-              updatedBy: actor.userId,
-            })),
-            { session, ordered: true },
-          );
-        }
+            await this.repository.draftItems.deleteMany(
+              { handoverId: handover._id, ...scope, schemaVersion: 2 },
+              { session },
+            );
+            if (normalizedItems.length > 0) {
+              await this.repository.draftItems.create(
+                normalizedItems.map((snap) => ({
+                  ...snap,
+                  schemaVersion: 2 as const,
+                  organizationId: handover.organizationId,
+                  projectId: handover.projectId,
+                  handoverId: handover._id,
+                  updatedBy: actor.userId,
+                })),
+                { session, ordered: true },
+              );
+            }
 
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              ...(handover.publishedRevisionId
-                ? { revisionId: handover.publishedRevisionId }
-                : {}),
-              outcome: 'DRAFT_REPLACED',
-            },
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  ...(handover.publishedRevisionId
+                    ? { revisionId: handover.publishedRevisionId }
+                    : {}),
+                  outcome: 'DRAFT_REPLACED',
+                },
+              },
+              session,
+            );
+
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.draft.replaced',
+                targetResource: 'handover',
+                targetResourceId: handover._id.toHexString(),
+                metadata: {
+                  draftVersion: nextDraftVer,
+                  itemCount: normalizedItems.length,
+                },
+              },
+              null,
+              session,
+            );
+
+            return nextVer;
           },
-          session,
         );
-
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.draft.replaced',
-            targetResource: 'handover',
-            targetResourceId: handover._id.toHexString(),
-            metadata: {
-              draftVersion: nextDraftVer,
-              itemCount: normalizedItems.length,
-            },
-          },
-          null,
-          session,
-        );
-
-        return nextVer;
+        return { version };
       },
-    );
-
-    return {
-      body: this.toReceiptDto({
-        operationId: idempotencyKey,
-        handover,
-        versionOverride: nextVersion,
-        replayed: false,
-      }),
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   async publishHandoverRevision(
@@ -2786,124 +3395,123 @@ export class HandoverWorkflowService {
     // Enforce 4 MiB BSON snapshot limit -> 413 BEFORE MongoDB write!
     this.repository.assertRevisionSnapshotWithinLimit(revisionDocToInsert);
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            ...scope,
-            status: 'OPEN',
-            version: expectedVersion,
-            draftVersion: dto.expectedDraftVersion,
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                ...scope,
+                status: 'OPEN',
+                version: expectedVersion,
+                draftVersion: dto.expectedDraftVersion,
+              },
+              {
+                $set: {
+                  publishedRevisionId: revisionId,
+                  version: nextVer,
+                },
+              },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message:
+                  'Concurrent handover version update detected during publish.',
+                details: {},
+              });
+            }
+
+            await this.repository.revisions.create([revisionDocToInsert], {
+              session,
+            });
+
+            if (carriedAcceptances.length > 0 && handover.successorUserId) {
+              await this.repository.acceptances.create(
+                carriedAcceptances.map((carried, idx) => ({
+                  _id: new Types.ObjectId(),
+                  schemaVersion: 2 as const,
+                  organizationId: handover.organizationId,
+                  projectId: handover.projectId,
+                  handoverId: handover._id,
+                  revisionId,
+                  successorUserId: handover.successorUserId!,
+                  assignmentVersion: handover.assignmentVersion,
+                  kind: 'ITEM' as const,
+                  itemId: carried.item.itemId,
+                  contentVersion: carried.item.contentVersion,
+                  dependencyFingerprint: carried.item.dependencyFingerprint,
+                  decision: 'UNDERSTOOD' as const,
+                  note: carried.note,
+                  commandId: new Types.ObjectId(),
+                  sequence: idx + 1,
+                  occurredAt: now,
+                  carriedFromAcceptanceId: carried.carriedFromAcceptanceId,
+                })),
+                { session, ordered: true },
+              );
+            }
+
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  revisionId,
+                  outcome: 'PUBLISHED',
+                },
+              },
+              session,
+            );
+
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.revision.published',
+                targetResource: 'handover_revision',
+                targetResourceId: revisionId.toHexString(),
+                metadata: {
+                  handoverId: handover._id.toHexString(),
+                  revisionNumber: nextRevisionNumber,
+                  carriedAcceptanceCount: carriedAcceptances.length,
+                },
+              },
+              {
+                eventName: 'handover.revision.published',
+                aggregateType: 'handover',
+                aggregateId: handover._id.toHexString(),
+                payload: {
+                  revisionId: revisionId.toHexString(),
+                  revisionNumber: nextRevisionNumber,
+                },
+              },
+              session,
+            );
+
+            return nextVer;
           },
-          {
-            $set: {
-              publishedRevisionId: revisionId,
-              version: nextVer,
-            },
-          },
-          { session },
         );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message:
-              'Concurrent handover version update detected during publish.',
-            details: {},
-          });
-        }
-
-        await this.repository.revisions.create([revisionDocToInsert], {
-          session,
-        });
-
-        if (carriedAcceptances.length > 0 && handover.successorUserId) {
-          await this.repository.acceptances.create(
-            carriedAcceptances.map((carried, idx) => ({
-              _id: new Types.ObjectId(),
-              schemaVersion: 2 as const,
-              organizationId: handover.organizationId,
-              projectId: handover.projectId,
-              handoverId: handover._id,
-              revisionId,
-              successorUserId: handover.successorUserId!,
-              assignmentVersion: handover.assignmentVersion,
-              kind: 'ITEM' as const,
-              itemId: carried.item.itemId,
-              contentVersion: carried.item.contentVersion,
-              dependencyFingerprint: carried.item.dependencyFingerprint,
-              decision: 'UNDERSTOOD' as const,
-              note: carried.note,
-              commandId: new Types.ObjectId(),
-              sequence: idx + 1,
-              occurredAt: now,
-              carriedFromAcceptanceId: carried.carriedFromAcceptanceId,
-            })),
-            { session, ordered: true },
-          );
-        }
-
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              revisionId,
-              outcome: 'PUBLISHED',
-            },
-          },
-          session,
-        );
-
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.revision.published',
-            targetResource: 'handover_revision',
-            targetResourceId: revisionId.toHexString(),
-            metadata: {
-              handoverId: handover._id.toHexString(),
-              revisionNumber: nextRevisionNumber,
-              carriedAcceptanceCount: carriedAcceptances.length,
-            },
-          },
-          {
-            eventName: 'handover.revision.published',
-            aggregateType: 'handover',
-            aggregateId: handover._id.toHexString(),
-            payload: {
-              revisionId: revisionId.toHexString(),
-              revisionNumber: nextRevisionNumber,
-            },
-          },
-          session,
-        );
-
-        return nextVer;
+        return { version, revisionId };
       },
-    );
-
-    return {
-      body: this.toReceiptDto({
-        operationId: idempotencyKey,
-        handover,
-        versionOverride: nextVersion,
-        revisionIdOverride: revisionId,
-        replayed: false,
-      }),
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   async acceptHandoverPackage(
@@ -2999,123 +3607,122 @@ export class HandoverWorkflowService {
     }
 
     const revisionId = handover.publishedRevisionId;
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            organizationId: handover.organizationId,
-            projectId: handover.projectId,
-            status: 'OPEN',
-            version: expectedVersion,
-            successorUserId: actor.userId,
-          },
-          { $set: { version: nextVer } },
-          { session },
-        );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message:
-              'Concurrent handover version or recipient update detected.',
-            details: {},
-          });
-        }
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                organizationId: handover.organizationId,
+                projectId: handover.projectId,
+                status: 'OPEN',
+                version: expectedVersion,
+                successorUserId: actor.userId,
+              },
+              { $set: { version: nextVer } },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message:
+                  'Concurrent handover version or recipient update detected.',
+                details: {},
+              });
+            }
 
-        const seq = await this.repository.nextSequence(
-          'handover_acceptances',
-          {
-            organizationId: handover.organizationId,
-            projectId: handover.projectId,
-            handoverId: handover._id,
-            revisionId,
-            successorUserId: actor.userId,
-            assignmentVersion: handover.assignmentVersion,
-          },
-          session,
-        );
+            const seq = await this.repository.nextSequence(
+              'handover_acceptances',
+              {
+                organizationId: handover.organizationId,
+                projectId: handover.projectId,
+                handoverId: handover._id,
+                revisionId,
+                successorUserId: actor.userId,
+                assignmentVersion: handover.assignmentVersion,
+              },
+              session,
+            );
 
-        await this.repository.acceptances.create(
-          [
-            {
-              _id: new Types.ObjectId(),
-              schemaVersion: 2,
-              organizationId: handover.organizationId,
-              projectId: handover.projectId,
-              handoverId: handover._id,
-              revisionId,
-              successorUserId: actor.userId,
-              assignmentVersion: handover.assignmentVersion,
-              kind: 'PACKAGE',
-              decision: 'ACCEPTED',
-              note: '',
-              commandId: new Types.ObjectId(),
-              sequence: seq,
-              occurredAt: new Date(),
-            },
-          ],
-          { session },
-        );
+            await this.repository.acceptances.create(
+              [
+                {
+                  _id: new Types.ObjectId(),
+                  schemaVersion: 2,
+                  organizationId: handover.organizationId,
+                  projectId: handover.projectId,
+                  handoverId: handover._id,
+                  revisionId,
+                  successorUserId: actor.userId,
+                  assignmentVersion: handover.assignmentVersion,
+                  kind: 'PACKAGE',
+                  decision: 'ACCEPTED',
+                  note: '',
+                  commandId: new Types.ObjectId(),
+                  sequence: seq,
+                  occurredAt: new Date(),
+                },
+              ],
+              { session },
+            );
 
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              revisionId,
-              outcome: 'PACKAGE_ACCEPTED',
-            },
-          },
-          session,
-        );
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  revisionId,
+                  outcome: 'PACKAGE_ACCEPTED',
+                },
+              },
+              session,
+            );
 
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.package.accepted',
-            targetResource: 'handover',
-            targetResourceId: handover._id.toHexString(),
-            metadata: {
-              revisionId: revisionId.toHexString(),
-              assignmentVersion: handover.assignmentVersion,
-            },
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.package.accepted',
+                targetResource: 'handover',
+                targetResourceId: handover._id.toHexString(),
+                metadata: {
+                  revisionId: revisionId.toHexString(),
+                  assignmentVersion: handover.assignmentVersion,
+                },
+              },
+              {
+                eventName: 'handover.package.accepted',
+                aggregateType: 'handover',
+                aggregateId: handover._id.toHexString(),
+                payload: {
+                  revisionId: revisionId.toHexString(),
+                  assignmentVersion: handover.assignmentVersion,
+                },
+              },
+              session,
+            );
+            return nextVer;
           },
-          {
-            eventName: 'handover.package.accepted',
-            aggregateType: 'handover',
-            aggregateId: handover._id.toHexString(),
-            payload: {
-              revisionId: revisionId.toHexString(),
-              assignmentVersion: handover.assignmentVersion,
-            },
-          },
-          session,
         );
-        return nextVer;
+        return { version, revisionId };
       },
-    );
-
-    return {
-      body: this.toReceiptDto({
-        operationId: idempotencyKey,
-        handover,
-        versionOverride: nextVersion,
-        revisionIdOverride: revisionId,
-        replayed: false,
-      }),
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   async acknowledgeHandoverItem(
@@ -3276,120 +3883,212 @@ export class HandoverWorkflowService {
       }
     }
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            ...scope,
-            status: 'OPEN',
-            version: expectedVersion,
-            successorUserId: actor.userId,
-            assignmentVersion: dto.assignmentVersion,
-          },
-          { $set: { version: nextVer } },
-          { session },
+    let clarificationOwnerId: string | undefined;
+    if (dto.decision === 'NEEDS_CLARIFICATION') {
+      for (const userId of new Set([
+        handover.departingUserId,
+        handover.assignedLeaderId,
+      ])) {
+        const member = await this.iamScope.resolveActiveProjectMemberScope(
+          actor.organizationId,
+          actor.projectId,
+          userId,
         );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message:
-              'Concurrent handover version or assignment epoch update detected.',
-            details: {},
-          });
+        if (!member.isProjectMember) continue;
+
+        const evaluations = await this.sourcesService.evaluateSourceRefsMap(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            userId,
+            ...member,
+          },
+          deps,
+        );
+        if (
+          deps.every((dep) => {
+            const evaluation = evaluations.get(sourceRefKey(dep));
+            return evaluation?.eligible && evaluation.readable;
+          })
+        ) {
+          clarificationOwnerId = userId;
+          break;
         }
+      }
 
-        const seq = await this.repository.nextSequence(
-          'handover_acceptances',
-          {
-            ...scope,
-            handoverId: handover._id,
-            revisionId: revision._id,
-            successorUserId: actor.userId,
-            assignmentVersion: handover.assignmentVersion,
-            itemId: targetItem.itemId,
+      if (!clarificationOwnerId) {
+        throw new ConflictException({
+          code: 'CLARIFICATION_OWNER_UNAVAILABLE',
+          message:
+            'No assigned participant can read the sources needed to answer. Ask the project leader to review source access.',
+          details: {},
+        });
+      }
+    }
+
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                ...scope,
+                status: 'OPEN',
+                version: expectedVersion,
+                successorUserId: actor.userId,
+                assignmentVersion: dto.assignmentVersion,
+              },
+              { $set: { version: nextVer } },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message:
+                  'Concurrent handover version or assignment epoch update detected.',
+                details: {},
+              });
+            }
+
+            if (clarificationOwnerId) {
+              const existingFollow = await this.repository.followUps
+                .findOne({
+                  schemaVersion: 2,
+                  ...scope,
+                  handoverId: handover._id,
+                  revisionId: revision._id,
+                  itemId: targetItem.itemId,
+                })
+                .session(session)
+                .lean<StoredFollowUpDoc>()
+                .exec();
+              if (existingFollow) {
+                throw new ConflictException({
+                  code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
+                  message:
+                    'This item already has a follow-up. Review it with the project leader before requesting clarification.',
+                  details: { itemId: cleanItemId },
+                });
+              }
+
+              const now = Date.now();
+              const dueAt =
+                handover.targetCompletionDate.getTime() > now
+                  ? handover.targetCompletionDate
+                  : new Date(now + 7 * 24 * 60 * 60 * 1000);
+              await this.repository.followUps.create(
+                [
+                  {
+                    _id: new Types.ObjectId(),
+                    schemaVersion: 2,
+                    ...scope,
+                    handoverId: handover._id,
+                    revisionId: revision._id,
+                    itemId: targetItem.itemId,
+                    kind: 'KNOWLEDGE_GAP',
+                    isRequired: true,
+                    ownerUserId: clarificationOwnerId,
+                    reason: dto.note,
+                    dueAt,
+                    status: 'OPEN',
+                    version: 1,
+                    createdBy: actor.userId,
+                    resolvedAt: null,
+                  },
+                ],
+                { session },
+              );
+            }
+
+            const seq = await this.repository.nextSequence(
+              'handover_acceptances',
+              {
+                ...scope,
+                handoverId: handover._id,
+                revisionId: revision._id,
+                successorUserId: actor.userId,
+                assignmentVersion: handover.assignmentVersion,
+                itemId: targetItem.itemId,
+              },
+              session,
+            );
+
+            await this.repository.acceptances.create(
+              [
+                {
+                  _id: new Types.ObjectId(),
+                  schemaVersion: 2,
+                  organizationId: handover.organizationId,
+                  projectId: handover.projectId,
+                  handoverId: handover._id,
+                  revisionId: revision._id,
+                  successorUserId: actor.userId,
+                  assignmentVersion: handover.assignmentVersion,
+                  kind: 'ITEM',
+                  itemId: targetItem.itemId,
+                  contentVersion: targetItem.contentVersion,
+                  dependencyFingerprint: targetItem.dependencyFingerprint,
+                  decision: dto.decision,
+                  note: dto.note,
+                  commandId: new Types.ObjectId(),
+                  sequence: seq,
+                  occurredAt: new Date(),
+                },
+              ],
+              { session },
+            );
+
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  revisionId: revision._id,
+                  outcome: dto.decision,
+                },
+              },
+              session,
+            );
+
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.item.acknowledged',
+                targetResource: 'handover_item',
+                targetResourceId: cleanItemId,
+                metadata: {
+                  handoverId: handover._id.toHexString(),
+                  revisionId: revision._id.toHexString(),
+                  decision: dto.decision,
+                },
+              },
+              null,
+              session,
+            );
+
+            return nextVer;
           },
-          session,
         );
-
-        await this.repository.acceptances.create(
-          [
-            {
-              _id: new Types.ObjectId(),
-              schemaVersion: 2,
-              organizationId: handover.organizationId,
-              projectId: handover.projectId,
-              handoverId: handover._id,
-              revisionId: revision._id,
-              successorUserId: actor.userId,
-              assignmentVersion: handover.assignmentVersion,
-              kind: 'ITEM',
-              itemId: targetItem.itemId,
-              contentVersion: targetItem.contentVersion,
-              dependencyFingerprint: targetItem.dependencyFingerprint,
-              decision: dto.decision,
-              note: dto.note,
-              commandId: new Types.ObjectId(),
-              sequence: seq,
-              occurredAt: new Date(),
-            },
-          ],
-          { session },
-        );
-
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              revisionId: revision._id,
-              outcome: dto.decision,
-            },
-          },
-          session,
-        );
-
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.item.acknowledged',
-            targetResource: 'handover_item',
-            targetResourceId: cleanItemId,
-            metadata: {
-              handoverId: handover._id.toHexString(),
-              revisionId: revision._id.toHexString(),
-              decision: dto.decision,
-            },
-          },
-          null,
-          session,
-        );
-
-        return nextVer;
+        return { version, revisionId: revision._id };
       },
-    );
-
-    return {
-      body: this.toReceiptDto({
-        operationId: idempotencyKey,
-        handover,
-        versionOverride: nextVersion,
-        revisionIdOverride: revision._id,
-        replayed: false,
-      }),
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   private async toEvidenceReceiptDto(
@@ -3725,8 +4424,10 @@ export class HandoverWorkflowService {
       }
     }
 
-    const { createdEvidence, nextVersion } =
-      await this.repository.withTransaction(async (session) => {
+    let createdEvidence: StoredEvidenceDoc;
+    let nextVersion: number;
+    try {
+      const txRes = await this.repository.withTransaction(async (session) => {
         const nextVer = expectedVersion + 1;
         const upd = await this.repository.handovers.updateOne(
           {
@@ -3829,6 +4530,38 @@ export class HandoverWorkflowService {
           nextVersion: nextVer,
         };
       });
+      createdEvidence = txRes.createdEvidence;
+      nextVersion = txRes.nextVersion;
+    } catch (err: unknown) {
+      if (isConcurrentIdempotencyRaceError(err)) {
+        const racedOp = await this.findCommittedReplayOperation({
+          organizationId: actor.organizationId,
+          projectId: actor.projectId,
+          actorUserId: actor.userId,
+          namespace,
+          key: idempotencyKey,
+          fingerprint,
+        });
+        if (racedOp?.receipt?.resourceId) {
+          const existingEv = await this.repository.evidences
+            .findOne({
+              _id: racedOp.receipt.resourceId,
+              ...scope,
+            })
+            .lean<StoredEvidenceDoc>()
+            .exec();
+          if (existingEv) {
+            const ver = racedOp.receipt.resourceVersion ?? handover.version;
+            return {
+              body: await this.toEvidenceReceiptDto(existingEv),
+              etag: formatHandoverEtag(handover._id.toHexString(), ver),
+              replayed: true,
+            };
+          }
+        }
+      }
+      throw err;
+    }
 
     return {
       body: await this.toEvidenceReceiptDto(createdEvidence),
@@ -4023,117 +4756,116 @@ export class HandoverWorkflowService {
 
     const dbDecision = dto.outcome === 'ACCEPTED' ? 'APPROVED' : 'REJECTED';
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            ...scope,
-            status: 'OPEN',
-            version: expectedVersion,
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                ...scope,
+                status: 'OPEN',
+                version: expectedVersion,
+              },
+              { $set: { version: nextVer } },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message: 'Concurrent handover version update detected.',
+                details: {},
+              });
+            }
+
+            const seq = await this.repository.nextSequence(
+              'handover_evidence_reviews',
+              {
+                ...scope,
+                handoverId: handover._id,
+                revisionId: revision._id,
+                successorUserId: handover.successorUserId!,
+                assignmentVersion: handover.assignmentVersion,
+                itemId: targetItem.itemId,
+              },
+              session,
+            );
+
+            await this.repository.evidenceReviews.create(
+              [
+                {
+                  _id: new Types.ObjectId(),
+                  schemaVersion: 2,
+                  organizationId: handover.organizationId,
+                  projectId: handover.projectId,
+                  handoverId: handover._id,
+                  revisionId: revision._id,
+                  successorUserId: handover.successorUserId!,
+                  assignmentVersion: handover.assignmentVersion,
+                  itemId: targetItem.itemId,
+                  contentVersion: targetItem.contentVersion,
+                  dependencyFingerprint: targetItem.dependencyFingerprint,
+                  evidenceId: evidenceDoc._id,
+                  reviewerUserId: actor.userId,
+                  decision: dbDecision,
+                  note: dto.note.trim(),
+                  commandId: new Types.ObjectId(),
+                  sequence: seq,
+                  reviewedAt: new Date(),
+                },
+              ],
+              { session },
+            );
+
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  revisionId: revision._id,
+                  outcome: dto.outcome,
+                },
+              },
+              session,
+            );
+
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.evidence.reviewed',
+                targetResource: 'handover_evidence',
+                targetResourceId: cleanEvidenceId,
+                metadata: {
+                  handoverId: handover._id.toHexString(),
+                  outcome: dto.outcome,
+                },
+              },
+              null,
+              session,
+            );
+
+            return nextVer;
           },
-          { $set: { version: nextVer } },
-          { session },
         );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message: 'Concurrent handover version update detected.',
-            details: {},
-          });
-        }
-
-        const seq = await this.repository.nextSequence(
-          'handover_evidence_reviews',
-          {
-            ...scope,
-            handoverId: handover._id,
-            revisionId: revision._id,
-            successorUserId: handover.successorUserId!,
-            assignmentVersion: handover.assignmentVersion,
-            itemId: targetItem.itemId,
-          },
-          session,
-        );
-
-        await this.repository.evidenceReviews.create(
-          [
-            {
-              _id: new Types.ObjectId(),
-              schemaVersion: 2,
-              organizationId: handover.organizationId,
-              projectId: handover.projectId,
-              handoverId: handover._id,
-              revisionId: revision._id,
-              successorUserId: handover.successorUserId!,
-              assignmentVersion: handover.assignmentVersion,
-              itemId: targetItem.itemId,
-              contentVersion: targetItem.contentVersion,
-              dependencyFingerprint: targetItem.dependencyFingerprint,
-              evidenceId: evidenceDoc._id,
-              reviewerUserId: actor.userId,
-              decision: dbDecision,
-              note: dto.note.trim(),
-              commandId: new Types.ObjectId(),
-              sequence: seq,
-              reviewedAt: new Date(),
-            },
-          ],
-          { session },
-        );
-
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              revisionId: revision._id,
-              outcome: dto.outcome,
-            },
-          },
-          session,
-        );
-
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.evidence.reviewed',
-            targetResource: 'handover_evidence',
-            targetResourceId: cleanEvidenceId,
-            metadata: {
-              handoverId: handover._id.toHexString(),
-              outcome: dto.outcome,
-            },
-          },
-          null,
-          session,
-        );
-
-        return nextVer;
+        return { version, revisionId: revision._id };
       },
-    );
-
-    return {
-      body: this.toReceiptDto({
-        operationId: idempotencyKey,
-        handover,
-        versionOverride: nextVersion,
-        revisionIdOverride: revision._id,
-        replayed: false,
-      }),
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   async acceptOptionalHandoverGap(
@@ -4284,8 +5016,9 @@ export class HandoverWorkflowService {
       'FOLLOW_UP_OWNER_NOT_ELIGIBLE',
     );
 
-    const savedFollowUp = await this.repository.withTransaction(
-      async (session) => {
+    let savedFollowUp: StoredFollowUpDoc;
+    try {
+      savedFollowUp = await this.repository.withTransaction(async (session) => {
         const nextVer = expectedVersion + 1;
         const upd = await this.repository.handovers.updateOne(
           {
@@ -4317,6 +5050,15 @@ export class HandoverWorkflowService {
           .lean<StoredFollowUpDoc>()
           .exec();
 
+        if (existingFollow?.isRequired) {
+          throw new ConflictException({
+            code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
+            message:
+              'This item has a knowledge follow-up. Review it before applying an optional gap exception.',
+            details: { itemId: cleanItemId },
+          });
+        }
+
         let followDoc: StoredFollowUpDoc;
         if (existingFollow) {
           const updated = await this.repository.followUps
@@ -4324,6 +5066,7 @@ export class HandoverWorkflowService {
               { _id: existingFollow._id, ...scope },
               {
                 $set: {
+                  isRequired: false,
                   ownerUserId: dto.ownerUserId,
                   reason: dto.reason.trim(),
                   dueAt: new Date(dto.dueAt),
@@ -4409,8 +5152,40 @@ export class HandoverWorkflowService {
         );
 
         return followDoc;
-      },
-    );
+      });
+    } catch (err: unknown) {
+      if (isConcurrentIdempotencyRaceError(err)) {
+        const racedOp = await this.findCommittedReplayOperation({
+          organizationId: actor.organizationId,
+          projectId: actor.projectId,
+          actorUserId: actor.userId,
+          namespace,
+          key: idempotencyKey,
+          fingerprint,
+        });
+        if (racedOp?.receipt?.followUpId) {
+          const existingFollowUp = await this.repository.followUps
+            .findOne({
+              _id: racedOp.receipt.followUpId,
+              ...scope,
+              schemaVersion: 2,
+            })
+            .lean<StoredFollowUpDoc>()
+            .exec();
+          if (existingFollowUp) {
+            return {
+              body: await this.toFollowUpDto(existingFollowUp, actor),
+              etag: formatFollowUpEtag(
+                existingFollowUp._id.toHexString(),
+                existingFollowUp.version,
+              ),
+              replayed: true,
+            };
+          }
+        }
+      }
+      throw err;
+    }
 
     return {
       body: await this.toFollowUpDto(savedFollowUp, actor),
@@ -4648,81 +5423,109 @@ export class HandoverWorkflowService {
       }
     }
 
-    const updatedFollowUp = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedFollowUpVersion + 1;
-        const now = new Date();
-        const upd = await this.repository.followUps
-          .findOneAndUpdate(
+    let updatedFollowUp: StoredFollowUpDoc;
+    try {
+      updatedFollowUp = await this.repository.withTransaction(
+        async (session) => {
+          const nextVer = expectedFollowUpVersion + 1;
+          const now = new Date();
+          const upd = await this.repository.followUps
+            .findOneAndUpdate(
+              {
+                _id: followUp._id,
+                ...scope,
+                status: 'OPEN',
+                version: expectedFollowUpVersion,
+              },
+              {
+                $set: {
+                  status: 'RESOLVED',
+                  resolvedAt: now,
+                  resolvedBy: actor.userId,
+                  resolutionNote: dto.resolutionNote.trim(),
+                  version: nextVer,
+                },
+              },
+              { new: true, session },
+            )
+            .lean<StoredFollowUpDoc>()
+            .exec();
+
+          if (!upd) {
+            throw new ConflictException({
+              code: 'VERSION_CONFLICT',
+              message: 'Concurrent follow-up update detected.',
+              details: {},
+            });
+          }
+
+          await this.repository.createOrClaimCommandOperation(
             {
-              _id: followUp._id,
-              ...scope,
-              status: 'OPEN',
-              version: expectedFollowUpVersion,
+              organizationId: actor.organizationId,
+              projectId: actor.projectId,
+              handoverId: handover._id,
+              actorUserId: actor.userId,
+              namespace,
+              key: idempotencyKey,
+              fingerprint,
+              expectedVersion: expectedFollowUpVersion,
+              receipt: {
+                resourceId: followUp._id,
+                resourceVersion: nextVer,
+                followUpId: followUp._id,
+                outcome: 'FOLLOW_UP_RESOLVED',
+              },
             },
+            session,
+          );
+
+          await this.repository.appendAuditAndOutbox(
             {
-              $set: {
-                status: 'RESOLVED',
-                resolvedAt: now,
-                resolvedBy: actor.userId,
-                resolutionNote: dto.resolutionNote.trim(),
+              organizationId: actor.organizationId,
+              projectId: actor.projectId,
+              actorUserId: actor.userId,
+              action: 'handover.followup.resolved',
+              targetResource: 'handover_followup',
+              targetResourceId: followUp._id.toHexString(),
+              metadata: {
+                handoverId: handover._id.toHexString(),
+                parentStatus: handover.status,
                 version: nextVer,
               },
             },
-            { new: true, session },
-          )
-          .lean<StoredFollowUpDoc>()
-          .exec();
+            null,
+            session,
+          );
 
-        if (!upd) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message: 'Concurrent follow-up update detected.',
-            details: {},
-          });
+          return upd;
+        },
+      );
+    } catch (err: unknown) {
+      if (isConcurrentIdempotencyRaceError(err)) {
+        const racedOp = await this.findCommittedReplayOperation({
+          organizationId: actor.organizationId,
+          projectId: actor.projectId,
+          actorUserId: actor.userId,
+          namespace,
+          key: idempotencyKey,
+          fingerprint,
+        });
+        if (racedOp) {
+          const freshFollowUp = await this.repository.followUps
+            .findOne({ _id: followUp._id, ...scope, schemaVersion: 2 })
+            .lean<StoredFollowUpDoc>()
+            .exec();
+          const target = freshFollowUp ?? followUp;
+          const ver = racedOp.receipt?.resourceVersion ?? target.version;
+          return {
+            body: await this.toFollowUpDto({ ...target, version: ver }, actor),
+            etag: formatFollowUpEtag(target._id.toHexString(), ver),
+            replayed: true,
+          };
         }
-
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion: expectedFollowUpVersion,
-            receipt: {
-              resourceId: followUp._id,
-              resourceVersion: nextVer,
-              followUpId: followUp._id,
-              outcome: 'FOLLOW_UP_RESOLVED',
-            },
-          },
-          session,
-        );
-
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.followup.resolved',
-            targetResource: 'handover_followup',
-            targetResourceId: followUp._id.toHexString(),
-            metadata: {
-              handoverId: handover._id.toHexString(),
-              parentStatus: handover.status,
-              version: nextVer,
-            },
-          },
-          null,
-          session,
-        );
-
-        return upd;
-      },
-    );
+      }
+      throw err;
+    }
 
     return {
       body: await this.toFollowUpDto(updatedFollowUp, actor),
@@ -4994,98 +5797,98 @@ export class HandoverWorkflowService {
       });
     }
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const now = new Date();
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            ...scope,
-            status: 'OPEN',
-            version: expectedVersion,
-            publishedRevisionId: revision._id,
-            assignmentVersion: dto.assignmentVersion,
-          },
-          {
-            $set: {
-              status: 'COMPLETED',
-              completedAt: now,
-              completedBy: actor.userId,
-              completionReviewNote: dto.reviewNote.trim(),
-              version: nextVer,
-            },
-          },
-          { session },
-        );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message: 'Concurrent handover version or status update detected.',
-            details: {},
-          });
-        }
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      statusOverride: 'COMPLETED',
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const now = new Date();
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                ...scope,
+                status: 'OPEN',
+                version: expectedVersion,
+                publishedRevisionId: revision._id,
+                assignmentVersion: dto.assignmentVersion,
+              },
+              {
+                $set: {
+                  status: 'COMPLETED',
+                  completedAt: now,
+                  completedBy: actor.userId,
+                  completionReviewNote: dto.reviewNote.trim(),
+                  version: nextVer,
+                },
+              },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message:
+                  'Concurrent handover version or status update detected.',
+                details: {},
+              });
+            }
 
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              revisionId: revision._id,
-              outcome: 'COMPLETED',
-            },
-          },
-          session,
-        );
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  revisionId: revision._id,
+                  outcome: 'COMPLETED',
+                },
+              },
+              session,
+            );
 
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.completed',
-            targetResource: 'handover',
-            targetResourceId: handover._id.toHexString(),
-            metadata: {
-              revisionId: revision._id.toHexString(),
-              assignmentVersion: handover.assignmentVersion,
-            },
-          },
-          {
-            eventName: 'handover.completed',
-            aggregateType: 'handover',
-            aggregateId: handover._id.toHexString(),
-            payload: {
-              revisionId: revision._id.toHexString(),
-              version: nextVer,
-            },
-          },
-          session,
-        );
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.completed',
+                targetResource: 'handover',
+                targetResourceId: handover._id.toHexString(),
+                metadata: {
+                  revisionId: revision._id.toHexString(),
+                  assignmentVersion: handover.assignmentVersion,
+                },
+              },
+              {
+                eventName: 'handover.completed',
+                aggregateType: 'handover',
+                aggregateId: handover._id.toHexString(),
+                payload: {
+                  revisionId: revision._id.toHexString(),
+                  version: nextVer,
+                },
+              },
+              session,
+            );
 
-        return nextVer;
+            return nextVer;
+          },
+        );
+        return { version, revisionId: revision._id, status: 'COMPLETED' };
       },
-    );
-
-    return {
-      body: {
-        operationId: idempotencyKey,
-        handoverId: handover._id.toHexString(),
-        version: nextVersion,
-        status: 'COMPLETED',
-        revisionId: revision._id.toHexString(),
-        replayed: false,
-      },
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   async cancelHandover(
@@ -5163,107 +5966,105 @@ export class HandoverWorkflowService {
       projectId: handover.projectId,
     };
 
-    const nextVersion = await this.repository.withTransaction(
-      async (session) => {
-        const nextVer = expectedVersion + 1;
-        const now = new Date();
-        // Cancel preserves all history, sources, revisions, and committed Task assignments (Scenario A14)
-        const upd = await this.repository.handovers.updateOne(
-          {
-            _id: handover._id,
-            ...scope,
-            status: 'OPEN',
-            version: expectedVersion,
-          },
-          {
-            $set: {
-              status: 'CANCELLED',
-              cancelledAt: now,
-              cancelledBy: actor.userId,
-              cancellationReason: dto.reason.trim(),
-              version: nextVer,
-            },
-          },
-          { session },
-        );
-        if (upd.matchedCount !== 1) {
-          throw new ConflictException({
-            code: 'VERSION_CONFLICT',
-            message: 'Concurrent handover version or status update detected.',
-            details: {},
-          });
-        }
+    return this.runWithHandoverReceiptReplay({
+      actor,
+      handover,
+      namespace,
+      key: idempotencyKey,
+      fingerprint,
+      statusOverride: 'CANCELLED',
+      execute: async () => {
+        const version = await this.repository.withTransaction(
+          async (session) => {
+            const nextVer = expectedVersion + 1;
+            const now = new Date();
+            // Cancel preserves all history, sources, revisions, and committed Task assignments (Scenario A14)
+            const upd = await this.repository.handovers.updateOne(
+              {
+                _id: handover._id,
+                ...scope,
+                status: 'OPEN',
+                version: expectedVersion,
+              },
+              {
+                $set: {
+                  status: 'CANCELLED',
+                  cancelledAt: now,
+                  cancelledBy: actor.userId,
+                  cancellationReason: dto.reason.trim(),
+                  version: nextVer,
+                },
+              },
+              { session },
+            );
+            if (upd.matchedCount !== 1) {
+              throw new ConflictException({
+                code: 'VERSION_CONFLICT',
+                message:
+                  'Concurrent handover version or status update detected.',
+                details: {},
+              });
+            }
 
-        await this.repository.jobs.updateMany(
-          { handoverId: handover._id, ...scope, state: 'PENDING' },
-          {
-            $set: {
-              state: 'CANCELLED',
-              safeErrorCode: 'HANDOVER_CANCELLED',
-              finishedAt: now,
-            },
-          },
-          { session },
-        );
+            await this.repository.jobs.updateMany(
+              { handoverId: handover._id, ...scope, state: 'PENDING' },
+              {
+                $set: {
+                  state: 'CANCELLED',
+                  safeErrorCode: 'HANDOVER_CANCELLED',
+                  finishedAt: now,
+                },
+              },
+              { session },
+            );
 
-        await this.repository.createOrClaimCommandOperation(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            handoverId: handover._id,
-            actorUserId: actor.userId,
-            namespace,
-            key: idempotencyKey,
-            fingerprint,
-            expectedVersion,
-            receipt: {
-              resourceId: handover._id,
-              resourceVersion: nextVer,
-              ...(handover.publishedRevisionId
-                ? { revisionId: handover.publishedRevisionId }
-                : {}),
-              outcome: 'CANCELLED',
-            },
-          },
-          session,
-        );
+            await this.repository.createOrClaimCommandOperation(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                handoverId: handover._id,
+                actorUserId: actor.userId,
+                namespace,
+                key: idempotencyKey,
+                fingerprint,
+                expectedVersion,
+                receipt: {
+                  resourceId: handover._id,
+                  resourceVersion: nextVer,
+                  ...(handover.publishedRevisionId
+                    ? { revisionId: handover.publishedRevisionId }
+                    : {}),
+                  outcome: 'CANCELLED',
+                },
+              },
+              session,
+            );
 
-        await this.repository.appendAuditAndOutbox(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            actorUserId: actor.userId,
-            action: 'handover.cancelled',
-            targetResource: 'handover',
-            targetResourceId: handover._id.toHexString(),
-            metadata: { version: nextVer },
-          },
-          {
-            eventName: 'handover.cancelled',
-            aggregateType: 'handover',
-            aggregateId: handover._id.toHexString(),
-            payload: { version: nextVer },
-          },
-          session,
-        );
+            await this.repository.appendAuditAndOutbox(
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                actorUserId: actor.userId,
+                action: 'handover.cancelled',
+                targetResource: 'handover',
+                targetResourceId: handover._id.toHexString(),
+                metadata: { version: nextVer },
+              },
+              {
+                eventName: 'handover.cancelled',
+                aggregateType: 'handover',
+                aggregateId: handover._id.toHexString(),
+                payload: { version: nextVer },
+              },
+              session,
+            );
 
-        return nextVer;
+            return nextVer;
+          },
+        );
+        return { version, status: 'CANCELLED' };
       },
-    );
-
-    return {
-      body: {
-        operationId: idempotencyKey,
-        handoverId: handover._id.toHexString(),
-        version: nextVersion,
-        status: 'CANCELLED',
-        revisionId: handover.publishedRevisionId
-          ? handover.publishedRevisionId.toHexString()
-          : null,
-        replayed: false,
-      },
-      etag: formatHandoverEtag(handover._id.toHexString(), nextVersion),
-    };
+    });
   }
 
   // --- AI & Job Delegations ---
@@ -5732,10 +6533,10 @@ export class HandoverWorkflowService {
         fingerprint,
       ) === 'REPLAY_COMMITTED'
     ) {
-      const detail = await this.getHandover(
-        projectId,
-        cleanHandoverId,
-        headers,
+      const detail = await this.buildHandoverDetailForActor(
+        actor,
+        handover,
+        existingOp?.receipt?.resourceVersion,
       );
       return {
         ...detail,
@@ -5767,14 +6568,26 @@ export class HandoverWorkflowService {
     const selectedTasks: StoredHandoverTaskRef[] = [];
     const taskDescriptions: string[] = [];
     if (dto.taskIds !== undefined) {
+      const inspectedMap =
+        dto.taskIds.length > 0 &&
+        typeof this.taskAssignmentService?.inspectTasksCurrentState ===
+          'function'
+          ? await this.taskAssignmentService.inspectTasksCurrentState(
+              actor.organizationId,
+              actor.projectId,
+              dto.taskIds,
+            )
+          : null;
       for (const taskId of dto.taskIds) {
-        const taskInfo =
-          await this.taskAssignmentService.verifyProjectTaskExists(
-            actor.organizationId,
-            actor.projectId,
-            taskId,
-          );
+        const taskInfo = inspectedMap
+          ? inspectedMap.get(taskId.toLowerCase())
+          : await this.taskAssignmentService.verifyProjectTaskExists(
+              actor.organizationId,
+              actor.projectId,
+              taskId,
+            );
         if (
+          !taskInfo ||
           !taskInfo.exists ||
           taskInfo.version === null ||
           taskInfo.assigneeId?.toLowerCase() !==
@@ -5794,8 +6607,18 @@ export class HandoverWorkflowService {
           expectedVersion: taskInfo.version,
           expectedAssigneeId: taskInfo.assigneeId,
         });
+        const keyLabel =
+          'key' in taskInfo && typeof taskInfo.key === 'string' && taskInfo.key
+            ? taskInfo.key
+            : taskId.slice(-6).toUpperCase();
+        const titleLabel =
+          'title' in taskInfo &&
+          typeof taskInfo.title === 'string' &&
+          taskInfo.title.trim()
+            ? ` ${taskInfo.title.trim()}`
+            : '';
         taskDescriptions.push(
-          `- Task ${taskId.slice(-6).toUpperCase()} (${taskInfo.status})`,
+          `- **[${keyLabel}]**${titleLabel} (\`${taskInfo.status}\`)`,
         );
       }
     } else if (
@@ -5841,14 +6664,28 @@ export class HandoverWorkflowService {
       for (const src of dto.selectedSources) {
         const verNum = parseSourceVersionNumber(src.version);
         const ev = map.get(sourceRefKey(src));
-        if (verNum && ev && ev.eligible && ev.readable && ev.isCurrent) {
-          const ref: SourceRefDto = {
-            kind: src.kind,
-            id: src.id.toLowerCase(),
-            version: String(verNum),
-          };
-          normalizedSelectedSources.push(ref);
+        if (!verNum || !ev || !ev.eligible || !ev.readable) {
+          throw new UnprocessableEntityException({
+            code: 'SOURCE_NOT_ELIGIBLE',
+            message:
+              'One or more selected sources are ineligible or inaccessible.',
+            details: { sourceKind: src.kind, sourceId: src.id },
+          });
         }
+        if (!ev.isCurrent) {
+          throw new UnprocessableEntityException({
+            code: 'SOURCE_VERSION_NOT_CURRENT',
+            message:
+              'Refresh the preview and select the current version of each source.',
+            details: { sourceKind: src.kind, sourceId: src.id },
+          });
+        }
+        const ref: SourceRefDto = {
+          kind: src.kind,
+          id: src.id.toLowerCase(),
+          version: String(verNum),
+        };
+        normalizedSelectedSources.push(ref);
       }
     } else if (
       typeof this.sourcesService.discoverDepartingMemberFullScope === 'function'
@@ -5881,8 +6718,13 @@ export class HandoverWorkflowService {
         )
       : { isProjectMember: false, isProjectLeader: false };
 
-    const successorSourceMap =
-      handover.successorUserId && successorScope.isProjectMember
+    // When a successor B is assigned, embed only sources B can currently read.
+    // When no successor is assigned yet (null), evaluate with a least-privilege
+    // standard active project member viewer so project-wide readable sources
+    // (approved docs, confirmed notes, project-level KOs) are still bundled
+    // without ever leaking leader-only reports or RESTRICTED/TEAM KOs.
+    const bundleRecipientSourceMap = handover.successorUserId
+      ? successorScope.isProjectMember
         ? await this.sourcesService.evaluateSourceRefsMap(
             {
               ...viewer,
@@ -5891,13 +6733,23 @@ export class HandoverWorkflowService {
             },
             normalizedSelectedSources,
           )
-        : new Map<string, EvaluatedHandoverSource>();
+        : new Map<string, EvaluatedHandoverSource>()
+      : await this.sourcesService.evaluateSourceRefsMap(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            userId: '000000000000000000000000',
+            isProjectMember: true,
+            isProjectLeader: false,
+          },
+          normalizedSelectedSources,
+        );
     const itemSources: SourceRefDto[] = [];
     const itemCitations: CitationDto[] = [];
     const sourceLines: string[] = [];
 
     for (const ref of normalizedSelectedSources) {
-      const source = successorSourceMap.get(sourceRefKey(ref));
+      const source = bundleRecipientSourceMap.get(sourceRefKey(ref));
       const excerpt = source?.excerpts[0];
       if (
         !source?.eligible ||
@@ -6002,106 +6854,136 @@ export class HandoverWorkflowService {
 
     this.repository.assertRevisionSnapshotWithinLimit(revisionDocToInsert);
 
-    await this.repository.withTransaction(async (session) => {
-      const nextVer = expectedVersion + 1;
-      const upd = await this.repository.handovers.updateOne(
-        {
-          _id: handover._id,
-          ...scope,
-          status: 'OPEN',
-          version: expectedVersion,
-        },
-        {
-          $set: {
-            version: nextVer,
-            draftVersion: nextDraftVer,
-            publishedRevisionId: revisionId,
-            selectedSources: normalizedSelectedSources,
-            selectedTasks,
-          },
-        },
-        { session },
-      );
-      if (upd.matchedCount !== 1) {
-        throw new ConflictException({
-          code: 'VERSION_CONFLICT',
-          message: 'Concurrent handover version update detected.',
-          details: {},
-        });
-      }
-
-      await this.repository.draftItems.deleteMany(
-        { handoverId: handover._id, ...scope, schemaVersion: 2 },
-        { session },
-      );
-      await this.repository.draftItems.create(
-        [
+    try {
+      await this.repository.withTransaction(async (session) => {
+        const nextVer = expectedVersion + 1;
+        const upd = await this.repository.handovers.updateOne(
           {
-            ...itemSnapshot,
-            schemaVersion: 2 as const,
-            organizationId: handover.organizationId,
-            projectId: handover.projectId,
-            handoverId: handover._id,
-            updatedBy: actor.userId,
+            _id: handover._id,
+            ...scope,
+            status: 'OPEN',
+            version: expectedVersion,
           },
-        ],
-        { session },
-      );
+          {
+            $set: {
+              version: nextVer,
+              draftVersion: nextDraftVer,
+              publishedRevisionId: revisionId,
+              selectedSources: normalizedSelectedSources,
+              selectedTasks,
+            },
+          },
+          { session },
+        );
+        if (upd.matchedCount !== 1) {
+          throw new ConflictException({
+            code: 'VERSION_CONFLICT',
+            message: 'Concurrent handover version update detected.',
+            details: {},
+          });
+        }
 
-      await this.repository.revisions.create([revisionDocToInsert], {
-        session,
+        await this.repository.draftItems.deleteMany(
+          { handoverId: handover._id, ...scope, schemaVersion: 2 },
+          { session },
+        );
+        await this.repository.draftItems.create(
+          [
+            {
+              ...itemSnapshot,
+              schemaVersion: 2 as const,
+              organizationId: handover.organizationId,
+              projectId: handover.projectId,
+              handoverId: handover._id,
+              updatedBy: actor.userId,
+            },
+          ],
+          { session },
+        );
+
+        await this.repository.revisions.create([revisionDocToInsert], {
+          session,
+        });
+
+        await this.repository.createOrClaimCommandOperation(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            handoverId: handover._id,
+            actorUserId: actor.userId,
+            namespace,
+            key: idempotencyKey,
+            fingerprint,
+            expectedVersion,
+            receipt: {
+              resourceId: handover._id,
+              resourceVersion: nextVer,
+              revisionId,
+              outcome: SAFE_AUTO_BUNDLE,
+            },
+          },
+          session,
+        );
+
+        await this.repository.appendAuditAndOutbox(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            actorUserId: actor.userId,
+            action: 'handover.revision.published',
+            targetResource: 'handover_revision',
+            targetResourceId: revisionId.toHexString(),
+            metadata: {
+              handoverId: handover._id.toHexString(),
+              revisionNumber: nextRevisionNumber,
+              taskCount: selectedTasks.length,
+              sourceCount: normalizedSelectedSources.length,
+              mode: 'auto_bundle',
+            },
+          },
+          {
+            eventName: 'handover.revision.published',
+            aggregateType: 'handover',
+            aggregateId: handover._id.toHexString(),
+            payload: {
+              revisionId: revisionId.toHexString(),
+              revisionNumber: nextRevisionNumber,
+            },
+          },
+          session,
+        );
       });
-
-      await this.repository.createOrClaimCommandOperation(
-        {
+    } catch (err: unknown) {
+      if (isConcurrentIdempotencyRaceError(err)) {
+        const racedOp = await this.findCommittedReplayOperation({
           organizationId: actor.organizationId,
           projectId: actor.projectId,
-          handoverId: handover._id,
           actorUserId: actor.userId,
           namespace,
           key: idempotencyKey,
           fingerprint,
-          expectedVersion,
-          receipt: {
-            resourceId: handover._id,
-            resourceVersion: nextVer,
-            revisionId,
-            outcome: SAFE_AUTO_BUNDLE,
-          },
-        },
-        session,
-      );
+        });
+        if (racedOp) {
+          const freshHandover = await this.loadHandoverOrNotFound(
+            actor,
+            cleanHandoverId,
+          );
+          const detail = await this.buildHandoverDetailForActor(
+            actor,
+            freshHandover,
+            racedOp.receipt?.resourceVersion,
+          );
+          return { ...detail, replayed: true };
+        }
+      }
+      throw err;
+    }
 
-      await this.repository.appendAuditAndOutbox(
-        {
-          organizationId: actor.organizationId,
-          projectId: actor.projectId,
-          actorUserId: actor.userId,
-          action: 'handover.revision.published',
-          targetResource: 'handover_revision',
-          targetResourceId: revisionId.toHexString(),
-          metadata: {
-            handoverId: handover._id.toHexString(),
-            revisionNumber: nextRevisionNumber,
-            taskCount: selectedTasks.length,
-            sourceCount: normalizedSelectedSources.length,
-            mode: 'auto_bundle',
-          },
-        },
-        {
-          eventName: 'handover.revision.published',
-          aggregateType: 'handover',
-          aggregateId: handover._id.toHexString(),
-          payload: {
-            revisionId: revisionId.toHexString(),
-            revisionNumber: nextRevisionNumber,
-          },
-        },
-        session,
-      );
-    });
-
-    return this.getHandover(projectId, cleanHandoverId, headers);
+    const updatedHandover = await this.loadHandoverOrNotFound(
+      actor,
+      cleanHandoverId,
+    );
+    return this.buildHandoverDetailForActor(actor, updatedHandover);
   }
 
   async quickAcceptHandover(
@@ -6158,10 +7040,10 @@ export class HandoverWorkflowService {
         fingerprint,
       ) === 'REPLAY_COMMITTED'
     ) {
-      const detail = await this.getHandover(
-        projectId,
-        cleanHandoverId,
-        headers,
+      const detail = await this.buildHandoverDetailForActor(
+        actor,
+        handover,
+        existingOp?.receipt?.resourceVersion,
       );
       return {
         ...detail,
@@ -6257,61 +7139,29 @@ export class HandoverWorkflowService {
     const noteText =
       dto.note?.trim() || 'Đã tiếp nhận và nắm rõ nội dung bàn giao.';
 
-    await this.repository.withTransaction(async (session) => {
-      const nextVer = expectedVersion + 1;
-      const upd = await this.repository.handovers.updateOne(
-        {
-          _id: handover._id,
-          ...scope,
-          status: 'OPEN',
-          version: expectedVersion,
-          successorUserId: actor.userId,
-        },
-        { $set: { version: nextVer } },
-        { session },
-      );
-      if (upd.matchedCount !== 1) {
-        throw new ConflictException({
-          code: 'VERSION_CONFLICT',
-          message: 'Concurrent handover version update detected.',
-          details: {},
-        });
-      }
+    try {
+      await this.repository.withTransaction(async (session) => {
+        const nextVer = expectedVersion + 1;
+        const upd = await this.repository.handovers.updateOne(
+          {
+            _id: handover._id,
+            ...scope,
+            status: 'OPEN',
+            version: expectedVersion,
+            successorUserId: actor.userId,
+          },
+          { $set: { version: nextVer } },
+          { session },
+        );
+        if (upd.matchedCount !== 1) {
+          throw new ConflictException({
+            code: 'VERSION_CONFLICT',
+            message: 'Concurrent handover version update detected.',
+            details: {},
+          });
+        }
 
-      const seqPkg = await this.repository.nextSequence(
-        'handover_acceptances',
-        {
-          ...scope,
-          handoverId: handover._id,
-          revisionId: revision._id,
-          successorUserId: actor.userId,
-          assignmentVersion: handover.assignmentVersion,
-        },
-        session,
-      );
-
-      const now = new Date();
-      const acceptanceDocs: Array<Record<string, unknown>> = [
-        {
-          _id: new Types.ObjectId(),
-          schemaVersion: 2,
-          organizationId: handover.organizationId,
-          projectId: handover.projectId,
-          handoverId: handover._id,
-          revisionId: revision._id,
-          successorUserId: actor.userId,
-          assignmentVersion: handover.assignmentVersion,
-          kind: 'PACKAGE',
-          decision: 'ACCEPTED',
-          note: noteText,
-          commandId: new Types.ObjectId(),
-          sequence: seqPkg,
-          occurredAt: now,
-        },
-      ];
-
-      for (const item of itemsToAcknowledge) {
-        const seqItem = await this.repository.nextSequence(
+        const seqPkg = await this.repository.nextSequence(
           'handover_acceptances',
           {
             ...scope,
@@ -6319,85 +7169,147 @@ export class HandoverWorkflowService {
             revisionId: revision._id,
             successorUserId: actor.userId,
             assignmentVersion: handover.assignmentVersion,
-            itemId: item.itemId,
           },
           session,
         );
-        acceptanceDocs.push({
-          _id: new Types.ObjectId(),
-          schemaVersion: 2,
-          organizationId: handover.organizationId,
-          projectId: handover.projectId,
-          handoverId: handover._id,
-          revisionId: revision._id,
-          successorUserId: actor.userId,
-          assignmentVersion: handover.assignmentVersion,
-          kind: 'ITEM',
-          itemId: item.itemId,
-          contentVersion: item.contentVersion,
-          dependencyFingerprint: item.dependencyFingerprint,
-          decision: 'UNDERSTOOD',
-          note: noteText,
-          commandId: new Types.ObjectId(),
-          sequence: seqItem,
-          occurredAt: now,
+
+        const now = new Date();
+        const acceptanceDocs: Array<Record<string, unknown>> = [
+          {
+            _id: new Types.ObjectId(),
+            schemaVersion: 2,
+            organizationId: handover.organizationId,
+            projectId: handover.projectId,
+            handoverId: handover._id,
+            revisionId: revision._id,
+            successorUserId: actor.userId,
+            assignmentVersion: handover.assignmentVersion,
+            kind: 'PACKAGE',
+            decision: 'ACCEPTED',
+            note: noteText,
+            commandId: new Types.ObjectId(),
+            sequence: seqPkg,
+            occurredAt: now,
+          },
+        ];
+
+        for (const item of itemsToAcknowledge) {
+          const seqItem = await this.repository.nextSequence(
+            'handover_acceptances',
+            {
+              ...scope,
+              handoverId: handover._id,
+              revisionId: revision._id,
+              successorUserId: actor.userId,
+              assignmentVersion: handover.assignmentVersion,
+              itemId: item.itemId,
+            },
+            session,
+          );
+          acceptanceDocs.push({
+            _id: new Types.ObjectId(),
+            schemaVersion: 2,
+            organizationId: handover.organizationId,
+            projectId: handover.projectId,
+            handoverId: handover._id,
+            revisionId: revision._id,
+            successorUserId: actor.userId,
+            assignmentVersion: handover.assignmentVersion,
+            kind: 'ITEM',
+            itemId: item.itemId,
+            contentVersion: item.contentVersion,
+            dependencyFingerprint: item.dependencyFingerprint,
+            decision: 'UNDERSTOOD',
+            note: noteText,
+            commandId: new Types.ObjectId(),
+            sequence: seqItem,
+            occurredAt: now,
+          });
+        }
+
+        await this.repository.acceptances.create(acceptanceDocs, {
+          session,
+          ordered: true,
         });
-      }
 
-      await this.repository.acceptances.create(acceptanceDocs, {
-        session,
-        ordered: true,
+        await this.repository.createOrClaimCommandOperation(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            handoverId: handover._id,
+            actorUserId: actor.userId,
+            namespace,
+            key: idempotencyKey,
+            fingerprint,
+            expectedVersion,
+            receipt: {
+              resourceId: handover._id,
+              resourceVersion: nextVer,
+              revisionId: revision._id,
+              outcome: 'QUICK_ACCEPTED',
+            },
+          },
+          session,
+        );
+
+        await this.repository.appendAuditAndOutbox(
+          {
+            organizationId: actor.organizationId,
+            projectId: actor.projectId,
+            actorUserId: actor.userId,
+            action: 'handover.package.accepted',
+            targetResource: 'handover',
+            targetResourceId: handover._id.toHexString(),
+            metadata: {
+              revisionId: revision._id.toHexString(),
+              assignmentVersion: handover.assignmentVersion,
+              itemCount: itemsToAcknowledge.length,
+              mode: 'quick_accept',
+            },
+          },
+          {
+            eventName: 'handover.package.accepted',
+            aggregateType: 'handover',
+            aggregateId: handover._id.toHexString(),
+            payload: {
+              revisionId: revision._id.toHexString(),
+              successorUserId: actor.userId,
+            },
+          },
+          session,
+        );
       });
-
-      await this.repository.createOrClaimCommandOperation(
-        {
+    } catch (err: unknown) {
+      if (isConcurrentIdempotencyRaceError(err)) {
+        const racedOp = await this.findCommittedReplayOperation({
           organizationId: actor.organizationId,
           projectId: actor.projectId,
-          handoverId: handover._id,
           actorUserId: actor.userId,
           namespace,
           key: idempotencyKey,
           fingerprint,
-          expectedVersion,
-          receipt: {
-            resourceId: handover._id,
-            resourceVersion: nextVer,
-            revisionId: revision._id,
-            outcome: 'QUICK_ACCEPTED',
-          },
-        },
-        session,
-      );
+        });
+        if (racedOp) {
+          const freshHandover = await this.loadHandoverOrNotFound(
+            actor,
+            cleanHandoverId,
+          );
+          const detail = await this.buildHandoverDetailForActor(
+            actor,
+            freshHandover,
+            racedOp.receipt?.resourceVersion,
+          );
+          return { ...detail, replayed: true };
+        }
+      }
+      throw err;
+    }
 
-      await this.repository.appendAuditAndOutbox(
-        {
-          organizationId: actor.organizationId,
-          projectId: actor.projectId,
-          actorUserId: actor.userId,
-          action: 'handover.package.accepted',
-          targetResource: 'handover',
-          targetResourceId: handover._id.toHexString(),
-          metadata: {
-            revisionId: revision._id.toHexString(),
-            assignmentVersion: handover.assignmentVersion,
-            itemCount: itemsToAcknowledge.length,
-            mode: 'quick_accept',
-          },
-        },
-        {
-          eventName: 'handover.package.accepted',
-          aggregateType: 'handover',
-          aggregateId: handover._id.toHexString(),
-          payload: {
-            revisionId: revision._id.toHexString(),
-            successorUserId: actor.userId,
-          },
-        },
-        session,
-      );
-    });
-
-    return this.getHandover(projectId, cleanHandoverId, headers);
+    const updatedHandover = await this.loadHandoverOrNotFound(
+      actor,
+      cleanHandoverId,
+    );
+    return this.buildHandoverDetailForActor(actor, updatedHandover);
   }
 
   async quickTransferHandoverTasks(

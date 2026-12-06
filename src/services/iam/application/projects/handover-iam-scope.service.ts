@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -74,6 +75,7 @@ export class HandoverIamScopeService {
     actor: AuthenticatedIdentity;
     projectId: string;
     organizationHeader?: string;
+    expectedOrganizationId?: string;
   }): Promise<HandoverProjectActorContext> {
     if (!OBJECT_ID_RE.test(input.projectId)) {
       throw new BadRequestException({
@@ -93,6 +95,17 @@ export class HandoverIamScopeService {
       throw new NotFoundException({
         code: 'PROJECT_NOT_FOUND',
         message: 'Project not found.',
+      });
+    }
+
+    if (
+      input.expectedOrganizationId !== undefined &&
+      input.expectedOrganizationId.trim() !== '' &&
+      input.expectedOrganizationId.trim().toLowerCase() !== orgIdStr
+    ) {
+      throw new ConflictException({
+        code: 'ORGANIZATION_CONTEXT_MISMATCH',
+        message: 'The active organization changed. Refresh and retry.',
       });
     }
 

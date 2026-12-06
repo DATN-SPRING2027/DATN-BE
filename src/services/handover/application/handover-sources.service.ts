@@ -372,4 +372,22 @@ export class HandoverSourcesService {
     }
     return new Map();
   }
+
+  async countConfirmedNotesByTaskIds(
+    organizationId: string,
+    projectId: string,
+    taskIds: readonly string[],
+  ): Promise<Map<string, number>> {
+    if (
+      typeof this.captureSourceService.countConfirmedNotesByTaskIds ===
+      'function'
+    ) {
+      return this.captureSourceService.countConfirmedNotesByTaskIds(
+        organizationId,
+        projectId,
+        taskIds,
+      );
+    }
+    return new Map();
+  }
 }

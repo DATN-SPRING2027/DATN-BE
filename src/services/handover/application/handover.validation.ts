@@ -318,6 +318,101 @@ export function parseListPagination(query: Record<string, unknown>): {
   return { cursor, limit };
 }
 
+const HANDOVER_STATUSES = new Set(['OPEN', 'COMPLETED', 'CANCELLED']);
+
+export function parseHandoverListQuery(query: Record<string, unknown>): {
+  cursor: string | null;
+  limit: number;
+  participantRole?: 'DEPARTING' | 'SUCCESSOR';
+  status?: 'OPEN' | 'COMPLETED' | 'CANCELLED';
+  departingUserId?: string;
+  successorUserId?: string;
+  search?: string;
+} {
+  const obj = assertObject(
+    query,
+    [
+      'cursor',
+      'limit',
+      'participantRole',
+      'status',
+      'departingUserId',
+      'successorUserId',
+      'search',
+    ],
+    'query',
+  );
+  const { cursor, limit } = parseListPagination({
+    ...(obj.cursor !== undefined ? { cursor: obj.cursor } : {}),
+    ...(obj.limit !== undefined ? { limit: obj.limit } : {}),
+  });
+
+  let participantRole: 'DEPARTING' | 'SUCCESSOR' | undefined;
+  if (obj.participantRole !== undefined) {
+    if (
+      obj.participantRole !== 'DEPARTING' &&
+      obj.participantRole !== 'SUCCESSOR'
+    ) {
+      badRequest('Invalid participantRole.', 'participantRole');
+    }
+    participantRole = obj.participantRole;
+  }
+
+  let status: 'OPEN' | 'COMPLETED' | 'CANCELLED' | undefined;
+  if (obj.status !== undefined) {
+    if (typeof obj.status !== 'string' || !HANDOVER_STATUSES.has(obj.status)) {
+      badRequest('Invalid status filter.', 'status');
+    }
+    status = obj.status as 'OPEN' | 'COMPLETED' | 'CANCELLED';
+  }
+
+  let departingUserId: string | undefined;
+  if (obj.departingUserId !== undefined) {
+    if (typeof obj.departingUserId !== 'string') {
+      badRequest(
+        'departingUserId must be a 24-character hex identifier.',
+        'departingUserId',
+      );
+    }
+    departingUserId = assertHexId(
+      obj.departingUserId.trim().toLowerCase(),
+      'departingUserId',
+    );
+  }
+
+  let successorUserId: string | undefined;
+  if (obj.successorUserId !== undefined) {
+    if (typeof obj.successorUserId !== 'string') {
+      badRequest(
+        'successorUserId must be a 24-character hex identifier.',
+        'successorUserId',
+      );
+    }
+    successorUserId = assertHexId(
+      obj.successorUserId.trim().toLowerCase(),
+      'successorUserId',
+    );
+  }
+
+  let search: string | undefined;
+  if (obj.search !== undefined) {
+    const rawSearch = assertString(obj.search, 'search', 0, 200).trim();
+    if (rawSearch.length > 0) {
+      search = rawSearch;
+    }
+  }
+
+  return {
+    cursor,
+    limit,
+    ...(participantRole ? { participantRole } : {}),
+    ...(status ? { status } : {}),
+    ...(departingUserId ? { departingUserId } : {}),
+    ...(successorUserId ? { successorUserId } : {}),
+    ...(search ? { search } : {}),
+  };
+}
+
 export function validateSourceRef(
   value: unknown,
   label = 'SourceRef',
@@ -724,12 +819,16 @@ export function validateAcknowledgeRequest(
   if (obj.decision !== 'UNDERSTOOD' && obj.decision !== 'NEEDS_CLARIFICATION') {
     badRequest('Invalid decision in AcknowledgeRequest.', 'decision');
   }
+  const note = assertString(obj.note, 'note', 0, 2000);
+  if (obj.decision === 'NEEDS_CLARIFICATION' && !note.trim()) {
+    badRequest('A clarification question is required.', 'note');
+  }
   return {
     revisionId: assertHexId(obj.revisionId, 'revisionId'),
     contentVersion: assertInt(obj.contentVersion, 'contentVersion', 1),
     assignmentVersion: assertInt(obj.assignmentVersion, 'assignmentVersion', 1),
     decision: obj.decision,
-    note: assertString(obj.note, 'note', 0, 2000),
+    note: obj.decision === 'NEEDS_CLARIFICATION' ? note.trim() : note,
   };
 }
 

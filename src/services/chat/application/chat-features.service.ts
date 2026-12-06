@@ -144,8 +144,7 @@ export class ChatFeaturesService {
     return {
       ...result,
       capabilities: {
-        dmAssistantEnabled:
-          isDmAssistantAvailable(this.config) && result.type === 'DIRECT',
+        dmAssistantEnabled: isDmAssistantAvailable(this.config),
       },
     };
   }

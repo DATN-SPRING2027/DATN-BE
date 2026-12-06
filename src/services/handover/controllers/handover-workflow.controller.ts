@@ -14,6 +14,7 @@ import {
   UseFilters,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { resolveExpectedOrganizationHeader } from '../../../common/http/organization-header';
 import { StructuredExceptionFilter } from '../../../common/http/structured-exception.filter';
 import type { HandoverRequestHeaders } from '../application/handover.types';
 import {
@@ -22,7 +23,9 @@ import {
 } from '../application/handover-workflow.service';
 
 function headerValue(value: string | string[] | undefined): string | undefined {
-  return typeof value === 'string' ? value : undefined;
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+  return undefined;
 }
 
 @Controller('handover/projects/:projectId/handovers')
@@ -31,13 +34,18 @@ export class HandoverWorkflowController {
   constructor(private readonly workflowService: HandoverWorkflowService) {}
 
   private extractHeaders(request: Request): HandoverRequestHeaders {
+    const resolvedOrgId = resolveExpectedOrganizationHeader(request.headers);
+    const rawExpectedOrgId = headerValue(
+      request.headers['x-expected-organization-id'],
+    )?.trim();
     return {
       authorization: headerValue(request.headers['authorization']),
       cookie: headerValue(request.headers['cookie']),
       csrfToken: headerValue(request.headers['x-csrf-token']),
       idempotencyKey: headerValue(request.headers['idempotency-key']),
       ifMatch: headerValue(request.headers['if-match']),
-      organizationId: headerValue(request.headers['x-organization-id']),
+      organizationId: resolvedOrgId,
+      expectedOrganizationId: rawExpectedOrgId || undefined,
       requestId: headerValue(request.headers['x-request-id']),
     };
   }

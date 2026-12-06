@@ -236,12 +236,24 @@ export class GatewayHandoverController {
     const targetUrl = buildSafeInternalProxyUrl(request.originalUrl, baseUrl);
     const headers = collectForwardedRequestHeaders(request, requestHeaders);
     const isLlmAssisted =
-      /\/(?:generations|questions|source-proposals)(?:\?|$)/.test(
+      /\/(?:generations|questions|source-proposals|auto-bundle)(?:\?|$)|\/jobs\/[^/]+\/retry(?:\?|$)/.test(
         request.originalUrl,
       );
+    const backendTimeoutMs =
+      this.config.getOrThrow<number>('BACKEND_TIMEOUT_MS');
+    const configuredLlmTimeout =
+      typeof this.config.get === 'function'
+        ? this.config.get<number>('SAG_LLM_TIMEOUT_MS')
+        : undefined;
+    const llmTimeoutMs =
+      typeof configuredLlmTimeout === 'number' &&
+      Number.isFinite(configuredLlmTimeout) &&
+      configuredLlmTimeout > 0
+        ? configuredLlmTimeout
+        : 90_000;
     const timeoutMs = isLlmAssisted
-      ? Math.max(90_000, this.config.getOrThrow<number>('BACKEND_TIMEOUT_MS'))
-      : this.config.getOrThrow<number>('BACKEND_TIMEOUT_MS');
+      ? Math.min(180_000, Math.max(backendTimeoutMs, llmTimeoutMs + 15_000))
+      : backendTimeoutMs;
 
     let upstream: globalThis.Response;
     try {

@@ -249,7 +249,8 @@ export function resolveItemBindingState(input: {
     input.followUps.some(
       (f) =>
         f.revisionId.toHexString() === revHex &&
-        f.itemId.toHexString() === itemHex,
+        f.itemId.toHexString() === itemHex &&
+        !f.isRequired,
     );
 
   if (!input.successorUserId) {
@@ -374,6 +375,13 @@ export function projectRevisionItemForViewer(input: {
     citations: input.item.citations,
     contentReview: input.contentReviewDecision,
     acknowledgement,
+    ...(input.bindingState.latestItemAcceptance
+      ? {
+          acknowledgementNote: input.bindingState.latestItemAcceptance.note,
+          acknowledgementAt:
+            input.bindingState.latestItemAcceptance.occurredAt.toISOString(),
+        }
+      : {}),
     evidenceReview,
     optionalExceptionAccepted: input.bindingState.hasAcceptedOptionalException,
     sourceState: allCurrent ? 'CURRENT' : 'CHANGED',

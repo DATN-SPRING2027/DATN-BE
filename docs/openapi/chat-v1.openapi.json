@@ -3,7 +3,7 @@
   "info": {
     "title": "Continuum Chat API",
     "version": "1.2.0",
-    "description": "User-confirmed v1.2 contract for human one-to-one and room chat plus grounded @continuumAI 1-1 DM assistant. The public HTTP paths are served by the Gateway; the standalone Chat service uses its /internal prefix. All operations derive the actor and organization from an IAM-validated session."
+    "description": "User-confirmed v1.2 contract for human one-to-one (DIRECT) and group (ROOM) chat plus grounded @continuumAI assistant across DIRECT and ROOM conversations. The public HTTP paths are served by the Gateway; the standalone Chat service uses its /internal prefix. All operations derive the actor and organization from an IAM-validated session."
   },
   "x-design-status": "Implemented for the requested Chat v1 scope; this records the user-authorized implementation contract and does not claim separate external review approvals.",
   "security": [
@@ -474,7 +474,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (CHAT_VALIDATION_FAILED), @continuumAI called in ROOM (CHAT_ASSISTANT_DIRECT_ONLY), or invalid assistant question (CHAT_ASSISTANT_QUERY_INVALID).",
+            "description": "Validation failed (CHAT_VALIDATION_FAILED) or invalid assistant question (CHAT_ASSISTANT_QUERY_INVALID).",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/NoStore"
@@ -3381,7 +3381,8 @@
             "type": "boolean"
           },
           "capabilities": {
-            "$ref": "#/components/schemas/ChatConversationCapabilities"
+            "$ref": "#/components/schemas/ChatConversationCapabilities",
+            "description": "Authoritative per-conversation @continuumAI capability for this specific DIRECT or ROOM conversation. Clients MUST check this conversation-level flag (or GET /conversations/{conversationId}) before enabling @continuumAI in a ROOM."
           }
         }
       },
@@ -3400,7 +3401,8 @@
                 }
               },
               "capabilities": {
-                "$ref": "#/components/schemas/ChatConversationCapabilities"
+                "$ref": "#/components/schemas/ChatConversationCapabilities",
+                "description": "Page/deployment-level @continuumAI availability for the workspace. For ROOM conversations, clients MUST check the per-conversation Conversation.capabilities (list item or GET /conversations/{conversationId}) rather than treating this page-level flag as ROOM approval."
               }
             }
           }
@@ -4141,7 +4143,7 @@
         "properties": {
           "dmAssistantEnabled": {
             "type": "boolean",
-            "description": "True when @continuumAI is enabled and configured (and for item-level capabilities, the conversation type is DIRECT)."
+            "description": "On ConversationPage.capabilities: deployment-level availability of @continuumAI for the workspace (must not override per-room eligibility for ROOM conversations on older backends). On Conversation.capabilities (list item or detail): authoritative availability for that exact DIRECT or ROOM conversation."
           }
         }
       },

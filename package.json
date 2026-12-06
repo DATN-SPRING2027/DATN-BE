@@ -120,7 +120,7 @@
     "ioredis": "^5.11.1",
     "joi": "^18.2.9",
     "livekit-server-sdk": "2.20.1",
-    "mongoose": "^8.24.4",
+    "mongoose": "^8.24.10",
     "msgpackr": "^2.1.4",
     "nodemailer": "^10.1.0",
     "prom-client": "^15.1.3",

@@ -8,6 +8,7 @@ import {
 import {
   formatFollowUpEtag,
   formatHandoverEtag,
+  parseHandoverListQuery,
   parseRequiredIfMatch,
   validateAutoBundleRequest,
   validateIdempotencyKeyHeader,
@@ -142,5 +143,47 @@ describe('Handover Contract Validation & 21 Payload Oracles', () => {
     ).toEqual({
       taskIds: ['333333333333333333333333'],
     });
+  });
+
+  it('validates listHandovers query filters (status, departingUserId, successorUserId, search, participantRole)', () => {
+    expect(
+      parseHandoverListQuery({
+        limit: '25',
+        participantRole: 'SUCCESSOR',
+        status: 'OPEN',
+        departingUserId: 'ABCDEF123456789012345678',
+        successorUserId: '111111111111111111111111',
+        search: '  Auth (v2)  ',
+      }),
+    ).toEqual({
+      cursor: null,
+      limit: 25,
+      participantRole: 'SUCCESSOR',
+      status: 'OPEN',
+      departingUserId: 'abcdef123456789012345678',
+      successorUserId: '111111111111111111111111',
+      search: 'Auth (v2)',
+    });
+
+    expect(parseHandoverListQuery({ search: '   ' })).toEqual({
+      cursor: null,
+      limit: 20,
+    });
+
+    expect(() => parseHandoverListQuery({ status: 'ARCHIVED' })).toThrow(
+      BadRequestException,
+    );
+    expect(() =>
+      parseHandoverListQuery({ departingUserId: 'not-an-object-id' }),
+    ).toThrow(BadRequestException);
+    expect(() => parseHandoverListQuery({ successorUserId: 'short' })).toThrow(
+      BadRequestException,
+    );
+    expect(() => parseHandoverListQuery({ search: 'a'.repeat(201) })).toThrow(
+      BadRequestException,
+    );
+    expect(() => parseHandoverListQuery({ unknownField: '1' })).toThrow(
+      BadRequestException,
+    );
   });
 });
