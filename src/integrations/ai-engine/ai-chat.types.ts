@@ -42,6 +42,12 @@ export type AiChatSessionCitationDto = Readonly<{
 
 export type AiChatStepStatus = 'running' | 'completed' | 'failed';
 
+export type AiChatCognitivePhase =
+  'plan' | 'drill_down' | 'pivot_plane' | 'replan_error';
+
+export type AiChatRetryReason =
+  'invalid_argument' | 'runtime_error' | 'syntax_error' | 'timeout';
+
 export type AiChatRetrievalStepDto = Readonly<{
   id?: string;
   status?: AiChatStepStatus;
@@ -50,6 +56,13 @@ export type AiChatRetrievalStepDto = Readonly<{
   durationMs: number;
   count?: number;
   mode?: string;
+  phase?: AiChatCognitivePhase;
+  subTools?: readonly string[];
+  refs?: readonly string[];
+  retryReason?: AiChatRetryReason;
+  verificationStatus?: string;
+  thought?: string;
+  resultSummary?: string;
 }>;
 
 export type AiChatMessageDto = Readonly<{
@@ -243,9 +256,15 @@ export type AiChatMindMapResponseDto = Readonly<{
   generatedAt: string;
 }>;
 
+export type AiChatThoughtEventData = Readonly<{
+  stepId: string;
+  text: string;
+}>;
+
 export type AiChatSseFrame =
   | Readonly<{ event: 'started'; data: AiChatStartedEventData }>
   | Readonly<{ event: 'step'; data: AiChatStepEventData }>
+  | Readonly<{ event: 'thought'; data: AiChatThoughtEventData }>
   | Readonly<{ event: 'delta'; data: AiChatDeltaEventData }>
   | Readonly<{ event: 'completed'; data: AiChatCompletedEventData }>
   | Readonly<{ event: 'failed'; data: AiChatFailedEventData }>;
@@ -516,6 +535,135 @@ export function mapSagSessionCitation(
   };
 }
 
+const ALLOWED_COGNITIVE_PHASES = new Set<string>([
+  'plan',
+  'drill_down',
+  'pivot_plane',
+  'replan_error',
+]);
+
+const ALLOWED_RETRY_REASONS = new Set<string>([
+  'invalid_argument',
+  'runtime_error',
+  'syntax_error',
+  'timeout',
+]);
+
+const ALLOWED_VERIFICATION_STATUSES = new Set<string>([
+  'verified_operational_fast_pass',
+  'verified_hybrid_fast_pass',
+  'verified_fast_pass',
+  'verified_repaired',
+  'verified_operational_repaired',
+  'verified',
+]);
+
+const SAFE_TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{1,63}$/i;
+const SAFE_REF_TOKEN_PATTERN = /^\[?(R\d+|S\d+|\d+)\]?$/i;
+
+export function sanitizeCognitivePhase(
+  value: unknown,
+): AiChatCognitivePhase | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return ALLOWED_COGNITIVE_PHASES.has(trimmed)
+    ? (trimmed as AiChatCognitivePhase)
+    : undefined;
+}
+
+export function sanitizeSubTools(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (SAFE_TOOL_NAME_PATTERN.test(trimmed) && !out.includes(trimmed)) {
+      out.push(trimmed);
+      if (out.length >= 8) break;
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function sanitizeStepRefs(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const match = SAFE_REF_TOKEN_PATTERN.exec(item.trim());
+    if (match?.[1]) {
+      const normalized = match[1].toUpperCase();
+      if (!out.includes(normalized)) {
+        out.push(normalized);
+        if (out.length >= 8) break;
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function sanitizeRetryReason(
+  value: unknown,
+): AiChatRetryReason | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return ALLOWED_RETRY_REASONS.has(trimmed)
+    ? (trimmed as AiChatRetryReason)
+    : undefined;
+}
+
+export function sanitizeVerificationStatus(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return ALLOWED_VERIFICATION_STATUSES.has(trimmed) ? trimmed : undefined;
+}
+
+function redactSensitiveInline(raw: string): string {
+  return raw
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[redacted]@')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, '[redacted-host]')
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._-]{12,})\b/gi,
+      '[redacted-secret]',
+    )
+    .replace(
+      /\b(password|passwd|secret|api_?key|access_?token|refresh_?token)\s*[:=]\s*\S+/gi,
+      '$1=[redacted]',
+    );
+}
+
+export function sanitizeThoughtText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = redactSensitiveInline(
+    // eslint-disable-next-line no-control-regex
+    value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ''),
+  ).trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, 16000);
+}
+
+export function sanitizeThoughtDelta(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  const cleaned = redactSensitiveInline(
+    // eslint-disable-next-line no-control-regex
+    value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ''),
+  );
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, 1000);
+}
+
+export function sanitizeResultSummary(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = redactSensitiveInline(
+    // eslint-disable-next-line no-control-regex
+    value.replace(/[\u0000-\u001f\u007f]/g, ' '),
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, 240);
+}
+
 export function extractSanitizedStepsAndSessionCitations(rawSteps: unknown): {
   retrievalSteps: AiChatRetrievalStepDto[];
   sessionCitations: AiChatSessionCitationDto[];
@@ -587,27 +735,62 @@ export function extractSanitizedStepsAndSessionCitations(rawSteps: unknown): {
         step.count >= 0
           ? step.count
           : undefined;
+      const details = isRecord(step.details) ? step.details : null;
+      const subTools = sanitizeSubTools(details?.sub_tools ?? step.sub_tools);
+      const refs = sanitizeStepRefs(details?.refs ?? step.refs);
+      const retryReason = sanitizeRetryReason(
+        details?.error_category ?? step.error_category,
+      );
+      const resultSummary = sanitizeResultSummary(
+        details?.result_summary ?? step.result_summary,
+      );
       const hasError =
         (typeof step.error === 'string' && step.error.trim().length > 0) ||
-        isRecord(step.error);
+        isRecord(step.error) ||
+        (typeof details?.error === 'string' &&
+          details.error.trim().length > 0) ||
+        retryReason !== undefined;
       retrievalSteps.push({
         ...(hasError ? { status: 'failed' } : {}),
         kind: 'tool',
         label,
         durationMs: nonNegativeInt(step.ms ?? step.duration_ms),
         ...(count !== undefined ? { count } : {}),
+        ...(subTools ? { subTools } : {}),
+        ...(refs ? { refs } : {}),
+        ...(retryReason ? { retryReason } : {}),
+        ...(resultSummary ? { resultSummary } : {}),
       });
     } else if (kind === 'thinking') {
+      const phase = sanitizeCognitivePhase(step.phase);
+      const subTools = sanitizeSubTools(step.sub_tools);
+      const thought = sanitizeThoughtText(step.thought);
       retrievalSteps.push({
         kind: 'thinking',
         label: 'Reasoning',
         durationMs: nonNegativeInt(step.ms ?? step.duration_ms),
+        ...(phase ? { phase } : {}),
+        ...(subTools ? { subTools } : {}),
+        ...(thought ? { thought } : {}),
       });
     } else if (kind === 'answer') {
+      const count =
+        typeof step.count === 'number' &&
+        Number.isInteger(step.count) &&
+        step.count >= 0
+          ? step.count
+          : undefined;
+      const verificationStatus = sanitizeVerificationStatus(
+        step.verification_status,
+      );
+      const thought = sanitizeThoughtText(step.thought);
       retrievalSteps.push({
         kind: 'answer',
         label: 'Answer Synthesis',
         durationMs: nonNegativeInt(step.ms ?? step.duration_ms),
+        ...(count !== undefined ? { count } : {}),
+        ...(verificationStatus ? { verificationStatus } : {}),
+        ...(thought ? { thought } : {}),
       });
     }
   }

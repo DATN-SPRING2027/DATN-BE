@@ -2,6 +2,9 @@ import 'dotenv/config';
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import { JavisSession, type JavisConnection } from './javis.session';
+import { LiveJavisBrain } from './live-javis.brain';
+
+type WorkerSessionConfig = JavisConnection & { hostActorId?: string };
 
 const sessions = new Map<string, JavisSession>();
 const operations = new Map<string, Promise<void>>();
@@ -9,6 +12,11 @@ let shuttingDown = false;
 const secret = process.env.JAVIS_WORKER_SECRET ?? '';
 const host = process.env.JAVIS_WORKER_HOST ?? '127.0.0.1';
 const port = Number(process.env.JAVIS_WORKER_PORT ?? '7890');
+const maxSessions = Math.max(
+  1,
+  Math.min(64, Number(process.env.JAVIS_MAX_SESSIONS ?? '32') || 32),
+);
+const brainEnabled = process.env.JAVIS_BRAIN_ENABLED === 'true';
 if (
   secret.length < 32 ||
   !['127.0.0.1', '::1'].includes(host) ||
@@ -27,7 +35,7 @@ function authenticated(request: IncomingMessage): boolean {
     provided.length === expected.length && timingSafeEqual(provided, expected)
   );
 }
-async function body(request: IncomingMessage): Promise<JavisConnection> {
+async function body(request: IncomingMessage): Promise<WorkerSessionConfig> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -47,11 +55,21 @@ async function body(request: IncomingMessage): Promise<JavisConnection> {
     typeof value !== 'object' ||
     Array.isArray(value) ||
     Object.keys(value).some(
-      (key) => !['sessionId', 'roomName', 'serverUrl', 'token'].includes(key),
+      (key) =>
+        ![
+          'sessionId',
+          'roomName',
+          'serverUrl',
+          'token',
+          'hostActorId',
+        ].includes(key),
     ) ||
     !['sessionId', 'roomName', 'serverUrl', 'token'].every(
       (key) => typeof value[key] === 'string',
-    )
+    ) ||
+    (value.hostActorId !== undefined &&
+      (typeof value.hostActorId !== 'string' ||
+        !/^[a-f\d]{24}$/i.test(value.hostActorId)))
   )
     throw new Error('Invalid session');
   if (
@@ -63,7 +81,7 @@ async function body(request: IncomingMessage): Promise<JavisConnection> {
   const configured = new URL(process.env.LIVEKIT_URL ?? 'ws://127.0.0.1:7880');
   if (url.href !== configured.href || !['ws:', 'wss:'].includes(url.protocol))
     throw new Error('Unexpected media endpoint');
-  return value as unknown as JavisConnection;
+  return value as unknown as WorkerSessionConfig;
 }
 
 const server = createServer((request, response) => {
@@ -85,7 +103,7 @@ const server = createServer((request, response) => {
         JSON.stringify({
           status: 'ok',
           sessions: sessions.size,
-          brainConnected: false,
+          brainConnected: brainEnabled,
         }),
       );
       return;
@@ -124,8 +142,26 @@ const server = createServer((request, response) => {
         await existing?.close();
         sessions.delete(id);
         if (shuttingDown) throw new Error('Worker is shutting down');
-        if (sessions.size >= 32) throw new Error('Worker at capacity');
-        const session = new JavisSession(config, undefined, () => {
+        if (sessions.size >= maxSessions) throw new Error('Worker at capacity');
+        const brain = brainEnabled
+          ? new LiveJavisBrain({
+              meetingId: id,
+              hostActorId: config.hostActorId,
+              modelsRoot: process.env.JAVIS_MODELS_ROOT,
+              backendBaseUrl: process.env.JAVIS_BE_INTERNAL_URL,
+              workerSecret: secret,
+              sidecarUrl:
+                process.env.JAVIS_AUDIO_SIDECAR_URL ?? 'http://127.0.0.1:7891',
+              ttsProvider: (process.env.JAVIS_TTS_PROVIDER ?? 'auto') as
+                'auto' | 'vieneu' | 'edge' | 'azure' | 'piper',
+              ttsVoice: process.env.JAVIS_TTS_VOICE ?? 'Hải Đăng',
+              azureKey: process.env.AZURE_SPEECH_KEY,
+              azureRegion: process.env.AZURE_SPEECH_REGION ?? 'southeastasia',
+              azureRefineEnabled:
+                process.env.JAVIS_STT_REFINE_ENABLED === 'true',
+            })
+          : undefined;
+        const session = new JavisSession(config, brain, () => {
           if (sessions.get(id) === session) sessions.delete(id);
         });
         sessions.set(id, session);
@@ -140,7 +176,7 @@ const server = createServer((request, response) => {
     operations.set(id, operation);
     try {
       await operation;
-      response.end('{"ok":true,"brainConnected":false}');
+      response.end(JSON.stringify({ ok: true, brainConnected: brainEnabled }));
     } finally {
       if (operations.get(id) === operation) operations.delete(id);
     }
@@ -163,7 +199,7 @@ server.listen(port, host, () =>
       event: 'javis_worker_ready',
       host,
       port,
-      brainConnected: false,
+      brainConnected: brainEnabled,
     }),
   ),
 );

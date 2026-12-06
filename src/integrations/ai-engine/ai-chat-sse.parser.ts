@@ -5,6 +5,13 @@ import {
   type AiChatSseFrame,
   extractSanitizedStepsAndSessionCitations,
   mapSagCitation,
+  sanitizeCognitivePhase,
+  sanitizeResultSummary,
+  sanitizeRetryReason,
+  sanitizeStepRefs,
+  sanitizeSubTools,
+  sanitizeThoughtDelta,
+  sanitizeThoughtText,
 } from './ai-chat.types';
 
 const ALLOWED_COGNITIVE_TIERS: ReadonlySet<string> =
@@ -182,6 +189,7 @@ export async function* transformSagSseStream(
   const collectedSteps: AiChatRetrievalStepDto[] = [];
   const startedToolLabels = new Map<string, string>();
   const activeModelTurns = new Map<number, 'thinking' | 'answer'>();
+  const streamedThoughts = new Map<string, string>();
 
   function normalizeChunk(decoded: string): string {
     let text = decoded;
@@ -272,8 +280,10 @@ export async function* transformSagSseStream(
           typeof payload.tool_count === 'number' && payload.tool_count > 0
             ? payload.tool_count
             : 0;
+        const phase = sanitizeCognitivePhase(payload.phase);
         const kind: 'thinking' | 'answer' =
-          turn === 1 && !sawToolExecution && toolCount > 0
+          toolCount > 0 &&
+          (phase !== undefined || (turn === 1 && !sawToolExecution))
             ? 'thinking'
             : 'answer';
         const label = kind === 'thinking' ? 'Reasoning' : 'Answer Synthesis';
@@ -286,9 +296,44 @@ export async function* transformSagSseStream(
             kind,
             label,
             durationMs: 0,
+            ...(kind === 'thinking' && phase ? { phase } : {}),
           },
         };
       }
+      return;
+    }
+
+    if (effectiveType === 'reasoning.delta') {
+      const safeDelta = sanitizeThoughtDelta(payload.delta);
+      if (!safeDelta) return;
+      const turn = extractTurnNumber(parsed, payload);
+      const stepId = turn !== undefined ? `model-turn-${turn}` : 'model-turn-1';
+      if (turn !== undefined && !activeModelTurns.has(turn)) {
+        const phase = sanitizeCognitivePhase(payload.phase);
+        activeModelTurns.set(turn, 'thinking');
+        yield {
+          event: 'step',
+          data: {
+            id: stepId,
+            status: 'running',
+            kind: 'thinking',
+            label: 'Reasoning',
+            durationMs: 0,
+            ...(phase ? { phase } : {}),
+          },
+        };
+      }
+      const prev = streamedThoughts.get(stepId) ?? '';
+      if (prev.length < 16000) {
+        streamedThoughts.set(stepId, `${prev}${safeDelta}`.slice(0, 16000));
+      }
+      yield {
+        event: 'thought',
+        data: {
+          stepId,
+          text: safeDelta,
+        },
+      };
       return;
     }
 
@@ -296,18 +341,34 @@ export async function* transformSagSseStream(
       const msg = isRecord(payload.message) ? payload.message : null;
       if (msg && msg.role === 'assistant') {
         const turn = extractTurnNumber(parsed, payload);
+        const stepId = turn !== undefined ? `model-turn-${turn}` : undefined;
         const kind: 'thinking' | 'answer' =
           payload.has_tool_calls === true ? 'thinking' : 'answer';
         const label = kind === 'thinking' ? 'Reasoning' : 'Answer Synthesis';
         const durationMs = extractDurationMs(payload.duration_ms);
+        const phase =
+          kind === 'thinking'
+            ? sanitizeCognitivePhase(payload.phase)
+            : undefined;
+        const subTools =
+          kind === 'thinking' ? sanitizeSubTools(payload.sub_tools) : undefined;
+        const thought =
+          sanitizeThoughtText(payload.thought) ??
+          (stepId
+            ? sanitizeThoughtText(streamedThoughts.get(stepId))
+            : undefined);
         const cleanModelStep: AiChatRetrievalStepDto = {
           kind,
           label,
           durationMs,
+          ...(phase ? { phase } : {}),
+          ...(subTools ? { subTools } : {}),
+          ...(thought ? { thought } : {}),
         };
         collectedSteps.push(cleanModelStep);
         if (turn !== undefined) {
           activeModelTurns.delete(turn);
+          if (stepId) streamedThoughts.delete(stepId);
           yield {
             event: 'step',
             data: {
@@ -342,6 +403,8 @@ export async function* transformSagSseStream(
         (typeof payload.name === 'string' && payload.name.trim()) ||
         'Knowledge Retrieval';
       const label = rawLabel.slice(0, 160);
+      const startDetails = isRecord(payload.details) ? payload.details : null;
+      const subTools = sanitizeSubTools(startDetails?.sub_tools);
       startedToolLabels.set(stepId, label);
       yield {
         event: 'step',
@@ -351,6 +414,7 @@ export async function* transformSagSseStream(
           kind: 'tool',
           label,
           durationMs: 0,
+          ...(subTools ? { subTools } : {}),
         },
       };
       return;
@@ -375,17 +439,34 @@ export async function* transformSagSseStream(
         details.count >= 0
           ? details.count
           : undefined;
+      const subTools = sanitizeSubTools(details.sub_tools);
+      const refs = sanitizeStepRefs(details.refs);
+      const retryReason = sanitizeRetryReason(details.error_category);
+      const resultSummary = sanitizeResultSummary(details.result_summary);
+      const hasOpError =
+        (typeof details.error === 'string' &&
+          details.error.trim().length > 0) ||
+        retryReason !== undefined;
       const cleanStep: AiChatRetrievalStepDto = {
+        ...(hasOpError ? { status: 'failed' as const } : {}),
         kind: 'tool',
         label: label.slice(0, 160),
         durationMs,
         ...(count !== undefined ? { count } : {}),
+        ...(subTools ? { subTools } : {}),
+        ...(refs ? { refs } : {}),
+        ...(retryReason ? { retryReason } : {}),
+        ...(resultSummary ? { resultSummary } : {}),
       };
       collectedSteps.push(cleanStep);
       yield {
         event: 'step',
         data: explicitStepId
-          ? { id: explicitStepId, status: 'completed', ...cleanStep }
+          ? {
+              id: explicitStepId,
+              status: hasOpError ? 'failed' : 'completed',
+              ...cleanStep,
+            }
           : cleanStep,
       };
       return;

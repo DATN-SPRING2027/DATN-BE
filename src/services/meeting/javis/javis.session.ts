@@ -1,4 +1,5 @@
 import {
+  AudioFrame,
   AudioSource,
   AudioStream,
   LocalAudioTrack,
@@ -7,16 +8,66 @@ import {
   TrackKind,
   TrackPublishOptions,
   TrackSource,
-  type AudioFrame,
+  type RemoteParticipant,
   type RemoteTrack,
 } from '@livekit/rtc-node';
 import { UnconfiguredJavisBrain, type JavisBrainPort } from './brain.port';
+
+export const JAVIS_VOICE_TOPIC = 'javis.voice.v1';
+export const JAVIS_COMMAND_TOPIC = 'javis.cmd.v1';
+const MAX_VOICE_DATA_BYTES = 14_000; // Strictly below 16,384-byte dataStream limit (O5.1)
+const PERSISTENT_QUEUE_MS = 60; // 3 x 20ms frames for <=60ms barge-in drain (O3.3)
+const IDLE_PRIMING_THRESHOLD_MS = 5_000; // 20ms silence priming after >5s idle (O3.2)
 
 export interface JavisConnection {
   sessionId: string;
   roomName: string;
   serverUrl: string;
   token: string;
+  meetingId?: string;
+  projectId?: string;
+  organizationId?: string;
+  hostActorId?: string;
+}
+
+function truncateDataChannelPayload(
+  payload: Record<string, unknown>,
+): Uint8Array {
+  const encoder = new TextEncoder();
+  const raw = encoder.encode(JSON.stringify(payload));
+  if (raw.byteLength <= MAX_VOICE_DATA_BYTES) return raw;
+
+  // Compact citations/answer safely so packet never silently exceeds LiveKit 16KB cap (O5.1)
+  const clone: Record<string, unknown> = { ...payload, truncated: true };
+  if (Array.isArray(clone.citations)) {
+    clone.citations = (clone.citations as Record<string, unknown>[])
+      .slice(0, 6)
+      .map((c) => ({
+        ref: c.ref ?? c.n,
+        provenance: c.provenance,
+        tool: c.tool,
+        doc_title:
+          typeof c.doc_title === 'string' ? c.doc_title.slice(0, 100) : null,
+        summary:
+          typeof c.summary === 'string' ? c.summary.slice(0, 180) : undefined,
+      }));
+  }
+  if (typeof clone.answer === 'string' && clone.answer.length > 3000) {
+    clone.answer = `${clone.answer.slice(0, 2980)}…`;
+  }
+  const compact = encoder.encode(JSON.stringify(clone));
+  if (compact.byteLength <= MAX_VOICE_DATA_BYTES) return compact;
+  return encoder.encode(
+    JSON.stringify({
+      type: payload.type ?? 'turn',
+      id: payload.id,
+      scope: payload.scope,
+      actorId: payload.actorId,
+      answer:
+        typeof payload.answer === 'string' ? payload.answer.slice(0, 1500) : '',
+      truncated: true,
+    }),
+  );
 }
 
 export class JavisSession {
@@ -29,6 +80,10 @@ export class JavisSession {
   private readonly controller = new AbortController();
   private source?: AudioSource;
   private output?: LocalAudioTrack;
+  private persistentSource?: AudioSource;
+  private persistentTrack?: LocalAudioTrack;
+  private persistentPlayChain: Promise<void> = Promise.resolve();
+  private lastSpokenAtMs = 0;
   private closed = false;
   private receivedFrames = 0;
   private readonly speakers = new Map<string, number>();
@@ -36,7 +91,15 @@ export class JavisSession {
     readonly connection: JavisConnection,
     private readonly brain: JavisBrainPort = new UnconfiguredJavisBrain(),
     private readonly onClosed?: () => void,
-  ) {}
+  ) {
+    this.brain.attachSessionTransport?.({
+      sessionId: this.connection.sessionId,
+      speakFrames: (frames, signal) => this.speakFrames(frames, signal),
+      stopSpeaking: () => this.stopSpeaking(),
+      publishVoiceData: (payload, destinationIdentities) =>
+        this.publishVoiceData(payload, destinationIdentities),
+    });
+  }
 
   async connect(): Promise<void> {
     if (this.closed) throw new Error('Javis session is closed.');
@@ -55,18 +118,20 @@ export class JavisSession {
           !/^user:[a-f\d]{24}$/.test(participant.identity)
         )
           return;
-        const task = this.consume(track, participant.identity).catch(
-          (error: unknown) => {
-            if (!this.closed)
-              console.error(
-                JSON.stringify({
-                  event: 'javis_audio_failed',
-                  sessionId: this.connection.sessionId,
-                  error: error instanceof Error ? error.name : 'unknown',
-                }),
-              );
-          },
-        );
+        const task = this.consume(
+          track,
+          participant.identity,
+          participant.name,
+        ).catch((error: unknown) => {
+          if (!this.closed)
+            console.error(
+              JSON.stringify({
+                event: 'javis_audio_failed',
+                sessionId: this.connection.sessionId,
+                error: error instanceof Error ? error.name : 'unknown',
+              }),
+            );
+        });
         this.tasks.add(task);
         void task.finally(() => this.tasks.delete(task));
       },
@@ -75,6 +140,62 @@ export class JavisSession {
       const reader = track.sid ? this.readers.get(track.sid) : undefined;
       if (reader) void reader.cancel().catch(() => undefined);
     });
+    if (RoomEvent.ParticipantConnected) {
+      this.room.on(RoomEvent.ParticipantConnected, () => {
+        this.syncRoomParticipants();
+      });
+    }
+    if (RoomEvent.ParticipantDisconnected) {
+      this.room.on(
+        RoomEvent.ParticipantDisconnected,
+        (participant: RemoteParticipant) => {
+          if (participant?.identity) {
+            this.brain.removeParticipant?.(participant.identity);
+          }
+          this.syncRoomParticipants();
+        },
+      );
+    }
+    if (RoomEvent.DataReceived) {
+      this.room.on(
+        RoomEvent.DataReceived,
+        (
+          payload: Uint8Array,
+          participant?: RemoteParticipant,
+          _kind?: unknown,
+          topic?: string,
+        ) => {
+          // O5.2: Trust ONLY SFU-verified canonical human participant identities!
+          if (
+            this.closed ||
+            topic !== JAVIS_COMMAND_TOPIC ||
+            !participant?.identity ||
+            !/^user:[a-f\d]{24}$/.test(participant.identity) ||
+            payload.byteLength > 8_192
+          ) {
+            return;
+          }
+          try {
+            const parsed: unknown = JSON.parse(
+              new TextDecoder('utf-8', { fatal: true }).decode(payload),
+            );
+            if (
+              parsed &&
+              typeof parsed === 'object' &&
+              !Array.isArray(parsed)
+            ) {
+              this.brain.receiveDataCommand?.({
+                participantIdentity: participant.identity,
+                participantName: participant.name,
+                payload: parsed as Record<string, unknown>,
+              });
+            }
+          } catch {
+            // Malformed untrusted client packet is ignored cleanly.
+          }
+        },
+      );
+    }
     this.room.on(RoomEvent.Disconnected, () => {
       void this.close().catch((error: unknown) => {
         console.error(
@@ -102,11 +223,23 @@ export class JavisSession {
           publication.setSubscribed(true);
       }
     }
+    this.syncRoomParticipants();
+  }
+
+  private syncRoomParticipants(): void {
+    const list: Array<{ identity: string; name?: string }> = [];
+    for (const p of this.room.remoteParticipants.values()) {
+      if (/^user:[a-f\d]{24}$/i.test(p.identity)) {
+        list.push({ identity: p.identity, name: p.name });
+      }
+    }
+    this.brain.syncRoomParticipants?.(list);
   }
 
   private async consume(
     track: RemoteTrack,
     participantIdentity: string,
+    participantName?: string,
   ): Promise<void> {
     const stream = new AudioStream(track, {
       sampleRate: 48_000,
@@ -128,6 +261,7 @@ export class JavisSession {
         if (this.brain.connected)
           this.brain.receiveAudio({
             participantIdentity,
+            participantName,
             receivedAt: Date.now(),
             pcm: value.value.data,
             sampleRate: value.value.sampleRate,
@@ -138,6 +272,108 @@ export class JavisSession {
       this.readers.delete(key);
       reader.releaseLock();
     }
+  }
+
+  /**
+   * Persistent zero-renegotiation 48kHz mono PCM voice playout (O3.2, O3.3, O4.5):
+   * publishes `javis-voice` once per room session, injects 20ms priming frame after >5s idle,
+   * serializes micro-fillers & verified answers cleanly, and drains within <=60ms on abort.
+   */
+  async speakFrames(
+    frames: AsyncIterable<Int16Array>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.closed || !this.room.localParticipant) {
+      throw new Error('Javis is not connected.');
+    }
+    const run = this.persistentPlayChain
+      .catch(() => undefined)
+      .then(async () => {
+        if (this.closed || signal.aborted || this.controller.signal.aborted) {
+          return;
+        }
+        const source = await this.ensurePersistentTrack();
+        const onAbort = () => source.clearQueue();
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          const now = Date.now();
+          if (now - this.lastSpokenAtMs > IDLE_PRIMING_THRESHOLD_MS) {
+            const silence = new Int16Array(960);
+            await source.captureFrame(
+              new AudioFrame(silence, 48_000, 1, silence.length),
+            );
+          }
+          for await (const pcm of frames) {
+            if (
+              this.closed ||
+              signal.aborted ||
+              this.controller.signal.aborted
+            ) {
+              break;
+            }
+            if (pcm.length < 1 || pcm.length > 4_800) {
+              throw new Error('Expected bounded 48kHz mono PCM audio frames.');
+            }
+            await source.captureFrame(
+              new AudioFrame(pcm, 48_000, 1, pcm.length),
+            );
+            this.lastSpokenAtMs = Date.now();
+          }
+          if (!signal.aborted && !this.closed) {
+            await source.waitForPlayout();
+            this.lastSpokenAtMs = Date.now();
+          }
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+        }
+      });
+    this.persistentPlayChain = run;
+    await run;
+  }
+
+  private async ensurePersistentTrack(): Promise<AudioSource> {
+    if (this.persistentSource && this.persistentTrack) {
+      return this.persistentSource;
+    }
+    if (!this.room.localParticipant) {
+      throw new Error('Javis is not connected.');
+    }
+    const source = new AudioSource(48_000, 1, PERSISTENT_QUEUE_MS);
+    const track = LocalAudioTrack.createAudioTrack('javis-voice', source);
+    const options = new TrackPublishOptions();
+    options.source = TrackSource.SOURCE_MICROPHONE;
+    try {
+      await this.room.localParticipant.publishTrack(track, options);
+      this.persistentSource = source;
+      this.persistentTrack = track;
+      return source;
+    } catch (err) {
+      await track.close().catch(() => undefined);
+      await source.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  async publishVoiceData(
+    payload: Record<string, unknown>,
+    destinationIdentities?: string[],
+  ): Promise<void> {
+    if (
+      this.closed ||
+      !this.room.isConnected ||
+      !this.room.localParticipant ||
+      typeof this.room.localParticipant.publishData !== 'function'
+    ) {
+      return;
+    }
+    const bytes = truncateDataChannelPayload(payload);
+    await this.room.localParticipant.publishData(bytes, {
+      reliable: true,
+      topic: JAVIS_VOICE_TOPIC,
+      ...(destinationIdentities && destinationIdentities.length > 0
+        ? { destination_identities: destinationIdentities }
+        : {}),
+    });
   }
 
   /** Future TTS/realtime output uses this same media path; accepts frames, never a provider URL. */
@@ -196,6 +432,7 @@ export class JavisSession {
 
   stopSpeaking(): void {
     this.source?.clearQueue();
+    this.persistentSource?.clearQueue();
   }
   snapshot() {
     return {
@@ -214,6 +451,17 @@ export class JavisSession {
     await Promise.allSettled(
       [...this.readers.values()].map((reader) => reader.cancel()),
     );
+    const pTrack = this.persistentTrack;
+    const pSource = this.persistentSource;
+    this.persistentTrack = undefined;
+    this.persistentSource = undefined;
+    if (pTrack?.sid && this.room.isConnected && this.room.localParticipant) {
+      await this.room.localParticipant
+        .unpublishTrack(pTrack.sid)
+        .catch(() => undefined);
+    }
+    if (pTrack) await pTrack.close().catch(() => undefined);
+    if (pSource) await pSource.close().catch(() => undefined);
     try {
       await this.room.disconnect();
     } finally {

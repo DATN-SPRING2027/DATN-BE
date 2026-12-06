@@ -379,12 +379,34 @@ export class MongoProjectAccessRepository implements ProjectAccessRepository {
   ): Promise<{ data: ProjectMembershipRecord[]; totalItems: number }> {
     this.assertIds(organizationId, projectId);
     await this.requireActiveProject(organizationId, projectId);
-    const filter = {
+    const filter: Record<string, unknown> = {
       organizationId: new Types.ObjectId(organizationId),
       projectId: new Types.ObjectId(projectId),
       status: query.status ?? 'ACTIVE',
     };
     const memberships = this.model<MembershipDocument>('project_memberships');
+    const searchTerm = query.search?.trim();
+    if (searchTerm && searchTerm.length > 0) {
+      const projectUserIds = await memberships
+        .distinct('userId', filter)
+        .exec();
+      if (projectUserIds.length === 0) {
+        return { data: [], totalItems: 0 };
+      }
+      const regex = new RegExp(escapeRegExp(searchTerm), 'i');
+      const matchedUsers = await this.model<UserDocument>('users')
+        .find({
+          _id: { $in: projectUserIds },
+          $or: [{ fullName: regex }, { email: regex }],
+        })
+        .select({ _id: 1 })
+        .lean()
+        .exec();
+      if (matchedUsers.length === 0) {
+        return { data: [], totalItems: 0 };
+      }
+      filter.userId = { $in: matchedUsers.map((u) => u._id) };
+    }
     const [rows, totalItems] = await Promise.all([
       memberships
         .find(filter)
