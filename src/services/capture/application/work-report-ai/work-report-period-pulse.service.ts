@@ -22,6 +22,7 @@ export interface BuildPeriodPulseInput {
   language: WorkReportAiLanguage;
   memberReports: readonly MemberReportPulseSource[];
   projectTasks: readonly WorkReportTaskEvidenceItem[];
+  coverageOverride?: PeriodPulseResult['coverage'];
 }
 
 interface RawBlockerSnippet {
@@ -122,18 +123,30 @@ export class WorkReportPeriodPulseService {
       input.projectTasks.map((t) => [t.key.toUpperCase(), t]),
     );
 
-    const totalReports = input.memberReports.length;
-    const approvedCount = input.memberReports.filter(
+    const fallbackTotalReports = input.memberReports.length;
+    const fallbackApprovedCount = input.memberReports.filter(
       (r) => r.status === 'APPROVED',
     ).length;
-    const pendingReviewCount = input.memberReports.filter(
+    const fallbackPendingReviewCount = input.memberReports.filter(
       (r) => r.status === 'PENDING_REVIEW',
     ).length;
-    const submittedCount = approvedCount + pendingReviewCount;
-    const overdueOrDraftCount = totalReports - submittedCount;
-    const verifiedReportsCount = input.memberReports.filter(
+    const fallbackSubmittedCount =
+      fallbackApprovedCount + fallbackPendingReviewCount;
+    const fallbackOverdueOrDraftCount =
+      fallbackTotalReports - fallbackSubmittedCount;
+    const fallbackVerifiedReportsCount = input.memberReports.filter(
       (r) => r.verification?.status === 'COMPLETED',
     ).length;
+
+    const coverage: PeriodPulseResult['coverage'] = input.coverageOverride ?? {
+      totalReports: fallbackTotalReports,
+      submittedCount: fallbackSubmittedCount,
+      approvedCount: fallbackApprovedCount,
+      pendingReviewCount: fallbackPendingReviewCount,
+      overdueOrDraftCount: fallbackOverdueOrDraftCount,
+      verifiedReportsCount: fallbackVerifiedReportsCount,
+    };
+    const totalReports = coverage.totalReports;
 
     // 1. Extract blocker snippets across all members
     const snippets: RawBlockerSnippet[] = input.memberReports.flatMap((r) =>
@@ -184,14 +197,7 @@ export class WorkReportPeriodPulseService {
     // 4. Symbolic summary + Leader Draft Seed (always available)
     const symbolic = this.buildSymbolicSummaryAndSeed(
       input,
-      {
-        totalReports,
-        submittedCount,
-        approvedCount,
-        pendingReviewCount,
-        overdueOrDraftCount,
-        verifiedReportsCount,
-      },
+      coverage,
       clusters,
       driftHighlights,
     );
@@ -220,14 +226,7 @@ export class WorkReportPeriodPulseService {
       periodEnd: input.periodEnd,
       mode,
       embeddingBackend: embedded.backend,
-      coverage: {
-        totalReports,
-        submittedCount,
-        approvedCount,
-        pendingReviewCount,
-        overdueOrDraftCount,
-        verifiedReportsCount,
-      },
+      coverage,
       blockerClusters: clusters,
       driftHighlights,
       summaryMarkdown,

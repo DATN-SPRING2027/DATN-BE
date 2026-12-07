@@ -1,6 +1,7 @@
 import {
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -9,9 +10,24 @@ import {
 } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Types, type Connection } from 'mongoose';
+import { OUTBOX_COLLECTION } from '../../infrastructure/mongodb/mongodb.schemas';
+import {
+  WORK_REPORT_VERIFIED_TASK_LINKS_REASON,
+  computeVerifiedTaskIdsHash,
+} from '../../infrastructure/outbox/knowledge-outbox.consumer';
 import { CAPTURE_PERSISTENCE } from '../../infrastructure/persistence';
+import {
+  CAPTURE_QUEUE_RUNTIME,
+  QUEUE_NAMES,
+  type CaptureQueuePublisher,
+} from '../../infrastructure/queues/queue.names';
 import { SensitiveDataBlockedException } from '../work-note-agent/security/llm-security-gateway';
 import { WorkNotesAuthorizationService } from '../work-notes-authorization.service';
+import {
+  canViewWorkReport,
+  isWorkNotesActorLeader,
+  isWorkNotesActorManager,
+} from '../work-report-access.policy';
 import type {
   CaptureRequestHeaders,
   WorkNotesActor,
@@ -31,6 +47,10 @@ import type {
 } from './work-report-ai.types';
 
 const OBJECT_ID_REGEX = /^[a-f\d]{24}$/i;
+const MAX_AI_PULSE_REPORTS = 100;
+const DEFAULT_VERIFY_MAX_ATTEMPTS = 3;
+const DEFAULT_VERIFY_RETRY_BASE_MS = 250;
+
 export const WORK_REPORT_AI_VERIFICATIONS_COLLECTION =
   'work_report_ai_verifications';
 
@@ -82,6 +102,11 @@ interface StoredVerificationDoc {
   updatedAt: Date;
 }
 
+export interface WorkReportAiRetryOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+}
+
 function isObjectId(value: string): boolean {
   return OBJECT_ID_REGEX.test(value.trim());
 }
@@ -93,6 +118,66 @@ function asDate(value: unknown, fallback: Date): Date {
     if (Number.isFinite(parsed.getTime())) return parsed;
   }
   return fallback;
+}
+
+function reportVersionOf(doc: { currentVersionNumber?: unknown }): number {
+  const n = Number(doc.currentVersionNumber ?? 1);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+}
+
+function buildReportVersionMatch(
+  reportVersion: number,
+): Record<string, unknown> {
+  if (reportVersion === 1) {
+    return {
+      $or: [
+        { currentVersionNumber: 1 },
+        { currentVersionNumber: { $exists: false } },
+        { currentVersionNumber: null },
+      ],
+    };
+  }
+  return { currentVersionNumber: reportVersion };
+}
+
+function emptyCounts(): WorkReportVerificationRecord['counts'] {
+  return {
+    verified: 0,
+    statusConflict: 0,
+    hiddenBlocker: 0,
+    lowEvidence: 0,
+  };
+}
+
+function emptyEvidenceSummary(): WorkReportVerificationRecord['evidenceSummary'] {
+  return {
+    tasksTouchedCount: 0,
+    tasksCompletedCount: 0,
+    tasksInProgressCount: 0,
+    tasksBlockedCount: 0,
+    tasksOverdueCount: 0,
+    eventsCount: 0,
+    worklogsCount: 0,
+    totalLoggedMinutes: 0,
+    taskNotesCount: 0,
+  };
+}
+
+function extractSummaryForVersion(
+  provenance: Record<string, unknown> | undefined,
+  reportVersion: number,
+): WorkReportVerificationSummary | null {
+  const raw = provenance?.aiVerification;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (Number(rec.reportVersion ?? 1) !== reportVersion) return null;
+  if (typeof rec.status !== 'string') return null;
+  return rec as unknown as WorkReportVerificationSummary;
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 const VIETNAMESE_DIACRITICS_REGEX =
@@ -130,6 +215,8 @@ function extractReportBodyText(doc: StoredWorkReportDoc): string {
 export class WorkReportAiService {
   private readonly logger = new Logger(WorkReportAiService.name);
   private readonly activeAsyncJobs = new Set<Promise<void>>();
+  private readonly maxAttempts: number;
+  private readonly retryBaseDelayMs: number;
 
   constructor(
     private readonly authorization: WorkNotesAuthorizationService,
@@ -140,7 +227,20 @@ export class WorkReportAiService {
     @Optional()
     @InjectConnection(CAPTURE_PERSISTENCE.databaseName)
     private readonly captureConnection?: Connection,
-  ) {}
+    @Optional()
+    @Inject(CAPTURE_QUEUE_RUNTIME)
+    private readonly queueRuntime?: CaptureQueuePublisher,
+    @Optional() retryOptions?: WorkReportAiRetryOptions,
+  ) {
+    this.maxAttempts = Math.max(
+      1,
+      Math.min(5, retryOptions?.maxAttempts ?? DEFAULT_VERIFY_MAX_ATTEMPTS),
+    );
+    this.retryBaseDelayMs = Math.max(
+      0,
+      retryOptions?.baseDelayMs ?? DEFAULT_VERIFY_RETRY_BASE_MS,
+    );
+  }
 
   private get db() {
     if (!this.captureConnection?.db) {
@@ -156,19 +256,16 @@ export class WorkReportAiService {
     actor: WorkNotesActor,
     report: StoredWorkReportDoc,
   ): void {
-    const isAuthor =
-      report.memberUserId.toHexString().toLowerCase() ===
-      actor.userId.toLowerCase();
-    if (isAuthor) return;
-    if (actor.isManager || actor.isLeader || actor.canReview) return;
-    throw new NotFoundException({
-      code: 'WORK_REPORT_NOT_FOUND',
-      message: 'Work Report not found.',
-    });
+    if (!canViewWorkReport(actor, report)) {
+      throw new NotFoundException({
+        code: 'WORK_REPORT_NOT_FOUND',
+        message: 'Work Report not found.',
+      });
+    }
   }
 
   private assertCanViewPeriodPulse(actor: WorkNotesActor): void {
-    if (!actor.isLeader && !actor.isManager && !actor.canReview) {
+    if (!isWorkNotesActorLeader(actor) && !isWorkNotesActorManager(actor)) {
       throw new ForbiddenException({
         code: 'PERIOD_PULSE_FORBIDDEN',
         message:
@@ -249,6 +346,15 @@ export class WorkReportAiService {
       headers,
     });
 
+    if (evidence.taskEvidenceStatus && !evidence.taskEvidenceStatus.available) {
+      throw new ServiceUnavailableException({
+        code:
+          evidence.taskEvidenceStatus.errorCode ?? 'TASK_EVIDENCE_UNAVAILABLE',
+        message:
+          'Task evidence service is currently unavailable. Auto-draft cannot be grounded safely.',
+      });
+    }
+
     return this.draftSynthesizer.synthesize({
       reportId: report._id.toHexString().toLowerCase(),
       projectId: actor.projectId,
@@ -265,8 +371,9 @@ export class WorkReportAiService {
 
   /**
    * Capability 2A: Non-blocking hook invoked when a Work Report transitions to PENDING_REVIEW.
-   * Captures ACL-scoped evidence immediately while caller context is valid, marks PENDING,
-   * and executes Drift & Contradiction Verification asynchronously.
+   * Persists a version-locked PENDING verification run immediately and dispatches
+   * evidence collection + drift verification into a retryable background job so the
+   * submit response never blocks on evidence fetch latency and never gets stuck in PENDING.
    */
   async triggerAsyncVerificationOnSubmit(params: {
     actor: WorkNotesActor;
@@ -281,53 +388,27 @@ export class WorkReportAiService {
         params.projectId,
         params.reportId,
       );
-      const now = new Date();
-      const periodStart = asDate(report.periodStart, now);
-      const periodEnd = asDate(report.periodEnd, now);
-      const reportVersion = Math.max(
-        1,
-        Number(report.currentVersionNumber ?? 1),
-      );
-      const memberUserId = report.memberUserId.toHexString().toLowerCase();
+      const queuedAt = new Date();
+      const verificationId = new Types.ObjectId();
+      const reportVersion = reportVersionOf(report);
 
-      const pendingSummary: WorkReportVerificationSummary = {
-        reportVersion,
-        status: 'PENDING',
-        overallVerdict: 'PENDING',
-        counts: {
-          verified: 0,
-          statusConflict: 0,
-          hiddenBlocker: 0,
-          lowEvidence: 0,
-        },
-        verifiedTaskIds: [],
-        queuedAt: now.toISOString(),
-      };
-
-      await this.persistReportVerificationSummary(
-        params.actor.organizationId,
-        params.projectId,
-        params.reportId,
-        pendingSummary,
-      );
-
-      // Snapshot evidence synchronously under the caller's authorized session so
-      // async execution has zero stale-credential risk and evaluates exact submission-time state.
-      const evidenceSnapshot = await this.evidenceCollector.collectForPeriod({
-        organizationId: params.actor.organizationId,
-        projectId: params.projectId,
-        authorUserId: memberUserId,
-        periodStart,
-        periodEnd,
-        headers: params.headers,
-      });
-
-      const job: Promise<void> = this.executeAndPersistVerification({
+      await this.initializePendingVerificationRun({
         organizationId: params.actor.organizationId,
         projectId: params.projectId,
         report,
-        evidence: evidenceSnapshot,
-        queuedAt: now,
+        reportVersion,
+        verificationId,
+        queuedAt,
+      });
+
+      const job: Promise<void> = this.runVerificationJobWithRetry({
+        organizationId: params.actor.organizationId,
+        projectId: params.projectId,
+        report,
+        reportVersion,
+        verificationId,
+        queuedAt,
+        headers: params.headers,
         language: inferReportLanguage(report),
       })
         .then(() => undefined)
@@ -353,7 +434,7 @@ export class WorkReportAiService {
   }
 
   /**
-   * Capability 2B: Read latest verification result for a report.
+   * Capability 2B: Read latest verification result bound to the report's current version & active run ID.
    */
   async getVerification(
     headers: CaptureRequestHeaders,
@@ -364,23 +445,46 @@ export class WorkReportAiService {
     const report = await this.findScopedReport(actor, projectId, reportId);
     this.assertCanReadReport(actor, report);
 
-    const latest = await this.db
-      .collection<StoredVerificationDoc>(
-        WORK_REPORT_AI_VERIFICATIONS_COLLECTION,
-      )
-      .findOne(
-        {
-          organizationId: new Types.ObjectId(
-            actor.organizationId.toLowerCase(),
-          ),
-          projectId: new Types.ObjectId(projectId.toLowerCase()),
-          reportId: report._id,
-        },
-        { sort: { createdAt: -1, _id: -1 } },
-      );
+    const orgObjId = new Types.ObjectId(actor.organizationId.toLowerCase());
+    const projObjId = new Types.ObjectId(projectId.toLowerCase());
+    const currentVersion = reportVersionOf(report);
+    const verifications = this.db.collection<StoredVerificationDoc>(
+      WORK_REPORT_AI_VERIFICATIONS_COLLECTION,
+    );
 
-    if (!latest) return null;
-    return this.serializeVerification(latest);
+    const activeSummary = extractSummaryForVersion(
+      report.provenance,
+      currentVersion,
+    );
+    if (
+      activeSummary?.verificationId &&
+      isObjectId(activeSummary.verificationId)
+    ) {
+      const exact = await verifications.findOne({
+        _id: new Types.ObjectId(activeSummary.verificationId.toLowerCase()),
+        organizationId: orgObjId,
+        projectId: projObjId,
+        reportId: report._id,
+        reportVersion: currentVersion,
+      });
+      if (exact) {
+        return this.serializeVerification(exact);
+      }
+    }
+
+    const latestForVersion = await verifications.findOne(
+      {
+        organizationId: orgObjId,
+        projectId: projObjId,
+        reportId: report._id,
+        reportVersion: currentVersion,
+      },
+      { sort: { queuedAt: -1, createdAt: -1, _id: -1 } },
+    );
+
+    if (!latestForVersion) return null;
+    if (latestForVersion.reportVersion !== currentVersion) return null;
+    return this.serializeVerification(latestForVersion);
   }
 
   /**
@@ -396,204 +500,674 @@ export class WorkReportAiService {
     const report = await this.findScopedReport(actor, projectId, reportId);
     this.assertCanReadReport(actor, report);
 
-    const now = new Date();
-    const periodStart = asDate(report.periodStart, now);
-    const periodEnd = asDate(report.periodEnd, now);
-    const memberUserId = report.memberUserId.toHexString().toLowerCase();
+    const queuedAt = new Date();
+    const verificationId = new Types.ObjectId();
+    const reportVersion = reportVersionOf(report);
 
-    const evidence = await this.evidenceCollector.collectForPeriod({
-      organizationId: actor.organizationId,
-      projectId: actor.projectId,
-      authorUserId: memberUserId,
-      periodStart,
-      periodEnd,
-      headers,
-    });
-
-    return this.executeAndPersistVerification({
+    await this.initializePendingVerificationRun({
       organizationId: actor.organizationId,
       projectId: actor.projectId,
       report,
-      evidence,
-      queuedAt: now,
+      reportVersion,
+      verificationId,
+      queuedAt,
+    });
+
+    return this.runVerificationJobWithRetry({
+      organizationId: actor.organizationId,
+      projectId: actor.projectId,
+      report,
+      reportVersion,
+      verificationId,
+      queuedAt,
+      headers,
       language: options.language ?? inferReportLanguage(report),
+      maxAttemptsOverride: 1,
     });
   }
 
-  private async executeAndPersistVerification(params: {
+  private async initializePendingVerificationRun(params: {
     organizationId: string;
     projectId: string;
     report: StoredWorkReportDoc;
-    evidence: WorkReportCollectedEvidence;
+    reportVersion: number;
+    verificationId: Types.ObjectId;
     queuedAt: Date;
-    language?: WorkReportAiLanguage;
-  }): Promise<WorkReportVerificationRecord> {
-    const reportId = params.report._id.toHexString().toLowerCase();
-    const memberUserId = params.report.memberUserId.toHexString().toLowerCase();
-    const reportVersion = Math.max(
-      1,
-      Number(params.report.currentVersionNumber ?? 1),
+  }): Promise<void> {
+    const verificationIdHex = params.verificationId.toHexString().toLowerCase();
+    const pendingDoc: StoredVerificationDoc = {
+      _id: params.verificationId,
+      organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
+      projectId: new Types.ObjectId(params.projectId.toLowerCase()),
+      reportId: params.report._id,
+      memberUserId: params.report.memberUserId,
+      reportVersion: params.reportVersion,
+      status: 'PENDING',
+      overallVerdict: 'PENDING',
+      counts: emptyCounts(),
+      claims: [],
+      hiddenBlockers: [],
+      verifiedTaskIds: [],
+      evidenceSummary: emptyEvidenceSummary(),
+      embeddingBackend: 'LOCAL_HASHED_NGRAM',
+      queuedAt: params.queuedAt,
+      createdAt: params.queuedAt,
+      updatedAt: params.queuedAt,
+    };
+
+    const verifications = this.db.collection<StoredVerificationDoc>(
+      WORK_REPORT_AI_VERIFICATIONS_COLLECTION,
     );
-    const now = new Date();
-    const verificationId = new Types.ObjectId();
+    await verifications.insertOne(pendingDoc);
 
-    try {
-      const output = await this.driftVerifier.verify({
-        authorUserId: memberUserId,
-        title: params.report.title ?? '',
-        contentMarkdown: params.report.contentMarkdown ?? '',
-        language: params.language ?? inferReportLanguage(params.report),
-        legacyFields: {
-          accomplishments: params.report.accomplishments,
-          approach: params.report.approach,
-          reason: params.report.reason,
-          blockers: params.report.blockers,
-          nextSteps: params.report.nextSteps,
-        },
-        evidence: params.evidence,
-      });
+    const pendingSummary: WorkReportVerificationSummary = {
+      verificationId: verificationIdHex,
+      reportVersion: params.reportVersion,
+      status: 'PENDING',
+      overallVerdict: 'PENDING',
+      counts: emptyCounts(),
+      verifiedTaskIds: [],
+      queuedAt: params.queuedAt.toISOString(),
+    };
 
-      const doc: StoredVerificationDoc = {
-        _id: verificationId,
-        organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
-        projectId: new Types.ObjectId(params.projectId.toLowerCase()),
-        reportId: params.report._id,
-        memberUserId: params.report.memberUserId,
-        reportVersion,
-        status: 'COMPLETED',
-        overallVerdict: output.overallVerdict,
-        mode: output.mode,
-        counts: output.counts,
-        claims: output.claims,
-        hiddenBlockers: output.hiddenBlockers,
-        verifiedTaskIds: output.verifiedTaskIds,
-        evidenceSummary: output.evidenceSummary,
-        embeddingBackend: output.embeddingBackend,
-        ...(output.security ? { security: output.security } : {}),
-        queuedAt: params.queuedAt,
-        completedAt: now,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      await this.db
-        .collection<StoredVerificationDoc>(
-          WORK_REPORT_AI_VERIFICATIONS_COLLECTION,
-        )
-        .insertOne(doc);
-
-      const summary: WorkReportVerificationSummary = {
-        verificationId: verificationId.toHexString().toLowerCase(),
-        reportVersion,
-        status: 'COMPLETED',
-        overallVerdict: output.overallVerdict,
-        mode: output.mode,
-        counts: output.counts,
-        verifiedTaskIds: output.verifiedTaskIds,
-        queuedAt: params.queuedAt.toISOString(),
-        completedAt: now.toISOString(),
-      };
-
-      await this.persistReportVerificationSummary(
-        params.organizationId,
-        params.projectId,
-        reportId,
-        summary,
-      );
-
-      return this.serializeVerification(doc);
-    } catch (error) {
-      const isSensitiveBlocked = error instanceof SensitiveDataBlockedException;
-      const status: WorkReportVerificationRecord['status'] = isSensitiveBlocked
-        ? 'BLOCKED_SENSITIVE_DATA'
-        : 'FAILED';
-      const errorCode = isSensitiveBlocked
-        ? 'SENSITIVE_DATA_BLOCKED'
-        : 'VERIFICATION_FAILED';
-
-      const failedDoc: StoredVerificationDoc = {
-        _id: verificationId,
-        organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
-        projectId: new Types.ObjectId(params.projectId.toLowerCase()),
-        reportId: params.report._id,
-        memberUserId: params.report.memberUserId,
-        reportVersion,
-        status,
-        overallVerdict: 'NEEDS_ATTENTION',
-        counts: {
-          verified: 0,
-          statusConflict: 0,
-          hiddenBlocker: 0,
-          lowEvidence: 0,
-        },
-        claims: [],
-        hiddenBlockers: [],
-        verifiedTaskIds: [],
-        evidenceSummary: {
-          tasksTouchedCount: 0,
-          tasksCompletedCount: 0,
-          tasksInProgressCount: 0,
-          tasksBlockedCount: 0,
-          tasksOverdueCount: 0,
-          eventsCount: 0,
-          worklogsCount: 0,
-          totalLoggedMinutes: 0,
-          taskNotesCount: 0,
-        },
-        embeddingBackend: 'LOCAL_HASHED_NGRAM',
-        queuedAt: params.queuedAt,
-        completedAt: now,
-        errorCode,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      await this.db
-        .collection<StoredVerificationDoc>(
-          WORK_REPORT_AI_VERIFICATIONS_COLLECTION,
-        )
-        .insertOne(failedDoc)
-        .catch(() => undefined);
-
-      await this.persistReportVerificationSummary(
-        params.organizationId,
-        params.projectId,
-        reportId,
-        {
-          verificationId: verificationId.toHexString().toLowerCase(),
-          reportVersion,
-          status,
-          overallVerdict: 'NEEDS_ATTENTION',
-          counts: failedDoc.counts,
-          verifiedTaskIds: [],
-          queuedAt: params.queuedAt.toISOString(),
-          completedAt: now.toISOString(),
-          errorCode,
-        },
-      ).catch(() => undefined);
-
-      return this.serializeVerification(failedDoc);
-    }
+    await this.claimReportVerificationSummary({
+      organizationId: params.organizationId,
+      projectId: params.projectId,
+      reportId: params.report._id.toHexString().toLowerCase(),
+      reportVersion: params.reportVersion,
+      summary: pendingSummary,
+    });
   }
 
-  private async persistReportVerificationSummary(
-    organizationId: string,
-    projectId: string,
-    reportId: string,
-    summary: WorkReportVerificationSummary,
+  private async runVerificationJobWithRetry(params: {
+    organizationId: string;
+    projectId: string;
+    report: StoredWorkReportDoc;
+    reportVersion: number;
+    verificationId: Types.ObjectId;
+    queuedAt: Date;
+    headers: CaptureRequestHeaders;
+    language: WorkReportAiLanguage;
+    maxAttemptsOverride?: number;
+  }): Promise<WorkReportVerificationRecord> {
+    const attempts = Math.max(
+      1,
+      params.maxAttemptsOverride ?? this.maxAttempts,
+    );
+    const periodStart = asDate(params.report.periodStart, params.queuedAt);
+    const periodEnd = asDate(params.report.periodEnd, params.queuedAt);
+    const memberUserId = params.report.memberUserId.toHexString().toLowerCase();
+    const reportScope =
+      params.report.reportScope === 'LEADER' ? 'LEADER' : 'MEMBER';
+
+    try {
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        let evidence: WorkReportCollectedEvidence;
+        try {
+          evidence = await this.evidenceCollector.collectForPeriod({
+            organizationId: params.organizationId,
+            projectId: params.projectId,
+            authorUserId: reportScope === 'LEADER' ? null : memberUserId,
+            periodStart,
+            periodEnd,
+            headers: params.headers,
+          });
+        } catch (error) {
+          this.logger.warn(
+            `Evidence collection failed (attempt ${attempt}/${attempts}) for report ${params.report._id.toHexString()}: ${error instanceof Error ? error.message : 'unknown'}`,
+          );
+          if (attempt < attempts) {
+            await sleep(this.retryBaseDelayMs * Math.pow(2, attempt - 1));
+            continue;
+          }
+          return this.finalizeNonCompletedRun({
+            organizationId: params.organizationId,
+            projectId: params.projectId,
+            report: params.report,
+            reportVersion: params.reportVersion,
+            verificationId: params.verificationId,
+            queuedAt: params.queuedAt,
+            status: 'FAILED',
+            errorCode: 'EVIDENCE_COLLECTION_FAILED',
+          });
+        }
+
+        if (
+          evidence.taskEvidenceStatus &&
+          !evidence.taskEvidenceStatus.available
+        ) {
+          const errorCode =
+            evidence.taskEvidenceStatus.errorCode ??
+            'TASK_EVIDENCE_UNAVAILABLE';
+          if (evidence.taskEvidenceStatus.retryable && attempt < attempts) {
+            await sleep(this.retryBaseDelayMs * Math.pow(2, attempt - 1));
+            continue;
+          }
+          return this.finalizeNonCompletedRun({
+            organizationId: params.organizationId,
+            projectId: params.projectId,
+            report: params.report,
+            reportVersion: params.reportVersion,
+            verificationId: params.verificationId,
+            queuedAt: params.queuedAt,
+            status: 'EVIDENCE_UNAVAILABLE',
+            errorCode,
+          });
+        }
+
+        try {
+          const output = await this.driftVerifier.verify({
+            authorUserId: memberUserId,
+            title: params.report.title ?? '',
+            contentMarkdown: params.report.contentMarkdown ?? '',
+            language: params.language,
+            legacyFields: {
+              accomplishments: params.report.accomplishments,
+              approach: params.report.approach,
+              reason: params.report.reason,
+              blockers: params.report.blockers,
+              nextSteps: params.report.nextSteps,
+            },
+            evidence,
+          });
+
+          return await this.finalizeCompletedRun({
+            organizationId: params.organizationId,
+            projectId: params.projectId,
+            report: params.report,
+            reportVersion: params.reportVersion,
+            verificationId: params.verificationId,
+            queuedAt: params.queuedAt,
+            output,
+          });
+        } catch (error) {
+          if (error instanceof SensitiveDataBlockedException) {
+            return this.finalizeNonCompletedRun({
+              organizationId: params.organizationId,
+              projectId: params.projectId,
+              report: params.report,
+              reportVersion: params.reportVersion,
+              verificationId: params.verificationId,
+              queuedAt: params.queuedAt,
+              status: 'BLOCKED_SENSITIVE_DATA',
+              errorCode: 'SENSITIVE_DATA_BLOCKED',
+            });
+          }
+          if (attempt < attempts) {
+            await sleep(this.retryBaseDelayMs * Math.pow(2, attempt - 1));
+            continue;
+          }
+          return this.finalizeNonCompletedRun({
+            organizationId: params.organizationId,
+            projectId: params.projectId,
+            report: params.report,
+            reportVersion: params.reportVersion,
+            verificationId: params.verificationId,
+            queuedAt: params.queuedAt,
+            status: 'FAILED',
+            errorCode: 'VERIFICATION_FAILED',
+          });
+        }
+      }
+    } catch (unexpectedError) {
+      this.logger.warn(
+        `Unexpected verification failure for report ${params.report._id.toHexString()}: ${unexpectedError instanceof Error ? unexpectedError.message : 'unknown'}`,
+      );
+    }
+
+    return this.finalizeNonCompletedRun({
+      organizationId: params.organizationId,
+      projectId: params.projectId,
+      report: params.report,
+      reportVersion: params.reportVersion,
+      verificationId: params.verificationId,
+      queuedAt: params.queuedAt,
+      status: 'FAILED',
+      errorCode: 'VERIFICATION_FAILED',
+    });
+  }
+
+  private async upsertVerificationDocument(
+    doc: StoredVerificationDoc,
   ): Promise<void> {
-    await this.db.collection('work_reports').updateOne(
+    const col = this.db.collection<StoredVerificationDoc>(
+      WORK_REPORT_AI_VERIFICATIONS_COLLECTION,
+    );
+    if (typeof col.updateOne === 'function') {
+      const { _id, ...rest } = doc;
+      await col.updateOne({ _id }, { $set: rest }, { upsert: true });
+      return;
+    }
+    await col.insertOne(doc);
+  }
+
+  private async finalizeCompletedRun(params: {
+    organizationId: string;
+    projectId: string;
+    report: StoredWorkReportDoc;
+    reportVersion: number;
+    verificationId: Types.ObjectId;
+    queuedAt: Date;
+    output: Awaited<ReturnType<WorkReportDriftVerifier['verify']>>;
+  }): Promise<WorkReportVerificationRecord> {
+    const now = new Date();
+    const reportId = params.report._id.toHexString().toLowerCase();
+    const verificationIdHex = params.verificationId.toHexString().toLowerCase();
+
+    const doc: StoredVerificationDoc = {
+      _id: params.verificationId,
+      organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
+      projectId: new Types.ObjectId(params.projectId.toLowerCase()),
+      reportId: params.report._id,
+      memberUserId: params.report.memberUserId,
+      reportVersion: params.reportVersion,
+      status: 'COMPLETED',
+      overallVerdict: params.output.overallVerdict,
+      mode: params.output.mode,
+      counts: params.output.counts,
+      claims: params.output.claims,
+      hiddenBlockers: params.output.hiddenBlockers,
+      verifiedTaskIds: params.output.verifiedTaskIds,
+      evidenceSummary: params.output.evidenceSummary,
+      embeddingBackend: params.output.embeddingBackend,
+      ...(params.output.security ? { security: params.output.security } : {}),
+      queuedAt: params.queuedAt,
+      completedAt: now,
+      createdAt: params.queuedAt,
+      updatedAt: now,
+    };
+
+    await this.upsertVerificationDocument(doc);
+
+    const summary: WorkReportVerificationSummary = {
+      verificationId: verificationIdHex,
+      reportVersion: params.reportVersion,
+      status: 'COMPLETED',
+      overallVerdict: params.output.overallVerdict,
+      mode: params.output.mode,
+      counts: params.output.counts,
+      verifiedTaskIds: params.output.verifiedTaskIds,
+      queuedAt: params.queuedAt.toISOString(),
+      completedAt: now.toISOString(),
+    };
+
+    const applied = await this.finalizeReportVerificationSummary({
+      organizationId: params.organizationId,
+      projectId: params.projectId,
+      reportId,
+      reportVersion: params.reportVersion,
+      verificationId: verificationIdHex,
+      summary,
+    });
+
+    if (applied && params.output.verifiedTaskIds.length > 0) {
+      await this.enqueueLateVerifiedTaskLinksSyncIfApproved({
+        organizationId: params.organizationId,
+        projectId: params.projectId,
+        reportId,
+        reportVersion: params.reportVersion,
+        verificationId: verificationIdHex,
+        verifiedTaskIds: params.output.verifiedTaskIds,
+      }).catch((err: unknown) => {
+        this.logger.warn(
+          `Failed to enqueue late SAG task links sync for report ${reportId}: ${err instanceof Error ? err.message : 'unknown'}`,
+        );
+      });
+    }
+
+    return this.serializeVerification(doc);
+  }
+
+  private async finalizeNonCompletedRun(params: {
+    organizationId: string;
+    projectId: string;
+    report: StoredWorkReportDoc;
+    reportVersion: number;
+    verificationId: Types.ObjectId;
+    queuedAt: Date;
+    status: 'BLOCKED_SENSITIVE_DATA' | 'EVIDENCE_UNAVAILABLE' | 'FAILED';
+    errorCode: string;
+  }): Promise<WorkReportVerificationRecord> {
+    const now = new Date();
+    const reportId = params.report._id.toHexString().toLowerCase();
+    const verificationIdHex = params.verificationId.toHexString().toLowerCase();
+
+    const doc: StoredVerificationDoc = {
+      _id: params.verificationId,
+      organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
+      projectId: new Types.ObjectId(params.projectId.toLowerCase()),
+      reportId: params.report._id,
+      memberUserId: params.report.memberUserId,
+      reportVersion: params.reportVersion,
+      status: params.status,
+      overallVerdict: 'NEEDS_ATTENTION',
+      counts: emptyCounts(),
+      claims: [],
+      hiddenBlockers: [],
+      verifiedTaskIds: [],
+      evidenceSummary: emptyEvidenceSummary(),
+      embeddingBackend: 'LOCAL_HASHED_NGRAM',
+      queuedAt: params.queuedAt,
+      completedAt: now,
+      errorCode: params.errorCode,
+      createdAt: params.queuedAt,
+      updatedAt: now,
+    };
+
+    await this.upsertVerificationDocument(doc).catch(() => undefined);
+
+    await this.finalizeReportVerificationSummary({
+      organizationId: params.organizationId,
+      projectId: params.projectId,
+      reportId,
+      reportVersion: params.reportVersion,
+      verificationId: verificationIdHex,
+      summary: {
+        verificationId: verificationIdHex,
+        reportVersion: params.reportVersion,
+        status: params.status,
+        overallVerdict: 'NEEDS_ATTENTION',
+        counts: doc.counts,
+        verifiedTaskIds: [],
+        queuedAt: params.queuedAt.toISOString(),
+        completedAt: now.toISOString(),
+        errorCode: params.errorCode,
+      },
+    }).catch(() => undefined);
+
+    return this.serializeVerification(doc);
+  }
+
+  /**
+   * Claims `work_reports.provenance.aiVerification` for a newly started run of `reportVersion`.
+   * Rejects stale claims if the report has already moved to a newer version.
+   */
+  private async claimReportVerificationSummary(params: {
+    organizationId: string;
+    projectId: string;
+    reportId: string;
+    reportVersion: number;
+    summary: WorkReportVerificationSummary;
+  }): Promise<boolean> {
+    const res = await this.db.collection('work_reports').updateOne(
       {
-        _id: new Types.ObjectId(reportId.toLowerCase()),
-        organizationId: new Types.ObjectId(organizationId.toLowerCase()),
-        projectId: new Types.ObjectId(projectId.toLowerCase()),
+        _id: new Types.ObjectId(params.reportId.toLowerCase()),
+        organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
+        projectId: new Types.ObjectId(params.projectId.toLowerCase()),
+        $and: [
+          buildReportVersionMatch(params.reportVersion),
+          {
+            $or: [
+              { 'provenance.aiVerification': { $exists: false } },
+              {
+                'provenance.aiVerification.reportVersion': {
+                  $lte: params.reportVersion,
+                },
+              },
+            ],
+          },
+        ],
       },
       {
         $set: {
-          'provenance.aiVerification': summary,
+          'provenance.aiVerification': params.summary,
         },
       },
     );
+    return (res?.matchedCount ?? res?.modifiedCount ?? 1) > 0;
+  }
+
+  /**
+   * Atomically updates `work_reports.provenance.aiVerification` ONLY when the report is still
+   * at `reportVersion` and this exact `verificationId` is still the active run.
+   * Prevents slow/older runs from overwriting a newer run or newer report version.
+   */
+  private async finalizeReportVerificationSummary(params: {
+    organizationId: string;
+    projectId: string;
+    reportId: string;
+    reportVersion: number;
+    verificationId: string;
+    summary: WorkReportVerificationSummary;
+  }): Promise<boolean> {
+    const res = await this.db.collection('work_reports').updateOne(
+      {
+        _id: new Types.ObjectId(params.reportId.toLowerCase()),
+        organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
+        projectId: new Types.ObjectId(params.projectId.toLowerCase()),
+        $and: [
+          buildReportVersionMatch(params.reportVersion),
+          {
+            'provenance.aiVerification.verificationId': params.verificationId,
+            'provenance.aiVerification.reportVersion': params.reportVersion,
+          },
+        ],
+      },
+      {
+        $set: {
+          'provenance.aiVerification': params.summary,
+        },
+      },
+    );
+    return (res?.matchedCount ?? res?.modifiedCount ?? 1) > 0;
+  }
+
+  /**
+   * Idempotent late-arrival SAG enrichment: if a verification for `reportVersion` completes
+   * AFTER the report was already APPROVED at that same version, enqueue a deduplicated
+   * KNOWLEDGE_SOURCE_REPLACED outbox event so SAG receives the verified ATTACHED_TO_TASK links.
+   */
+  private async enqueueLateVerifiedTaskLinksSyncIfApproved(params: {
+    organizationId: string;
+    projectId: string;
+    reportId: string;
+    reportVersion: number;
+    verificationId: string;
+    verifiedTaskIds: readonly string[];
+  }): Promise<void> {
+    const verifiedTaskLinksHash = computeVerifiedTaskIdsHash(
+      params.verifiedTaskIds,
+    );
+    if (!verifiedTaskLinksHash) return;
+
+    const liveReport = await this.db
+      .collection<StoredWorkReportDoc>('work_reports')
+      .findOne({
+        _id: new Types.ObjectId(params.reportId.toLowerCase()),
+        organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
+        projectId: new Types.ObjectId(params.projectId.toLowerCase()),
+      });
+    if (!liveReport) return;
+    if (liveReport.status !== 'APPROVED') return;
+    if (reportVersionOf(liveReport) !== params.reportVersion) return;
+
+    const existingSync =
+      liveReport.provenance?.knowledgeSync &&
+      typeof liveReport.provenance.knowledgeSync === 'object' &&
+      !Array.isArray(liveReport.provenance.knowledgeSync)
+        ? (liveReport.provenance.knowledgeSync as Record<string, unknown>)
+        : undefined;
+    if (
+      Number(existingSync?.version) === params.reportVersion &&
+      existingSync?.verifiedTaskLinksHash === verifiedTaskLinksHash
+    ) {
+      return;
+    }
+
+    const outbox = this.db.collection(OUTBOX_COLLECTION);
+    if (
+      typeof outbox.findOne !== 'function' ||
+      typeof outbox.insertOne !== 'function'
+    ) {
+      return;
+    }
+
+    const pendingApproved = await outbox.findOne({
+      aggregateType: 'WORK_REPORT',
+      aggregateId: params.reportId,
+      eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+      'payload.version': params.reportVersion,
+      status: 'PENDING',
+    });
+    if (pendingApproved) {
+      // The pending approval event has not executed yet and will pick up verifiedTaskIds automatically.
+      return;
+    }
+
+    const existingEnrichment = await outbox.findOne({
+      aggregateType: 'WORK_REPORT',
+      aggregateId: params.reportId,
+      eventName: 'KNOWLEDGE_SOURCE_REPLACED',
+      'payload.version': params.reportVersion,
+      'payload.reason': WORK_REPORT_VERIFIED_TASK_LINKS_REASON,
+      'payload.verifiedTaskLinksHash': verifiedTaskLinksHash,
+      status: { $in: ['PENDING', 'PUBLISHED'] },
+    });
+    if (existingEnrichment) {
+      return;
+    }
+
+    const now = new Date();
+    await outbox.insertOne({
+      eventName: 'KNOWLEDGE_SOURCE_REPLACED',
+      aggregateType: 'WORK_REPORT',
+      aggregateId: params.reportId,
+      payload: {
+        sourceType: 'PERIODIC_REPORT',
+        sourceId: params.reportId,
+        organizationId: params.organizationId,
+        projectId: params.projectId,
+        version: params.reportVersion,
+        verificationId: params.verificationId,
+        verifiedTaskLinksHash,
+        reason: WORK_REPORT_VERIFIED_TASK_LINKS_REASON,
+      },
+      status: 'PENDING',
+      occurredAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    if (this.queueRuntime) {
+      await this.queueRuntime
+        .add(
+          QUEUE_NAMES.ingestion,
+          'knowledge-outbox-sync',
+          {
+            event: 'KNOWLEDGE_SOURCE_REPLACED',
+            payload: {
+              projectId: params.projectId,
+              documentId: params.reportId,
+              version: params.reportVersion,
+            },
+          },
+          {
+            jobId: `knowledge:${params.reportId}:KNOWLEDGE_SOURCE_REPLACED:v${params.reportVersion}:links:${verifiedTaskLinksHash}`,
+          },
+        )
+        .catch(() => undefined);
+    }
+  }
+
+  /**
+   * Computes exact full-period coverage in MongoDB without being capped by the AI input slice limit.
+   */
+  private async aggregatePeriodCoverage(
+    periodFilter: Record<string, unknown>,
+    fallbackDocs: readonly StoredWorkReportDoc[],
+    fallbackVerifications: ReadonlyMap<string, WorkReportVerificationRecord>,
+  ): Promise<PeriodPulseResult['coverage']> {
+    const reportsCol = this.db.collection<StoredWorkReportDoc>('work_reports');
+    if (typeof reportsCol.aggregate === 'function') {
+      const rows = await reportsCol
+        .aggregate<{
+          totalReports?: number;
+          approvedCount?: number;
+          pendingReviewCount?: number;
+          verifiedReportsCount?: number;
+        }>([
+          { $match: periodFilter },
+          {
+            $group: {
+              _id: null,
+              totalReports: { $sum: 1 },
+              approvedCount: {
+                $sum: { $cond: [{ $eq: ['$status', 'APPROVED'] }, 1, 0] },
+              },
+              pendingReviewCount: {
+                $sum: {
+                  $cond: [{ $eq: ['$status', 'PENDING_REVIEW'] }, 1, 0],
+                },
+              },
+              verifiedReportsCount: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        {
+                          $eq: [
+                            '$provenance.aiVerification.status',
+                            'COMPLETED',
+                          ],
+                        },
+                        {
+                          $eq: [
+                            {
+                              $ifNull: [
+                                '$provenance.aiVerification.reportVersion',
+                                1,
+                              ],
+                            },
+                            { $ifNull: ['$currentVersionNumber', 1] },
+                          ],
+                        },
+                      ],
+                    },
+                    1,
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray();
+      const agg = rows[0];
+      const totalReports = Number(agg?.totalReports ?? 0);
+      const approvedCount = Number(agg?.approvedCount ?? 0);
+      const pendingReviewCount = Number(agg?.pendingReviewCount ?? 0);
+      const submittedCount = approvedCount + pendingReviewCount;
+      const verifiedReportsCount = Number(agg?.verifiedReportsCount ?? 0);
+      return {
+        totalReports,
+        submittedCount,
+        approvedCount,
+        pendingReviewCount,
+        overdueOrDraftCount: Math.max(0, totalReports - submittedCount),
+        verifiedReportsCount,
+      };
+    }
+
+    const totalReports = fallbackDocs.length;
+    const approvedCount = fallbackDocs.filter(
+      (r) => r.status === 'APPROVED',
+    ).length;
+    const pendingReviewCount = fallbackDocs.filter(
+      (r) => r.status === 'PENDING_REVIEW',
+    ).length;
+    const submittedCount = approvedCount + pendingReviewCount;
+    const verifiedReportsCount = fallbackDocs.filter((r) => {
+      const id = r._id.toHexString().toLowerCase();
+      return fallbackVerifications.get(id)?.status === 'COMPLETED';
+    }).length;
+    return {
+      totalReports,
+      submittedCount,
+      approvedCount,
+      pendingReviewCount,
+      overdueOrDraftCount: Math.max(0, totalReports - submittedCount),
+      verifiedReportsCount,
+    };
   }
 
   /**
@@ -643,26 +1217,45 @@ export class WorkReportAiService {
     );
     const effectiveStart = targetPeriodStart ?? fallbackPeriodStart;
 
+    const periodFilter: Record<string, unknown> = {
+      organizationId: orgObjId,
+      projectId: projObjId,
+      reportScope: 'MEMBER',
+      ...(targetPeriodStart ? { periodStart: targetPeriodStart } : {}),
+    };
+
     const memberReportDocs = (await this.db
       .collection<StoredWorkReportDoc>('work_reports')
-      .find({
-        organizationId: orgObjId,
-        projectId: projObjId,
-        reportScope: 'MEMBER',
-        ...(targetPeriodStart ? { periodStart: targetPeriodStart } : {}),
-      })
+      .find(periodFilter)
       .sort({ updatedAt: -1 })
-      .limit(100)
+      .limit(MAX_AI_PULSE_REPORTS)
       .toArray()) as StoredWorkReportDoc[];
 
     const effectiveEnd = memberReportDocs[0]?.periodEnd
       ? asDate(memberReportDocs[0].periodEnd, now)
       : now;
 
-    // Fetch latest verification per member report
-    const reportObjectIds = memberReportDocs.map((r) => r._id);
+    // Fetch verifications strictly bound to each report's current version & active verificationId
+    const expectedVersionByReportId = new Map<string, number>();
+    const expectedVerificationIdByReportId = new Map<string, string>();
+    const reportVersionOrFilter: Array<Record<string, unknown>> = [];
+
+    for (const doc of memberReportDocs) {
+      const rId = doc._id.toHexString().toLowerCase();
+      const ver = reportVersionOf(doc);
+      expectedVersionByReportId.set(rId, ver);
+      const summary = extractSummaryForVersion(doc.provenance, ver);
+      if (summary?.verificationId && isObjectId(summary.verificationId)) {
+        expectedVerificationIdByReportId.set(
+          rId,
+          summary.verificationId.toLowerCase(),
+        );
+      }
+      reportVersionOrFilter.push({ reportId: doc._id, reportVersion: ver });
+    }
+
     const verificationRows =
-      reportObjectIds.length > 0
+      reportVersionOrFilter.length > 0
         ? ((await this.db
             .collection<StoredVerificationDoc>(
               WORK_REPORT_AI_VERIFICATIONS_COLLECTION,
@@ -670,9 +1263,9 @@ export class WorkReportAiService {
             .find({
               organizationId: orgObjId,
               projectId: projObjId,
-              reportId: { $in: reportObjectIds },
+              $or: reportVersionOrFilter,
             })
-            .sort({ createdAt: -1, _id: -1 })
+            .sort({ queuedAt: -1, createdAt: -1, _id: -1 })
             .toArray()) as StoredVerificationDoc[])
         : [];
 
@@ -680,12 +1273,40 @@ export class WorkReportAiService {
       string,
       WorkReportVerificationRecord
     >();
+    // Pass 1: exact match on active verificationId + current reportVersion
     for (const row of verificationRows) {
-      const key = row.reportId.toHexString().toLowerCase();
-      if (!latestVerificationByReportId.has(key)) {
-        latestVerificationByReportId.set(key, this.serializeVerification(row));
+      const reportKey = row.reportId.toHexString().toLowerCase();
+      const expectedVer = expectedVersionByReportId.get(reportKey);
+      if (expectedVer === undefined || row.reportVersion !== expectedVer) {
+        continue;
+      }
+      const expectedVid = expectedVerificationIdByReportId.get(reportKey);
+      if (expectedVid && row._id.toHexString().toLowerCase() === expectedVid) {
+        latestVerificationByReportId.set(
+          reportKey,
+          this.serializeVerification(row),
+        );
       }
     }
+    // Pass 2: fallback to newest verification matching current reportVersion when no verificationId pointer exists
+    for (const row of verificationRows) {
+      const reportKey = row.reportId.toHexString().toLowerCase();
+      if (latestVerificationByReportId.has(reportKey)) continue;
+      const expectedVer = expectedVersionByReportId.get(reportKey);
+      if (expectedVer === undefined || row.reportVersion !== expectedVer) {
+        continue;
+      }
+      latestVerificationByReportId.set(
+        reportKey,
+        this.serializeVerification(row),
+      );
+    }
+
+    const fullPeriodCoverage = await this.aggregatePeriodCoverage(
+      periodFilter,
+      memberReportDocs,
+      latestVerificationByReportId,
+    );
 
     // Resolve member display names via roster (best-effort)
     const memberNameById = new Map<string, string>();
@@ -735,6 +1356,7 @@ export class WorkReportAiService {
       language: options.language === 'en' ? 'en' : 'vi',
       memberReports,
       projectTasks: projectEvidence.taskSnapshot.tasks,
+      coverageOverride: fullPeriodCoverage,
     });
   }
 

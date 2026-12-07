@@ -12,7 +12,11 @@ export type DriftClaimVerdict =
   'VERIFIED' | 'STATUS_CONFLICT' | 'HIDDEN_BLOCKER' | 'LOW_EVIDENCE';
 
 export type WorkReportVerificationStatus =
-  'PENDING' | 'COMPLETED' | 'BLOCKED_SENSITIVE_DATA' | 'FAILED';
+  | 'PENDING'
+  | 'COMPLETED'
+  | 'BLOCKED_SENSITIVE_DATA'
+  | 'EVIDENCE_UNAVAILABLE'
+  | 'FAILED';
 
 export type WorkReportOverallVerdict =
   'PENDING' | 'ALIGNED' | 'NEEDS_ATTENTION' | 'HIGH_DRIFT';
@@ -29,9 +33,17 @@ export interface WorkReportNoteEvidenceItem {
   createdAt: string;
 }
 
+export interface WorkReportTaskEvidenceStatus {
+  available: boolean;
+  source: 'MONOLITH_CONTRACT' | 'TASK_SERVICE_HTTP' | 'UNAVAILABLE';
+  errorCode?: string;
+  retryable?: boolean;
+}
+
 export interface WorkReportCollectedEvidence {
   taskSnapshot: WorkReportTaskEvidenceSnapshot;
   taskNotes: WorkReportNoteEvidenceItem[];
+  taskEvidenceStatus?: WorkReportTaskEvidenceStatus;
 }
 
 export interface WorkReportDraftCitation {

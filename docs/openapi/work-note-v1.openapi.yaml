@@ -1293,7 +1293,7 @@ components:
       properties:
         verificationId: { $ref: '#/components/schemas/ObjectId' }
         reportVersion: { type: integer, minimum: 1 }
-        status: { type: string, enum: [PENDING, COMPLETED, BLOCKED_SENSITIVE_DATA, FAILED] }
+        status: { type: string, enum: [PENDING, COMPLETED, BLOCKED_SENSITIVE_DATA, EVIDENCE_UNAVAILABLE, FAILED] }
         overallVerdict: { type: string, enum: [PENDING, ALIGNED, NEEDS_ATTENTION, HIGH_DRIFT] }
         mode: { type: string, enum: [LLM_HYBRID, SYMBOLIC_FALLBACK] }
         counts:

@@ -207,6 +207,76 @@ describe('Work Report AI Core (Embedding, LLM Security, Auto-Draft, Drift Verifi
       expect(res.vectors).toHaveLength(1);
       expect(res.vectors[0]?.length).toBe(512);
     });
+
+    it('chunks batches >128 texts and preserves every vector in exact 1-to-1 input order even when API returns out-of-order indices', async () => {
+      const inputs = Array.from({ length: 160 }, (_, idx) => `item-${idx}`);
+      const fetchMock = jest
+        .fn()
+        .mockImplementation((_url: unknown, init?: { body?: string }) => {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+            input: string[];
+          };
+          const chunk = parsed.input;
+          // Return chunk entries in reversed order with explicit `index`
+          const data = chunk
+            .map((text, idx) => {
+              const idNum = Number(text.replace('item-', ''));
+              return { index: idx, embedding: [idNum, idNum + 0.5] };
+            })
+            .reverse();
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ data }),
+          });
+        });
+
+      const client = new WorkReportEmbeddingClient(
+        mockConfig({
+          WORK_REPORT_AI_ENABLED: true,
+          WORK_REPORT_AI_EMBEDDING_BASE_URL: 'https://embed.example.com/v1',
+          WORK_REPORT_AI_EMBEDDING_API_KEY: 'sk-test-placeholder',
+          WORK_REPORT_AI_EMBEDDING_MODEL: 'text-embedding-3-small',
+        }),
+        fetchMock,
+      );
+
+      const res = await client.embedBatch(inputs);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(res.backend).toBe('REMOTE_API');
+      expect(res.vectors).toHaveLength(160);
+      expect(res.vectors[0]).toEqual([0, 0.5]);
+      expect(res.vectors[127]).toEqual([127, 127.5]);
+      expect(res.vectors[128]).toEqual([128, 128.5]);
+      expect(res.vectors[159]).toEqual([159, 159.5]);
+    });
+
+    it('falls back uniformly to local vectors across all inputs if remote API returns duplicate indices', async () => {
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            data: [
+              { index: 0, embedding: [1, 0] },
+              { index: 0, embedding: [0, 1] },
+            ],
+          }),
+      });
+      const client = new WorkReportEmbeddingClient(
+        mockConfig({
+          WORK_REPORT_AI_ENABLED: true,
+          WORK_REPORT_AI_EMBEDDING_BASE_URL: 'https://embed.example.com/v1',
+          WORK_REPORT_AI_EMBEDDING_API_KEY: 'sk-test-placeholder',
+          WORK_REPORT_AI_EMBEDDING_MODEL: 'text-embedding-3-small',
+        }),
+        fetchMock,
+      );
+
+      const res = await client.embedBatch(['Alpha task', 'Beta task']);
+      expect(res.backend).toBe('LOCAL_HASHED_NGRAM');
+      expect(res.vectors).toHaveLength(2);
+      expect(res.vectors[0]).toHaveLength(512);
+      expect(res.vectors[1]).toHaveLength(512);
+    });
   });
 
   describe('WorkReportDraftSynthesizer', () => {
@@ -405,6 +475,108 @@ describe('Work Report AI Core (Embedding, LLM Security, Auto-Draft, Drift Verifi
       expect(result.hiddenBlockers[0]?.reason).toContain(
         'omitted from the report',
       );
+    });
+
+    it('returns LOW_EVIDENCE when a valid Task Note code is cited for an unrelated claim', async () => {
+      const result = await verifier.verify({
+        authorUserId: authorId,
+        language: 'vi',
+        title: 'Báo cáo tuần',
+        contentMarkdown: [
+          '## Công việc đã làm',
+          '- Thiết kế banner quảng cáo sự kiện ra mắt sản phẩm mới [NOTE-0040AA].',
+        ].join('\n'),
+        evidence: baseEvidence,
+      });
+
+      expect(result.claims).toHaveLength(1);
+      expect(result.claims[0]?.verdict).toBe('LOW_EVIDENCE');
+      expect(result.claims[0]?.matchedNoteCode).toBe('NOTE-0040AA');
+      expect(result.verifiedTaskIds).toEqual([]);
+    });
+
+    it('returns VERIFIED when a valid Task Note code genuinely supports the claim content', async () => {
+      const noteOnlyEvidence: WorkReportCollectedEvidence = {
+        ...baseEvidence,
+        taskSnapshot: {
+          ...baseEvidence.taskSnapshot,
+          tasks: [],
+          events: [],
+          worklogs: [],
+          overdueTasks: [],
+          blockedTasks: [],
+        },
+      };
+      const result = await verifier.verify({
+        authorUserId: authorId,
+        language: 'vi',
+        title: 'Báo cáo tuần',
+        contentMarkdown: [
+          '## Công việc đã làm',
+          '- Đã áp dụng HttpOnly cookie nonce cho state callback OAuth [NOTE-0040AA].',
+        ].join('\n'),
+        evidence: noteOnlyEvidence,
+      });
+
+      expect(result.claims).toHaveLength(1);
+      expect(result.claims[0]?.verdict).toBe('VERIFIED');
+      expect(result.claims[0]?.matchedNoteCode).toBe('NOTE-0040AA');
+    });
+
+    it('evaluates every cited task in a multi-task claim and flags STATUS_CONFLICT when one task is not DONE', async () => {
+      const result = await verifier.verify({
+        authorUserId: authorId,
+        language: 'vi',
+        title: 'Báo cáo tuần',
+        contentMarkdown: [
+          '## Công việc đã làm',
+          '- Đã hoàn thành [CNT-101] và [CNT-102] đúng kế hoạch.',
+        ].join('\n'),
+        evidence: baseEvidence,
+      });
+
+      expect(result.claims).toHaveLength(1);
+      expect(result.claims[0]?.verdict).toBe('STATUS_CONFLICT');
+      expect(result.claims[0]?.matchedTaskKey).toBe('CNT-102');
+      expect(result.claims[0]?.matchedTaskStatus).toBe('IN_PROGRESS');
+      expect(result.verifiedTaskIds).not.toContain(taskInProgressId);
+    });
+
+    it('verifies a multi-task claim when distinct clauses accurately reflect each task status', async () => {
+      const result = await verifier.verify({
+        authorUserId: authorId,
+        language: 'vi',
+        title: 'Báo cáo tuần',
+        contentMarkdown: [
+          '## Tiến độ',
+          '- Đã hoàn thành [CNT-101], còn [CNT-102] đang triển khai và [CNT-103] đang bị nghẽn.',
+        ].join('\n'),
+        evidence: baseEvidence,
+      });
+
+      expect(result.claims).toHaveLength(1);
+      expect(result.claims[0]?.verdict).toBe('VERIFIED');
+      expect(result.verifiedTaskIds).toEqual(
+        expect.arrayContaining([taskDoneId, taskInProgressId, taskBlockedId]),
+      );
+      expect(result.hiddenBlockers).toHaveLength(0);
+    });
+
+    it('flags LOW_EVIDENCE when a multi-task claim mixes a real task with a non-existent task key', async () => {
+      const result = await verifier.verify({
+        authorUserId: authorId,
+        language: 'en',
+        title: 'Periodic Work Report',
+        contentMarkdown: [
+          '## Completed Work',
+          '- Completed [CNT-101] and [GHOST-999].',
+        ].join('\n'),
+        evidence: baseEvidence,
+      });
+
+      expect(result.claims).toHaveLength(1);
+      expect(result.claims[0]?.verdict).toBe('LOW_EVIDENCE');
+      expect(result.claims[0]?.explanation).toContain('[GHOST-999]');
     });
   });
 

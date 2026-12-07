@@ -194,78 +194,123 @@ export class WorkReportEmbeddingClient {
   }
 
   /**
-   * Embeds a batch of strings.
+   * Embeds an arbitrarily sized batch of strings, chunking remote API requests
+   * into MAX_TEXTS_PER_CALL slices so every input text retains its exact vector
+   * in 1-to-1 input order.
    * Security: ALWAYS masks texts via WorkNoteLlmSecurityGateway BEFORE sending
    * to any external embedding provider. Falls back cleanly to zero-GPU local
-   * feature-hashing vectors if external provider is disabled, fails, or times out.
+   * feature-hashing vectors (uniformly across the entire batch) if external
+   * provider is disabled, fails, returns misaligned/malformed vectors, or times out.
    */
   async embedBatch(texts: readonly string[]): Promise<EmbeddingBatchResult> {
     if (texts.length === 0) {
       return { vectors: [], backend: 'LOCAL_HASHED_NGRAM' };
     }
-    const capped = texts.slice(0, MAX_TEXTS_PER_CALL);
     const remote = this.resolveRemoteConfig();
 
     if (!remote) {
       return {
-        vectors: capped.map((t) => computeLocalHashedEmbedding(t)),
+        vectors: texts.map((t) => computeLocalHashedEmbedding(t)),
         backend: 'LOCAL_HASHED_NGRAM',
       };
     }
 
-    // Mandatory pre-external-API sensitive data masking & blocking gate.
+    // Mandatory pre-external-API sensitive data masking & blocking gate across ALL inputs.
     const gateway = this.createSecurityGateway();
-    const sanitizedTexts = gateway ? gateway.maskTexts(capped) : [...capped];
+    const sanitizedTexts = gateway ? gateway.maskTexts(texts) : [...texts];
 
     try {
       const endpoint = remote.baseUrl.endsWith('/embeddings')
         ? remote.baseUrl
         : `${remote.baseUrl}/embeddings`;
-      const response = await this.fetcher(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${remote.apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          model: remote.model,
-          input: sanitizedTexts,
-        }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(remote.timeoutMs),
-      });
+      const allVectors: number[][] = [];
+      let expectedDim: number | null = null;
 
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new Error(`EMBEDDING_HTTP_${response.status}`);
-      }
+      for (
+        let offset = 0;
+        offset < sanitizedTexts.length;
+        offset += MAX_TEXTS_PER_CALL
+      ) {
+        const chunk = sanitizedTexts.slice(offset, offset + MAX_TEXTS_PER_CALL);
+        const response = await this.fetcher(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${remote.apiKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            model: remote.model,
+            input: chunk,
+          }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(remote.timeoutMs),
+        });
 
-      const body = (await response.json()) as {
-        data?: Array<{ index?: number; embedding?: unknown }>;
-      };
-      if (!Array.isArray(body?.data) || body.data.length !== capped.length) {
-        throw new Error('EMBEDDING_RESPONSE_INVALID');
-      }
-
-      const sorted = [...body.data].sort(
-        (a, b) => (a.index ?? 0) - (b.index ?? 0),
-      );
-      const vectors: number[][] = [];
-      for (const row of sorted) {
-        if (
-          !Array.isArray(row.embedding) ||
-          row.embedding.length === 0 ||
-          row.embedding.some(
-            (n) => typeof n !== 'number' || !Number.isFinite(n),
-          )
-        ) {
-          throw new Error('EMBEDDING_VECTOR_INVALID');
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new Error(`EMBEDDING_HTTP_${response.status}`);
         }
-        vectors.push(row.embedding as number[]);
+
+        const body = (await response.json()) as {
+          data?: Array<{ index?: unknown; embedding?: unknown }>;
+        };
+        if (!Array.isArray(body?.data) || body.data.length !== chunk.length) {
+          throw new Error('EMBEDDING_RESPONSE_INVALID');
+        }
+
+        const hasAnyIndex = body.data.some((row) => row?.index !== undefined);
+        const chunkVectors = new Array<number[] | undefined>(chunk.length);
+
+        for (let pos = 0; pos < body.data.length; pos++) {
+          const row = body.data[pos];
+          if (!row || typeof row !== 'object') {
+            throw new Error('EMBEDDING_RESPONSE_INVALID');
+          }
+          let targetIndex: number;
+          if (hasAnyIndex) {
+            if (
+              typeof row.index !== 'number' ||
+              !Number.isInteger(row.index) ||
+              row.index < 0 ||
+              row.index >= chunk.length
+            ) {
+              throw new Error('EMBEDDING_INDEX_INVALID');
+            }
+            targetIndex = row.index;
+          } else {
+            targetIndex = pos;
+          }
+          if (chunkVectors[targetIndex] !== undefined) {
+            throw new Error('EMBEDDING_INDEX_DUPLICATE');
+          }
+          if (
+            !Array.isArray(row.embedding) ||
+            row.embedding.length === 0 ||
+            row.embedding.some(
+              (n) => typeof n !== 'number' || !Number.isFinite(n),
+            )
+          ) {
+            throw new Error('EMBEDDING_VECTOR_INVALID');
+          }
+          const vec = row.embedding as number[];
+          if (expectedDim === null) {
+            expectedDim = vec.length;
+          } else if (vec.length !== expectedDim) {
+            throw new Error('EMBEDDING_DIMENSION_MISMATCH');
+          }
+          chunkVectors[targetIndex] = vec;
+        }
+
+        for (const vec of chunkVectors) {
+          if (!vec) {
+            throw new Error('EMBEDDING_RESPONSE_INCOMPLETE');
+          }
+          allVectors.push(vec);
+        }
       }
 
-      return { vectors, backend: 'REMOTE_API' };
+      return { vectors: allVectors, backend: 'REMOTE_API' };
     } catch (error) {
       this.logger.warn(
         `Remote embedding failed (${error instanceof Error ? error.message : 'unknown'}); falling back to local hashed n-gram vectors.`,

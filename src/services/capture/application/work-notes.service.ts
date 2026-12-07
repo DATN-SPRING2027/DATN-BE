@@ -31,6 +31,7 @@ import {
 import {
   SAG_KNOWLEDGE_SYNC_TRANSPORT,
   buildSagKnowledgeUploadMetadata,
+  extractVerifiedTaskIdsForVersion,
   recordKnowledgeSyncTokenUsageLog,
   type SagKnowledgeSyncTransport,
   type SagKnowledgeUploadMetadata,
@@ -58,6 +59,12 @@ import {
   buildWorkReportMarkdownArtifact,
 } from './markdown-artifact.builder';
 import { WorkNotesAuthorizationService } from './work-notes-authorization.service';
+import {
+  canViewWorkReport,
+  isWorkNotesActorLeader,
+  isWorkNotesActorManager,
+  isWorkNotesActorPureMember,
+} from './work-report-access.policy';
 import { WorkReportAiService } from './work-report-ai/work-report-ai.service';
 import type { WorkReportVerificationSummary } from './work-report-ai/work-report-ai.types';
 import {
@@ -365,12 +372,9 @@ const pickReviewHistory = (
       })
     : [];
 
-const isActorManager = (actor: WorkNotesActor): boolean =>
-  Boolean(actor.isManager);
-const isActorLeader = (actor: WorkNotesActor): boolean =>
-  Boolean(actor.isLeader) || (actor.canReview && !actor.isManager);
-const isActorPureMember = (actor: WorkNotesActor): boolean =>
-  !isActorManager(actor) && !isActorLeader(actor);
+const isActorManager = isWorkNotesActorManager;
+const isActorLeader = isWorkNotesActorLeader;
+const isActorPureMember = isWorkNotesActorPureMember;
 const isNonMemberManager = (actor: WorkNotesActor): boolean =>
   isActorManager(actor) && !actor.isLeader;
 const escapeRegex = (value: string): string =>
@@ -7429,6 +7433,10 @@ export class WorkNotesService {
         reviewedAt: row.reviewedAt,
         updatedAt: row.updatedAt,
         documentIds: row.documentIds,
+        verifiedTaskIds: extractVerifiedTaskIdsForVersion(
+          rawProv,
+          versionNumber,
+        ),
       }),
       ensureStoredFile: () =>
         this.ensureApprovedWorkReportMarkdownStored(actor, row),
@@ -8159,14 +8167,10 @@ export class WorkNotesService {
     actor: WorkNotesActor,
     row: Record<string, unknown>,
   ): boolean {
-    const reportScope: WorkReportScope =
-      text(row.reportScope) === 'LEADER' ? 'LEADER' : 'MEMBER';
-    const isOwner =
-      String(row.memberUserId).toLowerCase() === actor.userId.toLowerCase();
-    if (reportScope === 'LEADER') {
-      return isActorManager(actor) || (isActorLeader(actor) && isOwner);
-    }
-    return isActorLeader(actor) || isActorManager(actor) || isOwner;
+    return canViewWorkReport(actor, {
+      reportScope: row.reportScope,
+      memberUserId: row.memberUserId,
+    });
   }
 
   private async resolveHasActiveLeaders(
@@ -9080,11 +9084,17 @@ export class WorkNotesService {
             ? (value.provenance as Record<string, unknown>)
             : undefined;
         const aiVer = rawProv?.aiVerification;
+        const reportVersion = Math.max(
+          1,
+          Number(value.currentVersionNumber ?? 1),
+        );
         if (
           aiVer &&
           typeof aiVer === 'object' &&
           !Array.isArray(aiVer) &&
-          typeof (aiVer as Record<string, unknown>).status === 'string'
+          typeof (aiVer as Record<string, unknown>).status === 'string' &&
+          Number((aiVer as Record<string, unknown>).reportVersion ?? 1) ===
+            reportVersion
         ) {
           return {
             aiVerification: aiVer as WorkReportVerificationSummary,

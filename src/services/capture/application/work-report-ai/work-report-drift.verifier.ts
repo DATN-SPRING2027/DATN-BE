@@ -17,6 +17,7 @@ import type {
   WorkReportAiMode,
   WorkReportCollectedEvidence,
   WorkReportEvidenceSummary,
+  WorkReportNoteEvidenceItem,
   WorkReportOverallVerdict,
 } from './work-report-ai.types';
 
@@ -227,16 +228,128 @@ function buildTaskEvidenceCard(
   return [...parts, ...taskWorklogs, ...taskNotes, ...reasons].join(' ');
 }
 
-function classifyClaimSymbolically(
+const NOTE_SUPPORT_STOPWORDS = new Set([
+  'da',
+  'xong',
+  'hoan',
+  'thanh',
+  'tat',
+  'lam',
+  'dang',
+  'chua',
+  'khong',
+  'cho',
+  'cua',
+  'voi',
+  'trong',
+  'theo',
+  'ghi',
+  'chu',
+  'cong',
+  'viec',
+  'bao',
+  'cao',
+  'task',
+  'note',
+  'done',
+  'completed',
+  'finished',
+  'working',
+  'progress',
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'this',
+  'that',
+  'was',
+  'were',
+  'are',
+  'have',
+  'has',
+  'per',
+  'via',
+  'see',
+]);
+
+function extractContentTokens(raw: string): Set<string> {
+  const norm = normalizeForSemanticMatch(
+    raw.replace(NOTE_CODE_REGEX, ' ').replace(TASK_KEY_REGEX, ' '),
+  );
+  const out = new Set<string>();
+  for (const tok of norm.split(' ')) {
+    if (tok.length >= 3 && !NOTE_SUPPORT_STOPWORDS.has(tok)) {
+      out.add(tok);
+    }
+  }
+  return out;
+}
+
+function buildNoteEvidenceCard(note: WorkReportNoteEvidenceItem): string {
+  return [note.title, note.excerpt, note.blocker ?? '', note.nextStep ?? '']
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+function hasClaimIntentSignal(norm: string): boolean {
+  return (
+    COMPLETION_CLAIM_PATTERNS.some((p) => p.test(norm)) ||
+    NEGATION_BEFORE_COMPLETION_PATTERNS.some((p) => p.test(norm)) ||
+    BLOCKER_CLAIM_PATTERNS.some((p) => p.test(norm)) ||
+    IN_PROGRESS_CLAIM_PATTERNS.some((p) => p.test(norm)) ||
+    FUTURE_PLAN_PATTERNS.some((p) => p.test(norm))
+  );
+}
+
+function extractScopedClauseForTaskKey(
+  claimText: string,
+  targetKey: string,
+  allExplicitKeys: readonly string[],
+): string {
+  if (allExplicitKeys.length <= 1) return claimText;
+  const clauses = claimText
+    .split(
+      /(?:;\s*|,\s+(?=(?:còn|nhưng|trong khi|while|whereas|and|but|cũng|đang)\b))/i,
+    )
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (clauses.length <= 1) return claimText;
+  const targetUpper = targetKey.toUpperCase();
+  const otherKeys = allExplicitKeys.filter((k) => k !== targetUpper);
+  const matchingClause = clauses.find((clause) => {
+    const upper = clause.toUpperCase();
+    return (
+      upper.includes(targetUpper) &&
+      !otherKeys.some((other) => upper.includes(other))
+    );
+  });
+  if (
+    matchingClause &&
+    hasClaimIntentSignal(normalizeForSemanticMatch(matchingClause))
+  ) {
+    return matchingClause;
+  }
+  return claimText;
+}
+
+interface SymbolicClassificationResult {
+  item: DriftClaimItem;
+  verifiedTaskIds: string[];
+  referencedTaskIds: string[];
+}
+
+function classifySingleTaskClaim(
+  evalText: string,
   claim: ExtractedClaim,
-  match: CandidateMatch | null,
+  match: CandidateMatch,
   evidence: WorkReportCollectedEvidence,
-  validTaskKeys: ReadonlySet<string>,
-  validNoteCodes: ReadonlySet<string>,
+  matchedNoteCode: string | undefined,
   language: WorkReportAiLanguage,
 ): DriftClaimItem {
   const isEn = language === 'en';
-  const norm = normalizeForSemanticMatch(claim.text);
+  const norm = normalizeForSemanticMatch(evalText);
   const claimsFuture =
     FUTURE_PLAN_PATTERNS.some((p) => p.test(norm)) &&
     !COMPLETION_CLAIM_PATTERNS.some((p) => p.test(norm));
@@ -249,54 +362,6 @@ function classifyClaimSymbolically(
     COMPLETION_CLAIM_PATTERNS.some((p) => p.test(norm));
   const claimsBlocked = BLOCKER_CLAIM_PATTERNS.some((p) => p.test(norm));
   const claimsInProgress = IN_PROGRESS_CLAIM_PATTERNS.some((p) => p.test(norm));
-
-  const matchedNote = claim.explicitNoteCodes.find((code) =>
-    validNoteCodes.has(code),
-  );
-
-  // Explicit citation of a non-existent task key -> LOW_EVIDENCE
-  const unknownTaskKey = claim.explicitTaskKeys.find(
-    (k) => !validTaskKeys.has(k),
-  );
-  if (unknownTaskKey && !match) {
-    return {
-      id: claim.id,
-      claimText: claim.text,
-      section: claim.section,
-      verdict: 'LOW_EVIDENCE',
-      confidence: 0.9,
-      explanation: isEn
-        ? `Task key [${unknownTaskKey}] does not exist in this project.`
-        : `Mã công việc [${unknownTaskKey}] không tồn tại trong phạm vi dự án này.`,
-      ...(matchedNote ? { matchedNoteCode: matchedNote } : {}),
-    };
-  }
-
-  if (!match) {
-    if (matchedNote) {
-      return {
-        id: claim.id,
-        claimText: claim.text,
-        section: claim.section,
-        verdict: 'VERIFIED',
-        confidence: 0.72,
-        explanation: isEn
-          ? `Matches Task Note [${matchedNote}] recorded in this period.`
-          : `Khớp với ghi chú công việc [${matchedNote}] phát sinh trong kỳ.`,
-        matchedNoteCode: matchedNote,
-      };
-    }
-    return {
-      id: claim.id,
-      claimText: claim.text,
-      section: claim.section,
-      verdict: 'LOW_EVIDENCE',
-      confidence: 0.75,
-      explanation: isEn
-        ? 'No matching task, status event, worklog, or Task Note found in this period.'
-        : 'Không tìm thấy Task, sự kiện trạng thái, worklog hoặc Task Note đối ứng trong kỳ.',
-    };
-  }
 
   const task = match.task;
   const taskHasEvents = evidence.taskSnapshot.events.some(
@@ -323,7 +388,7 @@ function classifyClaimSymbolically(
       matchedTaskKey: task.key,
       matchedTaskTitle: task.title,
       matchedTaskStatus: task.status,
-      ...(matchedNote ? { matchedNoteCode: matchedNote } : {}),
+      ...(matchedNoteCode ? { matchedNoteCode } : {}),
       similarityScore: Number(match.similarity.toFixed(3)),
     };
   }
@@ -343,6 +408,7 @@ function classifyClaimSymbolically(
       matchedTaskKey: task.key,
       matchedTaskTitle: task.title,
       matchedTaskStatus: task.status,
+      ...(matchedNoteCode ? { matchedNoteCode } : {}),
       similarityScore: Number(match.similarity.toFixed(3)),
     };
   }
@@ -362,6 +428,7 @@ function classifyClaimSymbolically(
       matchedTaskKey: task.key,
       matchedTaskTitle: task.title,
       matchedTaskStatus: task.status,
+      ...(matchedNoteCode ? { matchedNoteCode } : {}),
       similarityScore: Number(match.similarity.toFixed(3)),
     };
   }
@@ -376,7 +443,7 @@ function classifyClaimSymbolically(
   if (taskHasEvents) {
     evidenceBits.push(isEn ? 'progress updated' : 'có cập nhật tiến độ');
   }
-  if (taskHasNotes || matchedNote) {
+  if (taskHasNotes || matchedNoteCode) {
     evidenceBits.push(isEn ? 'matching Task Note' : 'có Task Note đối ứng');
   }
 
@@ -395,8 +462,248 @@ function classifyClaimSymbolically(
     matchedTaskKey: task.key,
     matchedTaskTitle: task.title,
     matchedTaskStatus: task.status,
-    ...(matchedNote ? { matchedNoteCode: matchedNote } : {}),
+    ...(matchedNoteCode ? { matchedNoteCode } : {}),
     similarityScore: Number(match.similarity.toFixed(3)),
+  };
+}
+
+function classifyClaimSymbolically(params: {
+  claim: ExtractedClaim;
+  explicitMatches: readonly CandidateMatch[];
+  semanticBestMatch: CandidateMatch | null;
+  evidence: WorkReportCollectedEvidence;
+  taskById: ReadonlyMap<string, WorkReportTaskEvidenceItem>;
+  validTaskKeys: ReadonlySet<string>;
+  noteByCode: ReadonlyMap<
+    string,
+    { note: WorkReportNoteEvidenceItem; card: string; vector: number[] }
+  >;
+  strippedClaimVector: readonly number[];
+  embeddingBackend: 'REMOTE_API' | 'LOCAL_HASHED_NGRAM';
+  language: WorkReportAiLanguage;
+}): SymbolicClassificationResult {
+  const {
+    claim,
+    explicitMatches,
+    semanticBestMatch,
+    evidence,
+    taskById,
+    validTaskKeys,
+    noteByCode,
+    strippedClaimVector,
+    embeddingBackend,
+    language,
+  } = params;
+  const isEn = language === 'en';
+
+  const matchedNoteEntry = claim.explicitNoteCodes
+    .map((code) => noteByCode.get(code))
+    .find((entry) => entry !== undefined);
+  const matchedNoteCode = matchedNoteEntry?.note.citationCode;
+
+  // Branch 1: Claim explicitly cites one or more task keys — evaluate EVERY cited task key.
+  if (claim.explicitTaskKeys.length > 0) {
+    const unknownKeys = claim.explicitTaskKeys.filter(
+      (k) => !validTaskKeys.has(k),
+    );
+    const evaluatedTasks = explicitMatches.map((candidate) => {
+      const scopedText = extractScopedClauseForTaskKey(
+        claim.text,
+        candidate.task.key,
+        claim.explicitTaskKeys,
+      );
+      return classifySingleTaskClaim(
+        scopedText,
+        claim,
+        candidate,
+        evidence,
+        matchedNoteCode,
+        language,
+      );
+    });
+    const referencedTaskIds = explicitMatches.map((m) => m.task.id);
+    const conflicts = evaluatedTasks.filter(
+      (r) => r.verdict === 'STATUS_CONFLICT',
+    );
+    if (conflicts.length > 0) {
+      const primary = conflicts[0];
+      const extraConflictKeys = conflicts
+        .slice(1)
+        .map((c) => `[${c.matchedTaskKey}]`)
+        .join(', ');
+      const explanation = extraConflictKeys
+        ? isEn
+          ? `${primary.explanation} Additional conflicting tasks: ${extraConflictKeys}.`
+          : `${primary.explanation} Các công việc mâu thuẫn khác: ${extraConflictKeys}.`
+        : primary.explanation;
+      return {
+        item: { ...primary, explanation },
+        verifiedTaskIds: [],
+        referencedTaskIds,
+      };
+    }
+
+    if (unknownKeys.length > 0) {
+      const joinedUnknown = unknownKeys.map((k) => `[${k}]`).join(', ');
+      return {
+        item: {
+          id: claim.id,
+          claimText: claim.text,
+          section: claim.section,
+          verdict: 'LOW_EVIDENCE',
+          confidence: 0.9,
+          explanation: isEn
+            ? `Task key ${joinedUnknown} does not exist in this project.`
+            : `Mã công việc ${joinedUnknown} không tồn tại trong phạm vi dự án này.`,
+          ...(matchedNoteCode ? { matchedNoteCode } : {}),
+        },
+        verifiedTaskIds: [],
+        referencedTaskIds,
+      };
+    }
+
+    if (evaluatedTasks.length === 1) {
+      const only = evaluatedTasks[0];
+      return {
+        item: only,
+        verifiedTaskIds:
+          only.verdict === 'VERIFIED' && only.matchedTaskId
+            ? [only.matchedTaskId]
+            : [],
+        referencedTaskIds,
+      };
+    }
+
+    if (evaluatedTasks.length > 1) {
+      const primary = evaluatedTasks[0];
+      const allKeysSummary = evaluatedTasks
+        .map((e) => `[${e.matchedTaskKey}] (${e.matchedTaskStatus})`)
+        .join(', ');
+      return {
+        item: {
+          ...primary,
+          explanation: isEn
+            ? `All cited tasks align with evidence: ${allKeysSummary}.`
+            : `Tất cả các công việc được trích dẫn đều khớp bằng chứng: ${allKeysSummary}.`,
+        },
+        verifiedTaskIds: evaluatedTasks
+          .filter((e) => e.verdict === 'VERIFIED' && e.matchedTaskId)
+          .map((e) => e.matchedTaskId!),
+        referencedTaskIds,
+      };
+    }
+  }
+
+  // Branch 2: Semantic task match (no explicit task key).
+  if (semanticBestMatch) {
+    const res = classifySingleTaskClaim(
+      claim.text,
+      claim,
+      semanticBestMatch,
+      evidence,
+      matchedNoteCode,
+      language,
+    );
+    return {
+      item: res,
+      verifiedTaskIds:
+        res.verdict === 'VERIFIED' && res.matchedTaskId
+          ? [res.matchedTaskId]
+          : [],
+      referencedTaskIds: [semanticBestMatch.task.id],
+    };
+  }
+
+  // Branch 3: Explicit Task Note citation without task match — verify that note content actually supports the claim.
+  if (matchedNoteEntry) {
+    const noteSim = cosineSimilarity(
+      strippedClaimVector,
+      matchedNoteEntry.vector,
+    );
+    const claimTokens = extractContentTokens(claim.text);
+    const noteTokens = extractContentTokens(matchedNoteEntry.card);
+    let sharedTokenCount = 0;
+    for (const tok of claimTokens) {
+      if (noteTokens.has(tok)) sharedTokenCount += 1;
+    }
+    const minNoteSim = embeddingBackend === 'REMOTE_API' ? 0.36 : 0.22;
+    const noteSupportsClaim =
+      noteSim >= minNoteSim || (sharedTokenCount >= 2 && noteSim >= 0.16);
+
+    if (!noteSupportsClaim) {
+      return {
+        item: {
+          id: claim.id,
+          claimText: claim.text,
+          section: claim.section,
+          verdict: 'LOW_EVIDENCE',
+          confidence: 0.82,
+          explanation: isEn
+            ? `Task Note [${matchedNoteEntry.note.citationCode}] exists in this period, but its content does not support this claim.`
+            : `Ghi chú công việc [${matchedNoteEntry.note.citationCode}] tồn tại trong kỳ nhưng nội dung không liên quan hoặc chưa hỗ trợ mệnh đề này.`,
+          matchedNoteCode: matchedNoteEntry.note.citationCode,
+          similarityScore: Number(noteSim.toFixed(3)),
+        },
+        verifiedTaskIds: [],
+        referencedTaskIds: [],
+      };
+    }
+
+    const linkedTask = taskById.get(matchedNoteEntry.note.taskId);
+    if (linkedTask) {
+      const taskRes = classifySingleTaskClaim(
+        claim.text,
+        claim,
+        {
+          task: linkedTask,
+          similarity: noteSim,
+          matchedByExplicitKey: false,
+        },
+        evidence,
+        matchedNoteEntry.note.citationCode,
+        language,
+      );
+      return {
+        item: taskRes,
+        verifiedTaskIds:
+          taskRes.verdict === 'VERIFIED' && taskRes.matchedTaskId
+            ? [taskRes.matchedTaskId]
+            : [],
+        referencedTaskIds: [linkedTask.id],
+      };
+    }
+
+    return {
+      item: {
+        id: claim.id,
+        claimText: claim.text,
+        section: claim.section,
+        verdict: 'VERIFIED',
+        confidence: Number(Math.min(0.86, 0.62 + noteSim * 0.35).toFixed(2)),
+        explanation: isEn
+          ? `Matches Task Note [${matchedNoteEntry.note.citationCode}] recorded in this period.`
+          : `Khớp với nội dung ghi chú công việc [${matchedNoteEntry.note.citationCode}] phát sinh trong kỳ.`,
+        matchedNoteCode: matchedNoteEntry.note.citationCode,
+        similarityScore: Number(noteSim.toFixed(3)),
+      },
+      verifiedTaskIds: [],
+      referencedTaskIds: [],
+    };
+  }
+
+  return {
+    item: {
+      id: claim.id,
+      claimText: claim.text,
+      section: claim.section,
+      verdict: 'LOW_EVIDENCE',
+      confidence: 0.75,
+      explanation: isEn
+        ? 'No matching task, status event, worklog, or Task Note found in this period.'
+        : 'Không tìm thấy Task, sự kiện trạng thái, worklog hoặc Task Note đối ứng trong kỳ.',
+    },
+    verifiedTaskIds: [],
+    referencedTaskIds: [],
   };
 }
 
@@ -418,27 +725,54 @@ export class WorkReportDriftVerifier {
 
     const tasks = evidence.taskSnapshot.tasks;
     const taskByKey = new Map(tasks.map((t) => [t.key.toUpperCase(), t]));
+    const taskById = new Map(tasks.map((t) => [t.id, t]));
     const validTaskKeys = new Set(taskByKey.keys());
-    const validNoteCodes = new Set(
-      evidence.taskNotes.map((n) => n.citationCode.toUpperCase()),
-    );
 
-    // Step 1: Vector Embedding Semantic Alignment (claims vs project task evidence cards)
+    // Step 1: Vector Embedding Semantic Alignment (claims vs task cards + task note cards)
     const claimTexts = claims.map((c) => c.text);
+    const strippedClaimTexts = claims.map((c) =>
+      c.text.replace(NOTE_CODE_REGEX, ' ').replace(/\s+/g, ' ').trim(),
+    );
     const taskCards = tasks.map((t) => buildTaskEvidenceCard(t, evidence));
-    const allTexts = [...claimTexts, ...taskCards];
+    const noteCards = evidence.taskNotes.map((n) => buildNoteEvidenceCard(n));
+    const allTexts = [
+      ...claimTexts,
+      ...strippedClaimTexts,
+      ...taskCards,
+      ...noteCards,
+    ];
 
     const embedded =
       allTexts.length > 0
         ? await this.embeddings.embedBatch(allTexts)
         : { vectors: [], backend: 'LOCAL_HASHED_NGRAM' as const };
 
-    const claimVectors = embedded.vectors.slice(0, claimTexts.length);
-    const taskVectors = embedded.vectors.slice(claimTexts.length);
+    const claimsEnd = claimTexts.length;
+    const strippedEnd = claimsEnd + strippedClaimTexts.length;
+    const tasksEnd = strippedEnd + taskCards.length;
+
+    const claimVectors = embedded.vectors.slice(0, claimsEnd);
+    const strippedClaimVectors = embedded.vectors.slice(claimsEnd, strippedEnd);
+    const taskVectors = embedded.vectors.slice(strippedEnd, tasksEnd);
+    const noteVectors = embedded.vectors.slice(tasksEnd);
     const matchThreshold = embedded.backend === 'REMOTE_API' ? 0.36 : 0.24;
 
+    const noteByCode = new Map<
+      string,
+      { note: WorkReportNoteEvidenceItem; card: string; vector: number[] }
+    >();
+    for (let idx = 0; idx < evidence.taskNotes.length; idx++) {
+      const note = evidence.taskNotes[idx];
+      noteByCode.set(note.citationCode.toUpperCase(), {
+        note,
+        card: noteCards[idx] ?? '',
+        vector: noteVectors[idx] ?? [],
+      });
+    }
+
     const topMatchesByClaim = new Map<string, CandidateMatch[]>();
-    const bestMatchByClaim = new Map<string, CandidateMatch | null>();
+    const explicitMatchesByClaim = new Map<string, CandidateMatch[]>();
+    const semanticBestByClaim = new Map<string, CandidateMatch | null>();
 
     for (let i = 0; i < claims.length; i++) {
       const claim = claims[i];
@@ -461,10 +795,9 @@ export class WorkReportDriftVerifier {
 
       const cVec = claimVectors[i] ?? [];
       const semanticCandidates: CandidateMatch[] = [];
-      if (!hasOnlyUnknownExplicitKeys) {
+      if (!hasOnlyUnknownExplicitKeys && claim.explicitTaskKeys.length === 0) {
         for (let j = 0; j < tasks.length; j++) {
           const task = tasks[j];
-          if (explicitCandidates.some((e) => e.task.id === task.id)) continue;
           const sim = cosineSimilarity(cVec, taskVectors[j] ?? []);
           if (sim >= matchThreshold) {
             semanticCandidates.push({
@@ -477,24 +810,36 @@ export class WorkReportDriftVerifier {
         semanticCandidates.sort((a, b) => b.similarity - a.similarity);
       }
 
-      const combined = [...explicitCandidates, ...semanticCandidates].slice(
-        0,
-        3,
-      );
+      const combined = [
+        ...explicitCandidates,
+        ...semanticCandidates.slice(0, 3),
+      ];
       topMatchesByClaim.set(claim.id, combined);
-      bestMatchByClaim.set(claim.id, combined[0] ?? null);
+      explicitMatchesByClaim.set(claim.id, explicitCandidates);
+      semanticBestByClaim.set(claim.id, semanticCandidates[0] ?? null);
     }
 
     // Step 2: Symbolic baseline classification (fast, deterministic, always available)
-    const symbolicResults = claims.map((claim) =>
-      classifyClaimSymbolically(
+    const symbolicEvaluations = claims.map((claim, idx) =>
+      classifyClaimSymbolically({
         claim,
-        bestMatchByClaim.get(claim.id) ?? null,
+        explicitMatches: explicitMatchesByClaim.get(claim.id) ?? [],
+        semanticBestMatch: semanticBestByClaim.get(claim.id) ?? null,
         evidence,
+        taskById,
         validTaskKeys,
-        validNoteCodes,
+        noteByCode,
+        strippedClaimVector: strippedClaimVectors[idx] ?? [],
+        embeddingBackend: embedded.backend,
         language,
-      ),
+      }),
+    );
+    const symbolicResults = symbolicEvaluations.map((e) => e.item);
+    const symbolicVerifiedTaskIdsByClaimId = new Map(
+      symbolicEvaluations.map((e) => [e.item.id, e.verifiedTaskIds]),
+    );
+    const referencedTaskIdsFromClaims = new Set(
+      symbolicEvaluations.flatMap((e) => e.referencedTaskIds),
     );
 
     // Step 3: Optional LLM NLI refinement (strictly guarded by WorkNoteLlmSecurityGateway)
@@ -522,6 +867,7 @@ export class WorkReportDriftVerifier {
       input,
       claims,
       finalClaims,
+      referencedTaskIdsFromClaims,
       claimVectors,
       tasks,
       taskVectors,
@@ -548,13 +894,18 @@ export class WorkReportDriftVerifier {
           : 'ALIGNED';
 
     // Only VERIFIED claims attached to real project tasks feed into SAG typed_links!
-    const verifiedTaskIds = [
-      ...new Set(
-        finalClaims
-          .filter((c) => c.verdict === 'VERIFIED' && c.matchedTaskId)
-          .map((c) => c.matchedTaskId!),
-      ),
-    ];
+    const verifiedTaskIdSet = new Set<string>();
+    for (const claim of finalClaims) {
+      if (claim.verdict !== 'VERIFIED') continue;
+      const symbolicIds = symbolicVerifiedTaskIdsByClaimId.get(claim.id) ?? [];
+      if (symbolicIds.length > 0) {
+        for (const tid of symbolicIds) verifiedTaskIdSet.add(tid);
+      }
+      if (claim.matchedTaskId) {
+        verifiedTaskIdSet.add(claim.matchedTaskId);
+      }
+    }
+    const verifiedTaskIds = Array.from(verifiedTaskIdSet);
 
     return {
       overallVerdict,
@@ -573,6 +924,7 @@ export class WorkReportDriftVerifier {
     input: VerifyReportDriftInput,
     claims: readonly ExtractedClaim[],
     classifiedClaims: readonly DriftClaimItem[],
+    referencedTaskIdsFromClaims: ReadonlySet<string>,
     claimVectors: readonly number[][],
     allTasks: readonly WorkReportTaskEvidenceItem[],
     taskVectors: readonly number[][],
@@ -593,11 +945,12 @@ export class WorkReportDriftVerifier {
     );
 
     const taskIndexById = new Map(allTasks.map((t, idx) => [t.id, idx]));
-    const coveredByClaimTaskIds = new Set(
-      classifiedClaims
+    const coveredByClaimTaskIds = new Set([
+      ...referencedTaskIdsFromClaims,
+      ...classifiedClaims
         .filter((c) => c.matchedTaskId)
         .map((c) => c.matchedTaskId!),
-    );
+    ]);
     const coverageThreshold = embeddingBackend === 'REMOTE_API' ? 0.38 : 0.22;
 
     const hidden: HiddenBlockerItem[] = [];
@@ -773,11 +1126,15 @@ export class WorkReportDriftVerifier {
       const matchedTask = llmRow.matchedTaskKey
         ? taskByKey.get(llmRow.matchedTaskKey)
         : undefined;
-      // Neuro-symbolic guardrail: never let LLM downgrade an explicit DONE vs non-DONE symbolic conflict.
+      // Neuro-symbolic guardrail: never let LLM downgrade an explicit DONE vs non-DONE symbolic conflict
+      // or upgrade an explicit-key unknown task / unsupported note LOW_EVIDENCE verdict.
       if (
-        base.verdict === 'STATUS_CONFLICT' &&
-        base.confidence >= 0.9 &&
-        llmRow.verdict === 'VERIFIED'
+        (base.verdict === 'STATUS_CONFLICT' &&
+          base.confidence >= 0.8 &&
+          llmRow.verdict === 'VERIFIED') ||
+        (base.verdict === 'LOW_EVIDENCE' &&
+          base.confidence >= 0.82 &&
+          llmRow.verdict === 'VERIFIED')
       ) {
         return base;
       }

@@ -221,4 +221,120 @@ describe('WorkReportTaskEvidenceService', () => {
       }),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('resolves tasks referenced by period events/worklogs even when outside the top-200 recently-updated tasks', async () => {
+    const olderTaskId = new Types.ObjectId('650000000000000000001205');
+    const recentTasks = Array.from({ length: 200 }, (_, i) => ({
+      _id: new Types.ObjectId(
+        `65000000000000000000${String(2000 + i).padStart(4, '0')}`,
+      ),
+      organizationId: orgId,
+      projectId,
+      key: `CNT-${i + 1}`,
+      title: `Recent task ${i + 1}`,
+      description: null,
+      status: 'IN_PROGRESS',
+      priority: 'MEDIUM',
+      type: 'TASK',
+      assigneeId: otherMemberId,
+      dueDate: null,
+      completedAt: null,
+      updatedAt: new Date(Date.UTC(2026, 11, 6, 12, 0, 0) - i * 1000),
+    }));
+    const olderTask = {
+      _id: olderTaskId,
+      organizationId: orgId,
+      projectId,
+      key: 'CNT-205',
+      title: 'Legacy billing export fix',
+      description: 'Backfill missing invoice totals',
+      status: 'DONE',
+      priority: 'HIGH',
+      type: 'BUG',
+      assigneeId: authorId,
+      dueDate: null,
+      completedAt: new Date('2026-12-04T10:00:00.000Z'),
+      updatedAt: new Date('2026-11-01T00:00:00.000Z'),
+    };
+    const allTasks = [...recentTasks, olderTask];
+
+    const repo = {
+      db: {
+        collection: (name: string) => ({
+          find: (filter: Record<string, unknown>) => {
+            if (name === WORKSPACE_TASKS_COLLECTION) {
+              const idIn = (
+                filter._id as { $in?: Types.ObjectId[] } | undefined
+              )?.$in;
+              if (Array.isArray(idIn)) {
+                const idSet = new Set(idIn.map((id) => id.toHexString()));
+                const matched = allTasks.filter((t) =>
+                  idSet.has(t._id.toHexString()),
+                );
+                return {
+                  toArray: () => Promise.resolve(matched),
+                  sort: () => ({
+                    limit: () => ({ toArray: () => Promise.resolve(matched) }),
+                  }),
+                };
+              }
+              return {
+                sort: () => ({
+                  limit: (n: number) => ({
+                    toArray: () => Promise.resolve(allTasks.slice(0, n)),
+                  }),
+                }),
+              };
+            }
+            if (name === WORKSPACE_TASK_EVENTS_COLLECTION) {
+              return makeCursor([
+                {
+                  _id: new Types.ObjectId(),
+                  taskId: olderTaskId,
+                  projectId,
+                  organizationId: orgId,
+                  eventType: 'TASK_STATUS_TRANSITIONED',
+                  actorId: authorId,
+                  delta: { fromStatus: 'IN_PROGRESS', toStatus: 'DONE' },
+                  occurredAt: new Date('2026-12-04T10:00:00.000Z'),
+                },
+              ]);
+            }
+            if (name === WORKSPACE_TASK_WORKLOGS_COLLECTION) {
+              return makeCursor([
+                {
+                  _id: new Types.ObjectId(),
+                  taskId: olderTaskId,
+                  projectId,
+                  organizationId: orgId,
+                  authorId,
+                  minutes: 95,
+                  note: 'Verified billing export totals',
+                  loggedAt: new Date('2026-12-04T09:30:00.000Z'),
+                },
+              ]);
+            }
+            return makeCursor([]);
+          },
+        }),
+      },
+    } as unknown as TaskWorkspaceRepository;
+
+    const service = new WorkReportTaskEvidenceService(repo);
+    const snapshot = await service.collectEvidence({
+      organizationId: orgId.toHexString(),
+      projectId: projectId.toHexString(),
+      authorUserId: authorId.toHexString(),
+      periodStart,
+      periodEnd,
+    });
+
+    expect(snapshot.tasks).toHaveLength(201);
+    expect(snapshot.tasks.find((t) => t.key === 'CNT-205')).toBeDefined();
+    expect(snapshot.events).toHaveLength(1);
+    expect(snapshot.events[0]?.taskKey).toBe('CNT-205');
+    expect(snapshot.worklogs).toHaveLength(1);
+    expect(snapshot.worklogs[0]?.taskKey).toBe('CNT-205');
+    expect(snapshot.totalLoggedMinutes).toBe(95);
+  });
 });

@@ -753,7 +753,13 @@ const captureSchemas: Record<string, Schema> = {
       reportVersion: { type: Number, min: 1, required: true },
       status: {
         type: String,
-        enum: ['PENDING', 'COMPLETED', 'BLOCKED_SENSITIVE_DATA', 'FAILED'],
+        enum: [
+          'PENDING',
+          'COMPLETED',
+          'BLOCKED_SENSITIVE_DATA',
+          'EVIDENCE_UNAVAILABLE',
+          'FAILED',
+        ],
         required: true,
       },
       overallVerdict: {

@@ -134,6 +134,57 @@ function toNonEmptyRefString(raw: unknown): string | undefined {
   return undefined;
 }
 
+export const WORK_REPORT_VERIFIED_TASK_LINKS_REASON =
+  'AI_VERIFICATION_TASK_LINKS_ENRICHED';
+
+export function normalizeVerifiedTaskIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const taskId = toNonEmptyRefString(item)?.toLowerCase();
+    if (!taskId || !/^[0-9a-f]{24}$/.test(taskId)) continue;
+    if (seen.has(taskId)) continue;
+    seen.add(taskId);
+    out.push(taskId);
+    if (out.length >= 64) break;
+  }
+  out.sort();
+  return out;
+}
+
+export function computeVerifiedTaskIdsHash(
+  verifiedTaskIds: readonly string[],
+): string {
+  const normalized = normalizeVerifiedTaskIds(verifiedTaskIds);
+  if (normalized.length === 0) return '';
+  return createHash('sha256')
+    .update(normalized.join(','))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/**
+ * Extracts verified Task IDs from work_reports.provenance.aiVerification ONLY when
+ * the verification is COMPLETED and bound to the exact approved report version.
+ */
+export function extractVerifiedTaskIdsForVersion(
+  rawProv: Record<string, unknown> | undefined,
+  version: number,
+): string[] | undefined {
+  const aiVerProv =
+    rawProv?.aiVerification &&
+    typeof rawProv.aiVerification === 'object' &&
+    !Array.isArray(rawProv.aiVerification)
+      ? (rawProv.aiVerification as Record<string, unknown>)
+      : undefined;
+  if (!aiVerProv) return undefined;
+  if (aiVerProv.status !== 'COMPLETED') return undefined;
+  if (Number(aiVerProv.reportVersion) !== version) return undefined;
+  const normalized = normalizeVerifiedTaskIds(aiVerProv.verifiedTaskIds);
+  return normalized.length > 0 ? normalized : undefined;
+}
+
 /**
  * Maps real Continuum MongoDB artifact attributes onto SAG upload metadata & typed links.
  * Authority direction in SAG: 1 = highest (Chính thức), 4 = lowest (Nháp).
@@ -1835,6 +1886,10 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         return 'SKIPPED';
       }
 
+      const isLateTaskLinksEnrichment =
+        event.eventName === 'KNOWLEDGE_SOURCE_REPLACED' &&
+        event.payload.reason === WORK_REPORT_VERIFIED_TASK_LINKS_REASON;
+
       if (event.eventName === 'KNOWLEDGE_SOURCE_REPLACED') {
         const companionApproved = await this.connection
           .collection<KnowledgeOutboxEventDoc>('outbox_events')
@@ -1843,7 +1898,9 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
             aggregateId: reportId,
             eventName: 'KNOWLEDGE_SOURCE_APPROVED',
             'payload.version': version,
-            status: { $in: ['PENDING', 'PUBLISHED'] },
+            status: isLateTaskLinksEnrichment
+              ? 'PENDING'
+              : { $in: ['PENDING', 'PUBLISHED'] },
           });
         if (companionApproved) {
           await this.markPublished(event._id, leaseId, {
@@ -1958,11 +2015,6 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         }
 
         if (fileKey && typeof reports.updateOne === 'function') {
-          const nextProv = {
-            ...rawProv,
-            fileSha256: sha256,
-            mdFileVersion: version,
-          };
           await reports.updateOne(
             {
               _id: new Types.ObjectId(reportId),
@@ -1977,11 +2029,13 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
                   contentType,
                   size: sizeBytes,
                 },
-                provenance: nextProv,
+                'provenance.fileSha256': sha256,
+                'provenance.mdFileVersion': version,
               },
             },
           );
-          Object.assign(rawProv, nextProv);
+          rawProv.fileSha256 = sha256;
+          rawProv.mdFileVersion = version;
         }
       } else if (!sha256 && fileKey) {
         const fetchedBytes = await this.documentStorage.get(fileKey);
@@ -1993,17 +2047,41 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         liveReport.reviewedByUserId ?? liveReport.memberUserId,
         '000000000000000000000000',
       );
-      const idempotencyKey = `continuum:work_report:${reportId}:v${version}`;
-
-      const aiVerProv =
-        rawProv.aiVerification &&
-        typeof rawProv.aiVerification === 'object' &&
-        !Array.isArray(rawProv.aiVerification)
-          ? (rawProv.aiVerification as Record<string, unknown>)
+      const existingSync =
+        rawProv.knowledgeSync && typeof rawProv.knowledgeSync === 'object'
+          ? (rawProv.knowledgeSync as Record<string, unknown>)
           : undefined;
-      const verifiedTaskIds = Array.isArray(aiVerProv?.verifiedTaskIds)
-        ? aiVerProv.verifiedTaskIds
-        : undefined;
+
+      const verifiedTaskIds = extractVerifiedTaskIdsForVersion(
+        rawProv,
+        version,
+      );
+      const verifiedTaskLinksHash = computeVerifiedTaskIdsHash(
+        verifiedTaskIds ?? [],
+      );
+
+      if (isLateTaskLinksEnrichment) {
+        if (!verifiedTaskLinksHash) {
+          await this.markPublished(event._id, leaseId, {
+            skippedReason: 'NO_VERIFIED_TASK_LINKS_FOR_VERSION',
+          });
+          return 'SKIPPED';
+        }
+        if (
+          Number(existingSync?.version) === version &&
+          existingSync?.verifiedTaskLinksHash === verifiedTaskLinksHash
+        ) {
+          await this.markPublished(event._id, leaseId, {
+            skippedReason: 'ALREADY_SYNCED_VERIFIED_TASK_LINKS',
+          });
+          return 'SKIPPED';
+        }
+      }
+
+      const idempotencyKey =
+        isLateTaskLinksEnrichment && verifiedTaskLinksHash
+          ? `continuum:work_report:${reportId}:v${version}:links:${verifiedTaskLinksHash}`
+          : `continuum:work_report:${reportId}:v${version}`;
 
       const sagMeta = buildSagKnowledgeUploadMetadata({
         kind: 'WORK_REPORT',
@@ -2042,18 +2120,16 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         throw new Error('SAG_UPLOAD_RECEIPT_INVALID');
       }
 
-      const existingSync =
-        rawProv.knowledgeSync && typeof rawProv.knowledgeSync === 'object'
-          ? (rawProv.knowledgeSync as Record<string, unknown>)
-          : undefined;
-
-      const persistedSync = this.buildSyncRecordFromReceipt(
-        reportId,
-        version,
-        receipt,
-        sha256,
-        existingSync,
-      );
+      const persistedSync = {
+        ...this.buildSyncRecordFromReceipt(
+          reportId,
+          version,
+          receipt,
+          sha256,
+          existingSync,
+        ),
+        verifiedTaskLinksHash,
+      };
 
       await this.persistWorkReportKnowledgeSync(
         reports,
@@ -2071,13 +2147,16 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       });
 
       if (verifiedReceipt.searchReady && !receipt.searchReady) {
-        const finalSync = this.buildSyncRecordFromReceipt(
-          reportId,
-          version,
-          verifiedReceipt,
-          sha256,
-          persistedSync,
-        );
+        const finalSync = {
+          ...this.buildSyncRecordFromReceipt(
+            reportId,
+            version,
+            verifiedReceipt,
+            sha256,
+            persistedSync,
+          ),
+          verifiedTaskLinksHash,
+        };
         await this.persistWorkReportKnowledgeSync(
           reports,
           reportId,
@@ -2129,7 +2208,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
     reports: { updateOne?: (...args: unknown[]) => Promise<unknown> },
     reportId: string,
     version: number,
-    baseProv: Record<string, unknown>,
+    _baseProv: Record<string, unknown>,
     syncRecord: Record<string, unknown>,
   ): Promise<void> {
     if (typeof reports.updateOne === 'function') {
@@ -2137,10 +2216,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         { _id: new Types.ObjectId(reportId) },
         {
           $set: {
-            provenance: {
-              ...baseProv,
-              knowledgeSync: syncRecord,
-            },
+            'provenance.knowledgeSync': syncRecord,
           },
         },
       );

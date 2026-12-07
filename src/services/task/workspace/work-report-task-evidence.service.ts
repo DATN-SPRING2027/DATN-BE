@@ -289,27 +289,29 @@ export class WorkReportTaskEvidenceService {
       ...(authorObjId ? { authorId: authorObjId } : {}),
     };
 
+    const taskProjection = {
+      _id: 1,
+      organizationId: 1,
+      projectId: 1,
+      key: 1,
+      title: 1,
+      description: 1,
+      status: 1,
+      priority: 1,
+      type: 1,
+      assigneeId: 1,
+      dueDate: 1,
+      completedAt: 1,
+      updatedAt: 1,
+      isDeleted: 1,
+      deletedAt: 1,
+    };
+
     const [rawTasks, rawEvents, rawWorklogs] = await Promise.all([
       db
         .collection<WorkspaceTaskDocument>(WORKSPACE_TASKS_COLLECTION)
         .find(taskFilter, {
-          projection: {
-            _id: 1,
-            organizationId: 1,
-            projectId: 1,
-            key: 1,
-            title: 1,
-            description: 1,
-            status: 1,
-            priority: 1,
-            type: 1,
-            assigneeId: 1,
-            dueDate: 1,
-            completedAt: 1,
-            updatedAt: 1,
-            isDeleted: 1,
-            deletedAt: 1,
-          },
+          projection: taskProjection,
         })
         .sort({ updatedAt: -1, _id: -1 })
         .limit(MAX_TASKS_PER_SNAPSHOT)
@@ -333,16 +335,17 @@ export class WorkReportTaskEvidenceService {
     const taskKeyById = new Map<string, string>();
     const tasks: WorkReportTaskEvidenceItem[] = [];
 
-    for (const row of rawTasks) {
+    const appendTaskRow = (row: WorkspaceTaskDocument) => {
       if (
         row.isDeleted ||
         row.deletedAt ||
         row.organizationId?.toHexString().toLowerCase() !== normalizedOrgId ||
         row.projectId?.toHexString().toLowerCase() !== normalizedProjectId
       ) {
-        continue;
+        return;
       }
       const id = row._id.toHexString().toLowerCase();
+      if (taskKeyById.has(id)) return;
       const key =
         typeof row.key === 'string' && row.key.trim().length > 0
           ? row.key.trim()
@@ -384,6 +387,57 @@ export class WorkReportTaskEvidenceService {
         isOverdue,
         isBlocked,
       });
+    };
+
+    for (const row of rawTasks) {
+      appendTaskRow(row);
+    }
+
+    // Resolve tasks referenced by period events/worklogs that fell outside the top-200 recently-updated tasks.
+    const missingTaskIdMap = new Map<string, Types.ObjectId>();
+    for (const evt of rawEvents) {
+      const taskId = evt.taskId?.toHexString().toLowerCase();
+      if (
+        taskId &&
+        !taskKeyById.has(taskId) &&
+        !missingTaskIdMap.has(taskId) &&
+        (!evt.organizationId ||
+          evt.organizationId.toHexString().toLowerCase() === normalizedOrgId)
+      ) {
+        missingTaskIdMap.set(taskId, evt.taskId);
+      }
+    }
+    for (const wl of rawWorklogs) {
+      const taskId = wl.taskId?.toHexString().toLowerCase();
+      if (
+        taskId &&
+        !taskKeyById.has(taskId) &&
+        !missingTaskIdMap.has(taskId) &&
+        wl.organizationId?.toHexString().toLowerCase() === normalizedOrgId
+      ) {
+        missingTaskIdMap.set(taskId, wl.taskId);
+      }
+    }
+    if (missingTaskIdMap.size > 0) {
+      const referencedCursor = db
+        .collection<WorkspaceTaskDocument>(WORKSPACE_TASKS_COLLECTION)
+        .find(
+          {
+            ...taskFilter,
+            _id: { $in: Array.from(missingTaskIdMap.values()) },
+          },
+          { projection: taskProjection },
+        );
+      const referencedRows =
+        typeof referencedCursor.toArray === 'function'
+          ? await referencedCursor.toArray()
+          : await referencedCursor
+              .sort({ updatedAt: -1, _id: -1 })
+              .limit(missingTaskIdMap.size)
+              .toArray();
+      for (const row of referencedRows) {
+        appendTaskRow(row);
+      }
     }
 
     const events: WorkReportTaskEventEvidenceItem[] = [];

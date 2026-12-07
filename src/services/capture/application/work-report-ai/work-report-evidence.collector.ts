@@ -14,6 +14,7 @@ import type {
   WorkReportCollectedEvidence,
   WorkReportEvidenceSummary,
   WorkReportNoteEvidenceItem,
+  WorkReportTaskEvidenceStatus,
 } from './work-report-ai.types';
 
 const OBJECT_ID_REGEX = /^[a-f\d]{24}$/i;
@@ -131,10 +132,12 @@ export class WorkReportEvidenceCollector {
     periodEnd: Date;
     headers?: CaptureRequestHeaders;
   }): Promise<WorkReportCollectedEvidence> {
-    const [taskSnapshot, taskNotes] = await Promise.all([
+    const [taskEvidenceResult, taskNotes] = await Promise.all([
       this.fetchTaskEvidence(params),
       this.fetchAuthorTaskNotes(params),
     ]);
+    const { snapshot: taskSnapshot, status: taskEvidenceStatus } =
+      taskEvidenceResult;
 
     const taskKeyById = new Map(taskSnapshot.tasks.map((t) => [t.id, t.key]));
     const enrichedNotes = taskNotes.map((note) => ({
@@ -149,6 +152,7 @@ export class WorkReportEvidenceCollector {
     return {
       taskSnapshot,
       taskNotes: enrichedNotes,
+      taskEvidenceStatus,
     };
   }
 
@@ -159,7 +163,10 @@ export class WorkReportEvidenceCollector {
     periodStart: Date;
     periodEnd: Date;
     headers?: CaptureRequestHeaders;
-  }): Promise<WorkReportTaskEvidenceSnapshot> {
+  }): Promise<{
+    snapshot: WorkReportTaskEvidenceSnapshot;
+    status: WorkReportTaskEvidenceStatus;
+  }> {
     const emptySnapshot: WorkReportTaskEvidenceSnapshot = {
       organizationId: params.organizationId.toLowerCase(),
       projectId: params.projectId.toLowerCase(),
@@ -179,25 +186,59 @@ export class WorkReportEvidenceCollector {
     const taskEvidenceService = this.getTaskEvidenceService();
     if (taskEvidenceService) {
       try {
-        return await taskEvidenceService.collectEvidence({
+        const snapshot = await taskEvidenceService.collectEvidence({
           organizationId: params.organizationId,
           projectId: params.projectId,
           authorUserId: params.authorUserId ?? null,
           periodStart: params.periodStart,
           periodEnd: params.periodEnd,
         });
+        return {
+          snapshot,
+          status: { available: true, source: 'MONOLITH_CONTRACT' },
+        };
       } catch (error) {
         this.logger.warn(
           `Failed to collect task evidence via TaskWorkspace contract: ${error instanceof Error ? error.message : 'unknown'}`,
         );
-        return emptySnapshot;
+        return {
+          snapshot: emptySnapshot,
+          status: {
+            available: false,
+            source: 'UNAVAILABLE',
+            errorCode: 'TASK_EVIDENCE_CONTRACT_FAILED',
+            retryable: true,
+          },
+        };
       }
     }
 
     // Standalone microservice fallback: call svc_task internal HTTP endpoint with caller credentials.
     const taskServiceUrl = this.config?.get<string>('TASK_SERVICE_URL')?.trim();
-    if (!taskServiceUrl || !params.headers) {
-      return emptySnapshot;
+    if (!taskServiceUrl) {
+      this.logger.warn(
+        'Standalone Capture service missing TASK_SERVICE_URL; Task evidence is unavailable.',
+      );
+      return {
+        snapshot: emptySnapshot,
+        status: {
+          available: false,
+          source: 'UNAVAILABLE',
+          errorCode: 'TASK_SERVICE_URL_NOT_CONFIGURED',
+          retryable: false,
+        },
+      };
+    }
+    if (!params.headers) {
+      return {
+        snapshot: emptySnapshot,
+        status: {
+          available: false,
+          source: 'UNAVAILABLE',
+          errorCode: 'TASK_EVIDENCE_AUTH_MISSING',
+          retryable: false,
+        },
+      };
     }
 
     try {
@@ -230,18 +271,46 @@ export class WorkReportEvidenceCollector {
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        return emptySnapshot;
+        const retryable = response.status >= 500 || response.status === 429;
+        return {
+          snapshot: emptySnapshot,
+          status: {
+            available: false,
+            source: 'UNAVAILABLE',
+            errorCode: `TASK_EVIDENCE_HTTP_${response.status}`,
+            retryable,
+          },
+        };
       }
       const data = (await response.json()) as WorkReportTaskEvidenceSnapshot;
       if (!data || !Array.isArray(data.tasks)) {
-        return emptySnapshot;
+        return {
+          snapshot: emptySnapshot,
+          status: {
+            available: false,
+            source: 'UNAVAILABLE',
+            errorCode: 'TASK_EVIDENCE_RESPONSE_INVALID',
+            retryable: true,
+          },
+        };
       }
-      return data;
+      return {
+        snapshot: data,
+        status: { available: true, source: 'TASK_SERVICE_HTTP' },
+      };
     } catch (error) {
       this.logger.warn(
         `Standalone task evidence HTTP call failed: ${error instanceof Error ? error.message : 'unknown'}`,
       );
-      return emptySnapshot;
+      return {
+        snapshot: emptySnapshot,
+        status: {
+          available: false,
+          source: 'UNAVAILABLE',
+          errorCode: 'TASK_EVIDENCE_FETCH_FAILED',
+          retryable: true,
+        },
+      };
     }
   }
 
