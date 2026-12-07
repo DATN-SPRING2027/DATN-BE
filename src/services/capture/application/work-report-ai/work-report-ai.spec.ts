@@ -249,6 +249,51 @@ describe('Work Report AI Core (Embedding, LLM Security, Auto-Draft, Drift Verifi
       expect(cleaned).not.toContain('[FAKE-999]');
       expect(cleaned).not.toContain('[NOTE-FFFFFF]');
     });
+
+    it('deduplicates tasks that are both active (IN_REVIEW) and overdue in Next Steps', async () => {
+      const llm = new WorkReportLlmClient(
+        mockConfig({ WORK_REPORT_AI_ENABLED: false }),
+      );
+      const synthesizer = new WorkReportDraftSynthesizer(llm);
+      const overdueInReviewTask = {
+        ...baseEvidence.taskSnapshot.tasks[1],
+        id: '650000000000000000001099',
+        key: 'PULSE-9',
+        title: 'Fix duplicate ticket event on flaky 3G',
+        status: 'IN_REVIEW' as const,
+        dueDate: '2026-10-31T00:00:00.000Z',
+        isOverdue: true,
+        isBlocked: false,
+      };
+      const customEvidence: WorkReportCollectedEvidence = {
+        taskSnapshot: {
+          ...baseEvidence.taskSnapshot,
+          tasks: [overdueInReviewTask],
+          events: [],
+          worklogs: [],
+          overdueTasks: [overdueInReviewTask],
+          blockedTasks: [],
+        },
+        taskNotes: [],
+      };
+
+      const draft = await synthesizer.synthesize({
+        reportId: '650000000000000000009002',
+        projectId,
+        authorUserId: authorId,
+        authorName: 'Member 1',
+        reportScope: 'MEMBER',
+        frequency: 'WEEKLY',
+        periodStart: '2026-12-01T00:00:00.000Z',
+        periodEnd: '2026-12-07T23:59:59.000Z',
+        language: 'en',
+        evidence: customEvidence,
+      });
+
+      const nextStepsSection = draft.contentMarkdown.split('## Next Steps')[1];
+      const matches = nextStepsSection?.match(/\[PULSE-9\]/g) ?? [];
+      expect(matches).toHaveLength(1);
+    });
   });
 
   describe('WorkReportDriftVerifier', () => {
@@ -320,6 +365,45 @@ describe('Work Report AI Core (Embedding, LLM Security, Auto-Draft, Drift Verifi
       expect(result.overallVerdict).toBe('ALIGNED');
       expect(result.verifiedTaskIds).toEqual(
         expect.arrayContaining([taskDoneId, taskInProgressId, taskBlockedId]),
+      );
+    });
+
+    it('classifies unknown explicit task keys like [GHOST-999] as LOW_EVIDENCE and emits English explanations when language=en', async () => {
+      const result = await verifier.verify({
+        authorUserId: authorId,
+        language: 'en',
+        title: 'Periodic Work Report (2026-12-01 → 2026-12-07)',
+        contentMarkdown: [
+          '## Completed Work',
+          '- Completed [CNT-101] OAuth Google login API.',
+          '- Completed [CNT-102] monthly revenue report query optimization.',
+          '- Completed [GHOST-999] Upgrade Redis Cluster to latest major version.',
+        ].join('\n'),
+        evidence: baseEvidence,
+      });
+
+      const ghostClaim = result.claims.find((c) =>
+        c.claimText.includes('GHOST-999'),
+      );
+      expect(ghostClaim?.verdict).toBe('LOW_EVIDENCE');
+      expect(ghostClaim?.matchedTaskKey).toBeUndefined();
+      expect(ghostClaim?.explanation).toContain('does not exist');
+
+      const conflictClaim = result.claims.find((c) =>
+        c.claimText.includes('CNT-102'),
+      );
+      expect(conflictClaim?.verdict).toBe('STATUS_CONFLICT');
+      expect(conflictClaim?.explanation).toContain('currently IN_PROGRESS');
+
+      const verifiedClaim = result.claims.find((c) =>
+        c.claimText.includes('CNT-101'),
+      );
+      expect(verifiedClaim?.verdict).toBe('VERIFIED');
+      expect(verifiedClaim?.explanation).toContain('Matches [CNT-101]');
+
+      expect(result.hiddenBlockers).toHaveLength(1);
+      expect(result.hiddenBlockers[0]?.reason).toContain(
+        'omitted from the report',
       );
     });
   });

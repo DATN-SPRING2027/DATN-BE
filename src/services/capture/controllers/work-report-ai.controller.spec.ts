@@ -17,10 +17,11 @@ describe('WorkReportAiController', () => {
   }
 
   it('delegates auto-draft, verification, and period-pulse endpoints cleanly', async () => {
+    const runVerification = jest.fn().mockResolvedValue({ id: 'v2' });
     const service = {
       generateAutoDraft: jest.fn().mockResolvedValue({ title: 'Draft' }),
       getVerification: jest.fn().mockResolvedValue({ id: 'v1' }),
-      runVerification: jest.fn().mockResolvedValue({ id: 'v2' }),
+      runVerification,
       getPeriodPulse: jest.fn().mockResolvedValue({ projectId }),
     } as unknown as WorkReportAiService;
 
@@ -37,8 +38,16 @@ describe('WorkReportAiController', () => {
     ).resolves.toEqual({ verification: { id: 'v1' } });
 
     await expect(
-      controller.runVerification(makeReq(), projectId, reportId),
+      controller.runVerification(makeReq(), projectId, reportId, {
+        language: 'en',
+      }),
     ).resolves.toEqual({ verification: { id: 'v2' } });
+    expect(runVerification).toHaveBeenCalledWith(
+      expect.any(Object),
+      projectId,
+      reportId,
+      { language: 'en' },
+    );
 
     await expect(
       controller.getPeriodPulse(makeReq(), projectId, {
@@ -48,7 +57,7 @@ describe('WorkReportAiController', () => {
     ).resolves.toEqual({ projectId });
   });
 
-  it('rejects unknown query/body fields with 422 VALIDATION_FAILED', () => {
+  it('rejects unknown query/body fields with 422 VALIDATION_FAILED', async () => {
     const service = {} as unknown as WorkReportAiService;
     const controller = new WorkReportAiController(service);
 
@@ -63,5 +72,11 @@ describe('WorkReportAiController', () => {
         language: 'fr',
       }),
     ).toThrow(UnprocessableEntityException);
+
+    await expect(
+      controller.runVerification(makeReq(), projectId, reportId, {
+        language: 'fr',
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
   });
 });

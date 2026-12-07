@@ -95,6 +95,22 @@ function asDate(value: unknown, fallback: Date): Date {
   return fallback;
 }
 
+const VIETNAMESE_DIACRITICS_REGEX =
+  /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+const ENGLISH_REPORT_STRUCTURE_REGEX =
+  /\b(Periodic Work Report|Leader Summary Report)\b|^##\s+(Completed Work|In Progress|Blockers|Next Steps|Referenced Task Notes)\b/im;
+
+function inferReportLanguage(doc: StoredWorkReportDoc): WorkReportAiLanguage {
+  const sample = `${doc.title ?? ''}\n${extractReportBodyText(doc)}`;
+  if (ENGLISH_REPORT_STRUCTURE_REGEX.test(sample)) {
+    return 'en';
+  }
+  if (!VIETNAMESE_DIACRITICS_REGEX.test(sample) && /[a-z]{3,}/i.test(sample)) {
+    return 'en';
+  }
+  return 'vi';
+}
+
 function extractReportBodyText(doc: StoredWorkReportDoc): string {
   if (typeof doc.contentMarkdown === 'string' && doc.contentMarkdown.trim()) {
     return doc.contentMarkdown.trim();
@@ -312,6 +328,7 @@ export class WorkReportAiService {
         report,
         evidence: evidenceSnapshot,
         queuedAt: now,
+        language: inferReportLanguage(report),
       })
         .then(() => undefined)
         .catch((err: unknown) => {
@@ -373,6 +390,7 @@ export class WorkReportAiService {
     headers: CaptureRequestHeaders,
     projectId: string,
     reportId: string,
+    options: { language?: WorkReportAiLanguage } = {},
   ): Promise<WorkReportVerificationRecord> {
     const actor = await this.authorization.resolveProject(headers, projectId);
     const report = await this.findScopedReport(actor, projectId, reportId);
@@ -398,6 +416,7 @@ export class WorkReportAiService {
       report,
       evidence,
       queuedAt: now,
+      language: options.language ?? inferReportLanguage(report),
     });
   }
 
@@ -407,6 +426,7 @@ export class WorkReportAiService {
     report: StoredWorkReportDoc;
     evidence: WorkReportCollectedEvidence;
     queuedAt: Date;
+    language?: WorkReportAiLanguage;
   }): Promise<WorkReportVerificationRecord> {
     const reportId = params.report._id.toHexString().toLowerCase();
     const memberUserId = params.report.memberUserId.toHexString().toLowerCase();
@@ -422,6 +442,7 @@ export class WorkReportAiService {
         authorUserId: memberUserId,
         title: params.report.title ?? '',
         contentMarkdown: params.report.contentMarkdown ?? '',
+        language: params.language ?? inferReportLanguage(params.report),
         legacyFields: {
           accomplishments: params.report.accomplishments,
           approach: params.report.approach,

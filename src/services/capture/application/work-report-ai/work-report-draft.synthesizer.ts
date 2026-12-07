@@ -381,13 +381,17 @@ export class WorkReportDraftSynthesizer {
       );
     }
 
-    // 5. Next Steps
+    // 5. Next Steps (deduplicated by task ID so overdue+active tasks appear once)
     sections.push('');
     sections.push(isEn ? '## Next Steps' : '## Kế hoạch kỳ tiếp theo');
-    const nextCandidates = [...blockedOrOverdue, ...active, ...todo].slice(
-      0,
-      5,
-    );
+    const seenNextTaskIds = new Set<string>();
+    const nextCandidates: WorkReportTaskEvidenceItem[] = [];
+    for (const task of [...blockedOrOverdue, ...active, ...todo]) {
+      if (seenNextTaskIds.has(task.id)) continue;
+      seenNextTaskIds.add(task.id);
+      nextCandidates.push(task);
+      if (nextCandidates.length >= 5) break;
+    }
     if (nextCandidates.length > 0) {
       for (const task of nextCandidates) {
         sections.push(

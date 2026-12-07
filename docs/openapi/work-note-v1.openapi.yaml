@@ -725,6 +725,15 @@ paths:
     post:
       tags: [WorkReports]
       operationId: runWorkReportVerification
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                language: { type: string, enum: [vi, en] }
       responses:
         '200':
           description: Freshly executed AI Drift & Contradiction Verification record.

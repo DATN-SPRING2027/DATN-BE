@@ -13,6 +13,7 @@ import type {
   DriftClaimItem,
   DriftVerificationCounts,
   HiddenBlockerItem,
+  WorkReportAiLanguage,
   WorkReportAiMode,
   WorkReportCollectedEvidence,
   WorkReportEvidenceSummary,
@@ -23,6 +24,7 @@ export interface VerifyReportDriftInput {
   authorUserId: string;
   title: string;
   contentMarkdown: string;
+  language?: WorkReportAiLanguage;
   legacyFields?: {
     accomplishments?: string;
     approach?: string;
@@ -231,7 +233,9 @@ function classifyClaimSymbolically(
   evidence: WorkReportCollectedEvidence,
   validTaskKeys: ReadonlySet<string>,
   validNoteCodes: ReadonlySet<string>,
+  language: WorkReportAiLanguage,
 ): DriftClaimItem {
+  const isEn = language === 'en';
   const norm = normalizeForSemanticMatch(claim.text);
   const claimsFuture =
     FUTURE_PLAN_PATTERNS.some((p) => p.test(norm)) &&
@@ -261,7 +265,9 @@ function classifyClaimSymbolically(
       section: claim.section,
       verdict: 'LOW_EVIDENCE',
       confidence: 0.9,
-      explanation: `Mã công việc [${unknownTaskKey}] không tồn tại trong phạm vi dự án này.`,
+      explanation: isEn
+        ? `Task key [${unknownTaskKey}] does not exist in this project.`
+        : `Mã công việc [${unknownTaskKey}] không tồn tại trong phạm vi dự án này.`,
       ...(matchedNote ? { matchedNoteCode: matchedNote } : {}),
     };
   }
@@ -274,7 +280,9 @@ function classifyClaimSymbolically(
         section: claim.section,
         verdict: 'VERIFIED',
         confidence: 0.72,
-        explanation: `Khớp với ghi chú công việc [${matchedNote}] phát sinh trong kỳ.`,
+        explanation: isEn
+          ? `Matches Task Note [${matchedNote}] recorded in this period.`
+          : `Khớp với ghi chú công việc [${matchedNote}] phát sinh trong kỳ.`,
         matchedNoteCode: matchedNote,
       };
     }
@@ -284,8 +292,9 @@ function classifyClaimSymbolically(
       section: claim.section,
       verdict: 'LOW_EVIDENCE',
       confidence: 0.75,
-      explanation:
-        'Không tìm thấy Task, sự kiện trạng thái, worklog hoặc Task Note đối ứng trong kỳ.',
+      explanation: isEn
+        ? 'No matching task, status event, worklog, or Task Note found in this period.'
+        : 'Không tìm thấy Task, sự kiện trạng thái, worklog hoặc Task Note đối ứng trong kỳ.',
     };
   }
 
@@ -307,7 +316,9 @@ function classifyClaimSymbolically(
       section: claim.section,
       verdict: 'STATUS_CONFLICT',
       confidence: match.matchedByExplicitKey ? 0.94 : 0.84,
-      explanation: `Báo cáo nêu đã hoàn thành, nhưng trạng thái thực tế của [${task.key}] hiện là ${task.status}.`,
+      explanation: isEn
+        ? `Report states this work is completed, but [${task.key}] is currently ${task.status}.`
+        : `Báo cáo nêu đã hoàn thành, nhưng trạng thái thực tế của [${task.key}] hiện là ${task.status}.`,
       matchedTaskId: task.id,
       matchedTaskKey: task.key,
       matchedTaskTitle: task.title,
@@ -325,7 +336,9 @@ function classifyClaimSymbolically(
       section: claim.section,
       verdict: 'STATUS_CONFLICT',
       confidence: 0.8,
-      explanation: `Báo cáo nêu đang triển khai, nhưng [${task.key}] vẫn ở trạng thái TODO và chưa có sự kiện hoặc worklog trong kỳ.`,
+      explanation: isEn
+        ? `Report states this work is in progress, but [${task.key}] is still TODO with no events or worklogs in this period.`
+        : `Báo cáo nêu đang triển khai, nhưng [${task.key}] vẫn ở trạng thái TODO và chưa có sự kiện hoặc worklog trong kỳ.`,
       matchedTaskId: task.id,
       matchedTaskKey: task.key,
       matchedTaskTitle: task.title,
@@ -342,7 +355,9 @@ function classifyClaimSymbolically(
       section: claim.section,
       verdict: 'STATUS_CONFLICT',
       confidence: 0.78,
-      explanation: `Báo cáo nêu đang bị nghẽn/chặn, nhưng [${task.key}] đã ở trạng thái DONE trên hệ thống.`,
+      explanation: isEn
+        ? `Report states this work is blocked, but [${task.key}] is already marked DONE.`
+        : `Báo cáo nêu đang bị nghẽn/chặn, nhưng [${task.key}] đã ở trạng thái DONE trên hệ thống.`,
       matchedTaskId: task.id,
       matchedTaskKey: task.key,
       matchedTaskTitle: task.title,
@@ -352,10 +367,18 @@ function classifyClaimSymbolically(
   }
 
   // Rule 4: Otherwise matched task aligns with claim
-  const evidenceBits: string[] = [`trạng thái ${task.status}`];
-  if (taskHasWorklogs) evidenceBits.push('có worklog trong kỳ');
-  if (taskHasEvents) evidenceBits.push('có cập nhật tiến độ');
-  if (taskHasNotes || matchedNote) evidenceBits.push('có Task Note đối ứng');
+  const evidenceBits: string[] = [
+    isEn ? `status ${task.status}` : `trạng thái ${task.status}`,
+  ];
+  if (taskHasWorklogs) {
+    evidenceBits.push(isEn ? 'worklog logged' : 'có worklog trong kỳ');
+  }
+  if (taskHasEvents) {
+    evidenceBits.push(isEn ? 'progress updated' : 'có cập nhật tiến độ');
+  }
+  if (taskHasNotes || matchedNote) {
+    evidenceBits.push(isEn ? 'matching Task Note' : 'có Task Note đối ứng');
+  }
 
   return {
     id: claim.id,
@@ -365,7 +388,9 @@ function classifyClaimSymbolically(
     confidence: match.matchedByExplicitKey
       ? 0.92
       : Number(Math.min(0.9, 0.58 + match.similarity * 0.4).toFixed(2)),
-    explanation: `Khớp với [${task.key}] (${evidenceBits.join(', ')}).`,
+    explanation: isEn
+      ? `Matches [${task.key}] (${evidenceBits.join(', ')}).`
+      : `Khớp với [${task.key}] (${evidenceBits.join(', ')}).`,
     matchedTaskId: task.id,
     matchedTaskKey: task.key,
     matchedTaskTitle: task.title,
@@ -386,6 +411,8 @@ export class WorkReportDriftVerifier {
     input: VerifyReportDriftInput,
   ): Promise<DriftVerificationOutput> {
     const { evidence } = input;
+    const language: WorkReportAiLanguage =
+      input.language === 'en' ? 'en' : 'vi';
     const summary = summarizeEvidence(evidence, input.authorUserId);
     const claims = extractReportClaims(input);
 
@@ -408,7 +435,7 @@ export class WorkReportDriftVerifier {
 
     const claimVectors = embedded.vectors.slice(0, claimTexts.length);
     const taskVectors = embedded.vectors.slice(claimTexts.length);
-    const matchThreshold = embedded.backend === 'REMOTE_API' ? 0.36 : 0.2;
+    const matchThreshold = embedded.backend === 'REMOTE_API' ? 0.36 : 0.24;
 
     const topMatchesByClaim = new Map<string, CandidateMatch[]>();
     const bestMatchByClaim = new Map<string, CandidateMatch | null>();
@@ -427,21 +454,28 @@ export class WorkReportDriftVerifier {
         }
       }
 
+      // If the claim explicitly cites task key(s) that do not exist in this project
+      // (e.g. [GHOST-999]), do not fuzzily attach it to an unrelated project task.
+      const hasOnlyUnknownExplicitKeys =
+        claim.explicitTaskKeys.length > 0 && explicitCandidates.length === 0;
+
       const cVec = claimVectors[i] ?? [];
       const semanticCandidates: CandidateMatch[] = [];
-      for (let j = 0; j < tasks.length; j++) {
-        const task = tasks[j];
-        if (explicitCandidates.some((e) => e.task.id === task.id)) continue;
-        const sim = cosineSimilarity(cVec, taskVectors[j] ?? []);
-        if (sim >= matchThreshold) {
-          semanticCandidates.push({
-            task,
-            similarity: sim,
-            matchedByExplicitKey: false,
-          });
+      if (!hasOnlyUnknownExplicitKeys) {
+        for (let j = 0; j < tasks.length; j++) {
+          const task = tasks[j];
+          if (explicitCandidates.some((e) => e.task.id === task.id)) continue;
+          const sim = cosineSimilarity(cVec, taskVectors[j] ?? []);
+          if (sim >= matchThreshold) {
+            semanticCandidates.push({
+              task,
+              similarity: sim,
+              matchedByExplicitKey: false,
+            });
+          }
         }
+        semanticCandidates.sort((a, b) => b.similarity - a.similarity);
       }
-      semanticCandidates.sort((a, b) => b.similarity - a.similarity);
 
       const combined = [...explicitCandidates, ...semanticCandidates].slice(
         0,
@@ -459,6 +493,7 @@ export class WorkReportDriftVerifier {
         evidence,
         validTaskKeys,
         validNoteCodes,
+        language,
       ),
     );
 
@@ -473,6 +508,7 @@ export class WorkReportDriftVerifier {
         topMatchesByClaim,
         symbolicResults,
         evidence,
+        language,
       );
       if (llmRefined) {
         finalClaims = llmRefined.claims;
@@ -490,6 +526,7 @@ export class WorkReportDriftVerifier {
       tasks,
       taskVectors,
       embedded.backend,
+      language,
     );
 
     const counts: DriftVerificationCounts = {
@@ -540,7 +577,9 @@ export class WorkReportDriftVerifier {
     allTasks: readonly WorkReportTaskEvidenceItem[],
     taskVectors: readonly number[][],
     embeddingBackend: 'REMOTE_API' | 'LOCAL_HASHED_NGRAM',
+    language: WorkReportAiLanguage,
   ): HiddenBlockerItem[] {
+    const isEn = language === 'en';
     const normalizedAuthor = input.authorUserId.toLowerCase();
     const fullTextUpper =
       `${input.title} ${input.contentMarkdown} ${input.legacyFields?.blockers ?? ''}`.toUpperCase();
@@ -583,10 +622,14 @@ export class WorkReportDriftVerifier {
 
       const reasonParts: string[] = [];
       if (task.isBlocked) {
-        reasonParts.push('đang ở trạng thái BLOCKED');
+        reasonParts.push(isEn ? 'is BLOCKED' : 'đang ở trạng thái BLOCKED');
       }
       if (task.isOverdue && task.dueDate) {
-        reasonParts.push(`đã quá hạn (${task.dueDate.slice(0, 10)})`);
+        reasonParts.push(
+          isEn
+            ? `is overdue (due ${task.dueDate.slice(0, 10)})`
+            : `đã quá hạn (${task.dueDate.slice(0, 10)})`,
+        );
       }
 
       hidden.push({
@@ -598,7 +641,9 @@ export class WorkReportDriftVerifier {
         dueDate: task.dueDate,
         isBlocked: task.isBlocked,
         isOverdue: task.isOverdue,
-        reason: `Đầu việc [${task.key}] được giao cho tác giả ${reasonParts.join(' và ')} nhưng chưa được đề cập trong báo cáo.`,
+        reason: isEn
+          ? `Assigned task [${task.key}] ${reasonParts.join(' and ')}, but was omitted from the report.`
+          : `Đầu việc [${task.key}] được giao cho tác giả ${reasonParts.join(' và ')} nhưng chưa được đề cập trong báo cáo.`,
       });
     }
 
@@ -610,6 +655,7 @@ export class WorkReportDriftVerifier {
     topMatchesByClaim: ReadonlyMap<string, CandidateMatch[]>,
     symbolicBaseline: readonly DriftClaimItem[],
     evidence: WorkReportCollectedEvidence,
+    language: WorkReportAiLanguage,
   ): Promise<{ claims: DriftClaimItem[]; security: SecurityReport } | null> {
     const payload = claims.map((c) => {
       const candidates = topMatchesByClaim.get(c.id) ?? [];
@@ -649,7 +695,7 @@ export class WorkReportDriftVerifier {
           '- VERIFIED: Claim matches candidate task status/events/worklogs.',
           '- STATUS_CONFLICT: Claim asserts completion or progress contradicting actual task status (e.g. says done/completed while task is IN_PROGRESS, TODO, or BLOCKED).',
           '- LOW_EVIDENCE: No candidate task supports the claim or candidate is unrelated.',
-          'Return strictly valid JSON: {"results":[{"id":"claim-1","verdict":"VERIFIED|STATUS_CONFLICT|LOW_EVIDENCE","matchedTaskKey":"KEY-1"|null,"confidence":0.0-1.0,"explanation":"short Vietnamese explanation"}]}',
+          `Return strictly valid JSON: {"results":[{"id":"claim-1","verdict":"VERIFIED|STATUS_CONFLICT|LOW_EVIDENCE","matchedTaskKey":"KEY-1"|null,"confidence":0.0-1.0,"explanation":"${language === 'en' ? 'short English explanation' : 'short Vietnamese explanation'}"}]}`,
         ].join('\n'),
       },
       {

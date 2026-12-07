@@ -148,11 +148,23 @@ export class WorkReportAiController {
     @Req() request: Request,
     @Param('projectId') projectId: string,
     @Param('reportId') reportId: string,
+    @Body() body?: unknown,
   ) {
+    const payload =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    if (Object.keys(payload).some((k) => k !== 'language')) {
+      invalid();
+    }
+    const language = parseLanguage(payload.language);
     const record = await this.service.runVerification(
       this.mutationHeaders(request),
       projectId,
       reportId,
+      {
+        ...(language ? { language } : {}),
+      },
     );
     return { verification: record };
   }
