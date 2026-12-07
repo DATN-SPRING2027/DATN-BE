@@ -52,6 +52,8 @@ import type {
   HandoverDetailDto,
   HandoverListDto,
   HandoverParticipantView,
+  HandoverQaActorRole,
+  HandoverQaPackageContext,
   HandoverReadinessSummaryDto,
   HandoverRequestHeaders,
   HandoverSummaryDto,
@@ -6212,6 +6214,264 @@ export class HandoverWorkflowService {
     };
   }
 
+  private resolveQaActorRole(
+    actor: HandoverProjectActorContext,
+    handover: StoredHandoverDoc,
+  ): HandoverQaActorRole {
+    const actorLower = actor.userId.toLowerCase();
+    if (handover.successorUserId?.toLowerCase() === actorLower) {
+      return 'SUCCESSOR';
+    }
+    if (handover.departingUserId.toLowerCase() === actorLower) {
+      return 'DEPARTING';
+    }
+    if (
+      actor.isProjectLeader ||
+      handover.assignedLeaderId.toLowerCase() === actorLower
+    ) {
+      return 'COORDINATOR';
+    }
+    return 'VIEWER';
+  }
+
+  private async buildQaPackageContext(
+    actor: HandoverProjectActorContext,
+    handover: StoredHandoverDoc,
+    revisionId: string,
+    assignmentVersion: number,
+  ): Promise<HandoverQaPackageContext | undefined> {
+    if (
+      handover.status === 'CANCELLED' ||
+      !handover.publishedRevisionId ||
+      handover.publishedRevisionId.toHexString() !== revisionId ||
+      handover.assignmentVersion !== assignmentVersion
+    ) {
+      return undefined;
+    }
+
+    const revDoc = await this.repository.revisions
+      .findOne({
+        _id: handover.publishedRevisionId,
+        handoverId: handover._id,
+        organizationId: handover.organizationId,
+        projectId: handover.projectId,
+      })
+      .lean<StoredRevisionDoc>()
+      .exec();
+    if (!revDoc) return undefined;
+
+    const actorLower = actor.userId.toLowerCase();
+    const departingLower = handover.departingUserId.toLowerCase();
+    const isSuccessor = handover.successorUserId?.toLowerCase() === actorLower;
+    const isLeaderOrSucc = actor.isProjectLeader || isSuccessor;
+
+    const isFollowUpOwner = Boolean(
+      await this.repository.followUps
+        .findOne({
+          organizationId: handover.organizationId,
+          projectId: handover.projectId,
+          handoverId: handover._id,
+          ownerUserId: actor.userId,
+        })
+        .select({ _id: 1 })
+        .lean()
+        .exec(),
+    );
+
+    const built = await this.buildRevisionProjectionAndReadiness({
+      viewer: actor,
+      handover,
+      revision: revDoc,
+      isCurrent: true,
+      isFollowUpOwner,
+    });
+    if (!built.hasFullContentReadAccess) {
+      return undefined;
+    }
+
+    const verified =
+      actor.isProjectMember && (actor.isProjectLeader || isSuccessor)
+        ? await this.transferService.verifiedTaskDispositions(
+            handover,
+            revDoc,
+            built.children,
+            built.liveTaskStateMap,
+          )
+        : new Map<string, 'TRANSFERRED' | 'ALREADY_ASSIGNED'>();
+
+    const revisionTaskIds = revDoc.selectedTasks.map((t) =>
+      t.taskId.toHexString(),
+    );
+    const noteCounts =
+      revisionTaskIds.length > 0 &&
+      typeof this.sourcesService.countConfirmedNotesByTaskIds === 'function'
+        ? await this.sourcesService.countConfirmedNotesByTaskIds(
+            actor.organizationId,
+            actor.projectId,
+            revisionTaskIds,
+          )
+        : new Map<string, number>();
+
+    const liveTaskMap =
+      built.liveTaskStateMap ??
+      (revisionTaskIds.length > 0
+        ? await this.taskAssignmentService.inspectTasksCurrentState(
+            actor.organizationId,
+            actor.projectId,
+            revisionTaskIds,
+          )
+        : undefined);
+
+    const tasks: HandoverQaPackageContext['tasks'] = [];
+    for (const taskId of revisionTaskIds.slice(0, 50)) {
+      const live = liveTaskMap?.get(taskId);
+      if (!live?.exists || !live.status || !live.title) continue;
+      const taskAssigneeLower = live.assigneeId?.toLowerCase() ?? null;
+      const canReadTask =
+        actor.isProjectMember &&
+        (actor.isProjectLeader ||
+          taskAssigneeLower === actorLower ||
+          (isSuccessor && taskAssigneeLower === departingLower));
+      if (!canReadTask) continue;
+      const noteCount = noteCounts.get(taskId.toLowerCase()) ?? 0;
+      const disposition =
+        (isSuccessor && taskAssigneeLower === actorLower
+          ? verified.get(taskId)
+          : undefined) ??
+        (taskAssigneeLower &&
+        handover.successorUserId?.toLowerCase() === taskAssigneeLower
+          ? 'TRANSFERRED'
+          : 'DEPARTING');
+      tasks.push({
+        key: live.key ?? taskId.slice(-6).toUpperCase(),
+        title: live.title.slice(0, 300),
+        status: live.status,
+        priority: live.priority ?? null,
+        dueDate: live.dueDate ?? null,
+        disposition,
+        hasNote: noteCount > 0,
+      });
+    }
+
+    const availableItems = built.projection.items.filter(
+      (
+        it,
+      ): it is Extract<
+        (typeof built.projection.items)[number],
+        { access: 'AVAILABLE' }
+      > => it.access === 'AVAILABLE',
+    );
+    const publishedItems: HandoverQaPackageContext['publishedItems'] =
+      availableItems.slice(0, 50).map((it) => ({
+        title: it.title.slice(0, 255),
+        body: (it.body ?? '').slice(0, 4000),
+        requirement: (it.requirement ?? '').slice(0, 1000),
+        isRequired: Boolean(it.isRequired),
+        acknowledgement: it.acknowledgement,
+        sourceState: it.sourceState,
+      }));
+
+    const itemTitleById = new Map<string, string>();
+    for (const it of availableItems) {
+      itemTitleById.set(it.itemId, it.title);
+    }
+
+    const visibleOpenFollowUps = built.followUps
+      .filter(
+        (f) =>
+          f.status === 'OPEN' &&
+          (isLeaderOrSucc || f.ownerUserId.toLowerCase() === actorLower),
+      )
+      .slice(0, 30);
+
+    const participantUserIds = [
+      handover.departingUserId,
+      ...(handover.successorUserId ? [handover.successorUserId] : []),
+      handover.assignedLeaderId,
+      ...visibleOpenFollowUps.map((f) => f.ownerUserId),
+    ];
+    const displayNames =
+      typeof this.iamScope.resolveUserDisplayNames === 'function'
+        ? await this.iamScope.resolveUserDisplayNames(participantUserIds)
+        : new Map<string, string>();
+    const resolveName = (uid: string | null | undefined): string | null => {
+      if (!uid) return null;
+      const lower = uid.toLowerCase();
+      if (lower === actorLower && actor.userName) return actor.userName;
+      return displayNames.get(lower) ?? null;
+    };
+
+    const followUps: HandoverQaPackageContext['followUps'] =
+      visibleOpenFollowUps
+        .map((f) => ({
+          itemTitle:
+            (f.itemId
+              ? itemTitleById.get(f.itemId.toHexString())
+              : undefined) ?? '',
+          question: (f.reason || '').slice(0, 1000),
+          status: f.status,
+          ownerName: resolveName(f.ownerUserId),
+          dueDate: f.dueAt ? f.dueAt.toISOString() : null,
+        }))
+        .filter((fu) => fu.question.trim().length > 0);
+
+    const sourcesInventory: HandoverQaPackageContext['sourcesInventory'] = [];
+    let driftedSourceCount = 0;
+    for (const ref of revDoc.selectedSources) {
+      if (ref.kind === 'TASK_NOTE') continue;
+      const ev = built.viewerSourceMap.get(sourceRefKey(ref));
+      const verNum = parseSourceVersionNumber(ref.version);
+      if (!ev || !ev.eligible || !ev.readable || !verNum || !ev.title) {
+        continue;
+      }
+      if (!ev.isCurrent) driftedSourceCount += 1;
+      sourcesInventory.push({
+        kind: ref.kind,
+        title: ev.title.slice(0, 255),
+        version: verNum,
+        isCurrent: ev.isCurrent,
+      });
+    }
+
+    const understoodItemCount = availableItems.filter(
+      (it) => it.acknowledgement === 'UNDERSTOOD',
+    ).length;
+    const pendingItemCount = availableItems.filter(
+      (it) => it.acknowledgement === 'PENDING',
+    ).length;
+    const tasksWithNotesCount = revisionTaskIds.filter(
+      (id) => (noteCounts.get(id.toLowerCase()) ?? 0) > 0,
+    ).length;
+
+    const summary = this.toSummaryDto(handover);
+    return {
+      handoverTitle: handover.title.slice(0, 300),
+      handoverStatus: handover.status,
+      targetCompletionDate: handover.targetCompletionDate
+        ? handover.targetCompletionDate.toISOString()
+        : null,
+      overdue: Boolean(summary.overdue),
+      packageAccepted: built.packageAccepted,
+      successorAssigned: Boolean(handover.successorUserId),
+      departingName: resolveName(handover.departingUserId),
+      successorName: resolveName(handover.successorUserId),
+      coordinatorName: resolveName(handover.assignedLeaderId),
+      tasks,
+      publishedItems,
+      followUps,
+      sourcesInventory: sourcesInventory.slice(0, 100),
+      readiness: {
+        selectedTaskCount: revDoc.selectedTasks.length,
+        tasksWithNotesCount,
+        totalItemCount: availableItems.length,
+        understoodItemCount,
+        pendingItemCount,
+        openFollowUpCount: visibleOpenFollowUps.length,
+        driftedSourceCount,
+      },
+    };
+  }
+
   async askHandoverQuestion(
     projectId: string,
     handoverId: string,
@@ -6222,8 +6482,21 @@ export class HandoverWorkflowService {
     const actor = await this.resolveActor(projectId, headers, true, 'ai');
     const dto = validateQuestionRequest(rawBody);
     const handover = await this.loadHandoverOrNotFound(actor, handoverId);
+    const actorRole = this.resolveQaActorRole(actor, handover);
+    const packageContext = await this.buildQaPackageContext(
+      actor,
+      handover,
+      dto.revisionId,
+      dto.assignmentVersion,
+    );
 
-    const answer = await this.aiService.askQuestion({ actor, handover, dto });
+    const answer = await this.aiService.askQuestion({
+      actor,
+      handover,
+      dto,
+      actorRole,
+      packageContext,
+    });
     return {
       body: answer,
       etag: formatHandoverEtag(handover._id.toHexString(), handover.version),
