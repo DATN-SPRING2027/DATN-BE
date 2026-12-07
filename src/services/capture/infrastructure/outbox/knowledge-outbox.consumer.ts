@@ -154,6 +154,7 @@ export function buildSagKnowledgeUploadMetadata(
         reviewedAt?: unknown;
         updatedAt?: unknown;
         documentIds?: unknown;
+        verifiedTaskIds?: unknown;
       }
     | {
         kind: 'WORK_NOTE';
@@ -194,24 +195,47 @@ export function buildSagKnowledgeUploadMetadata(
       toSagIsoTimestamp(input.reviewedAt) ??
       toSagIsoTimestamp(input.updatedAt);
     let typedLinks: SagTypedEntityLinkInput[] | undefined;
+    const links: SagTypedEntityLinkInput[] = [];
     if (Array.isArray(input.documentIds)) {
       const seenDocIds = new Set<string>();
-      typedLinks = [];
       for (const rawDocId of input.documentIds) {
         const docId = toNonEmptyRefString(rawDocId);
         if (!docId || seenDocIds.has(docId)) continue;
         const targetRefId = `continuum:project_document:${docId}`;
         if (targetRefId.length > 128) continue;
         seenDocIds.add(docId);
-        typedLinks.push({
+        links.push({
           targetKind: 'LOGICAL_SOURCE',
           targetRefId,
           edgeType: 'REFERENCES_DOC',
           weight: 1.0,
           ...(effectiveFrom ? { occurredAt: effectiveFrom } : {}),
         });
-        if (typedLinks.length >= 64) break;
+        if (links.length >= 64) break;
       }
+    }
+    if (Array.isArray(input.verifiedTaskIds) && links.length < 64) {
+      const seenTaskIds = new Set<string>();
+      for (const rawTaskId of input.verifiedTaskIds) {
+        const taskId = toNonEmptyRefString(rawTaskId)?.toLowerCase();
+        if (!taskId || !/^[0-9a-f]{24}$/.test(taskId)) continue;
+        if (seenTaskIds.has(taskId)) continue;
+        seenTaskIds.add(taskId);
+        links.push({
+          targetKind: 'TASK',
+          targetRefId: taskId,
+          edgeType: 'ATTACHED_TO_TASK',
+          weight: 0.85,
+          ...(effectiveFrom ? { occurredAt: effectiveFrom } : {}),
+        });
+        if (links.length >= 64) break;
+      }
+    }
+    if (
+      Array.isArray(input.documentIds) ||
+      (Array.isArray(input.verifiedTaskIds) && links.length > 0)
+    ) {
+      typedLinks = links;
     }
     return {
       authorityTier: 3,
@@ -1971,6 +1995,16 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       );
       const idempotencyKey = `continuum:work_report:${reportId}:v${version}`;
 
+      const aiVerProv =
+        rawProv.aiVerification &&
+        typeof rawProv.aiVerification === 'object' &&
+        !Array.isArray(rawProv.aiVerification)
+          ? (rawProv.aiVerification as Record<string, unknown>)
+          : undefined;
+      const verifiedTaskIds = Array.isArray(aiVerProv?.verifiedTaskIds)
+        ? aiVerProv.verifiedTaskIds
+        : undefined;
+
       const sagMeta = buildSagKnowledgeUploadMetadata({
         kind: 'WORK_REPORT',
         reportScope: liveReport.reportScope,
@@ -1979,6 +2013,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         reviewedAt: liveReport.reviewedAt,
         updatedAt: liveReport.updatedAt,
         documentIds: liveReport.documentIds,
+        ...(verifiedTaskIds ? { verifiedTaskIds } : {}),
       });
 
       const receipt = await this.ingestArtifactToSag({

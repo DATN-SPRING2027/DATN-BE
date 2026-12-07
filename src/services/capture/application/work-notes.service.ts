@@ -58,6 +58,8 @@ import {
   buildWorkReportMarkdownArtifact,
 } from './markdown-artifact.builder';
 import { WorkNotesAuthorizationService } from './work-notes-authorization.service';
+import { WorkReportAiService } from './work-report-ai/work-report-ai.service';
+import type { WorkReportVerificationSummary } from './work-report-ai/work-report-ai.types';
 import {
   ProjectReportRosterService,
   type ReportingProjectMembers,
@@ -804,6 +806,7 @@ export class WorkNotesService {
     @Optional() private readonly config?: ConfigService,
     @Optional() private readonly reportRoster?: ProjectReportRosterService,
     @Optional() private readonly redis?: RedisService,
+    @Optional() private readonly workReportAi?: WorkReportAiService,
   ) {}
 
   /**
@@ -7105,6 +7108,15 @@ export class WorkNotesService {
       }
     }
 
+    if (this.workReportAi) {
+      await this.workReportAi.triggerAsyncVerificationOnSubmit({
+        actor,
+        headers,
+        projectId,
+        reportId,
+      });
+    }
+
     return this.getWorkReport(headers, projectId, reportId);
   }
 
@@ -9060,6 +9072,26 @@ export class WorkNotesService {
             return normalizedSync ? { knowledgeSync: normalizedSync } : {};
           })()
         : {}),
+      ...(() => {
+        const rawProv =
+          value.provenance &&
+          typeof value.provenance === 'object' &&
+          !Array.isArray(value.provenance)
+            ? (value.provenance as Record<string, unknown>)
+            : undefined;
+        const aiVer = rawProv?.aiVerification;
+        if (
+          aiVer &&
+          typeof aiVer === 'object' &&
+          !Array.isArray(aiVer) &&
+          typeof (aiVer as Record<string, unknown>).status === 'string'
+        ) {
+          return {
+            aiVerification: aiVer as WorkReportVerificationSummary,
+          };
+        }
+        return {};
+      })(),
       createdAt: iso(value.createdAt) ?? '',
       updatedAt: iso(value.updatedAt) ?? '',
       ...(iso(value.submittedAt)

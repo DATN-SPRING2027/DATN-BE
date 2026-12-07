@@ -501,6 +501,7 @@ export interface WorkReportRecord extends WorkReportStructuredInput {
   file?: ProjectDocumentFileRecord;
   storageReference?: DocumentStorageReferenceRecord;
   knowledgeSync?: DocumentKnowledgeStatusRecord;
+  aiVerification?: import('./work-report-ai/work-report-ai.types').WorkReportVerificationSummary;
   documentIds?: string[];
   createdAt: string;
   updatedAt: string;

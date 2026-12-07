@@ -1,0 +1,377 @@
+import type { ConfigService } from '@nestjs/config';
+import { SensitiveDataBlockedException } from '../work-note-agent/security/llm-security-gateway';
+import {
+  WorkReportDraftSynthesizer,
+  enforceGroundedCitations,
+} from './work-report-draft.synthesizer';
+import { WorkReportDriftVerifier } from './work-report-drift.verifier';
+import {
+  WorkReportEmbeddingClient,
+  computeLocalHashedEmbedding,
+  cosineSimilarity,
+} from './work-report-embedding.client';
+import { WorkReportLlmClient } from './work-report-llm.client';
+import { WorkReportPeriodPulseService } from './work-report-period-pulse.service';
+import type { WorkReportCollectedEvidence } from './work-report-ai.types';
+
+function mockConfig(values: Record<string, unknown>): ConfigService {
+  return {
+    get: (key: string) => values[key],
+  } as unknown as ConfigService;
+}
+
+describe('Work Report AI Core (Embedding, LLM Security, Auto-Draft, Drift Verifier, Period Pulse)', () => {
+  const orgId = '650000000000000000000001';
+  const projectId = '650000000000000000000011';
+  const authorId = '650000000000000000000101';
+  const taskDoneId = '650000000000000000001001';
+  const taskInProgressId = '650000000000000000001002';
+  const taskBlockedId = '650000000000000000001003';
+
+  const baseEvidence: WorkReportCollectedEvidence = {
+    taskSnapshot: {
+      organizationId: orgId,
+      projectId,
+      authorUserId: authorId,
+      periodStart: '2026-12-01T00:00:00.000Z',
+      periodEnd: '2026-12-07T23:59:59.000Z',
+      capturedAt: '2026-12-07T12:00:00.000Z',
+      tasks: [
+        {
+          id: taskDoneId,
+          key: 'CNT-101',
+          title: 'Xây dựng API đăng nhập OAuth Google cho người dùng',
+          descriptionExcerpt: 'Tích hợp callback OAuth2 và kiểm tra state CSRF',
+          status: 'DONE',
+          priority: 'HIGH',
+          type: 'TASK',
+          assigneeId: authorId,
+          dueDate: '2026-12-06T00:00:00.000Z',
+          completedAt: '2026-12-05T15:00:00.000Z',
+          updatedAt: '2026-12-05T15:00:00.000Z',
+          isOverdue: false,
+          isBlocked: false,
+        },
+        {
+          id: taskInProgressId,
+          key: 'CNT-102',
+          title: 'Tối ưu truy vấn bảng báo cáo doanh thu tháng',
+          descriptionExcerpt:
+            'Thêm compound index MongoDB và cursor pagination',
+          status: 'IN_PROGRESS',
+          priority: 'MEDIUM',
+          type: 'TASK',
+          assigneeId: authorId,
+          dueDate: '2026-12-10T00:00:00.000Z',
+          completedAt: null,
+          updatedAt: '2026-12-06T10:00:00.000Z',
+          isOverdue: false,
+          isBlocked: false,
+        },
+        {
+          id: taskBlockedId,
+          key: 'CNT-103',
+          title: 'Cấu hình webhook thanh toán Stripe trên staging',
+          descriptionExcerpt:
+            'Đang chờ cấp quyền secret key từ đối tác thanh toán',
+          status: 'BLOCKED',
+          priority: 'HIGH',
+          type: 'BUG',
+          assigneeId: authorId,
+          dueDate: '2026-12-03T00:00:00.000Z',
+          completedAt: null,
+          updatedAt: '2026-12-04T08:00:00.000Z',
+          isOverdue: true,
+          isBlocked: true,
+        },
+      ],
+      events: [
+        {
+          id: '650000000000000000002001',
+          taskId: taskDoneId,
+          taskKey: 'CNT-101',
+          eventType: 'TASK_STATUS_TRANSITIONED',
+          actorId: authorId,
+          fromStatus: 'IN_PROGRESS',
+          toStatus: 'DONE',
+          occurredAt: '2026-12-05T15:00:00.000Z',
+        },
+        {
+          id: '650000000000000000002002',
+          taskId: taskBlockedId,
+          taskKey: 'CNT-103',
+          eventType: 'TASK_STATUS_TRANSITIONED',
+          actorId: authorId,
+          fromStatus: 'IN_PROGRESS',
+          toStatus: 'BLOCKED',
+          reason: 'Chưa có khóa sandbox từ đội tài chính',
+          occurredAt: '2026-12-04T08:00:00.000Z',
+        },
+      ],
+      worklogs: [
+        {
+          id: '650000000000000000003001',
+          taskId: taskDoneId,
+          taskKey: 'CNT-101',
+          authorId,
+          minutes: 240,
+          note: 'Hoàn tất OAuth callback và unit test',
+          loggedAt: '2026-12-05T14:00:00.000Z',
+        },
+        {
+          id: '650000000000000000003002',
+          taskId: taskInProgressId,
+          taskKey: 'CNT-102',
+          authorId,
+          minutes: 120,
+          note: 'Đo hiệu năng aggregation pipeline',
+          loggedAt: '2026-12-06T09:00:00.000Z',
+        },
+      ],
+      totalLoggedMinutes: 360,
+      overdueTasks: [],
+      blockedTasks: [],
+    },
+    taskNotes: [
+      {
+        id: '6500000000000000000040aa',
+        citationCode: 'NOTE-0040AA',
+        taskId: taskDoneId,
+        taskKey: 'CNT-101',
+        title: 'Ghi chú bảo mật state OAuth',
+        excerpt: 'Sử dụng HttpOnly cookie nonce cho state callback.',
+        createdAt: '2026-12-05T14:30:00.000Z',
+      },
+    ],
+  };
+  baseEvidence.taskSnapshot.overdueTasks = [baseEvidence.taskSnapshot.tasks[2]];
+  baseEvidence.taskSnapshot.blockedTasks = [baseEvidence.taskSnapshot.tasks[2]];
+
+  describe('WorkReportEmbeddingClient & Local Fallback', () => {
+    it('computes higher cosine similarity for semantically matching Vietnamese phrases without GPU', () => {
+      const claim = computeLocalHashedEmbedding(
+        'Đã hoàn thành tính năng đăng nhập OAuth Google cho người dùng',
+      );
+      const relatedTask = computeLocalHashedEmbedding(
+        'CNT-101 Xây dựng API đăng nhập OAuth Google cho người dùng Tích hợp callback OAuth2',
+      );
+      const unrelatedTask = computeLocalHashedEmbedding(
+        'CNT-103 Cấu hình webhook thanh toán Stripe trên staging',
+      );
+
+      expect(cosineSimilarity(claim, relatedTask)).toBeGreaterThan(
+        cosineSimilarity(claim, unrelatedTask),
+      );
+      expect(cosineSimilarity(claim, relatedTask)).toBeGreaterThan(0.35);
+    });
+
+    it('blocks private keys via WorkNoteLlmSecurityGateway before calling remote embedding API', async () => {
+      const fetchMock = jest.fn();
+      const client = new WorkReportEmbeddingClient(
+        mockConfig({
+          WORK_REPORT_AI_ENABLED: true,
+          WORK_REPORT_AI_EMBEDDING_BASE_URL: 'https://embed.example.com/v1',
+          WORK_REPORT_AI_EMBEDDING_API_KEY: 'sk-test-placeholder',
+          WORK_REPORT_AI_EMBEDDING_MODEL: 'text-embedding-3-small',
+          WORKNOTE_SECURITY_GATEWAY_MODE: 'enforce',
+        }),
+        fetchMock,
+      );
+
+      await expect(
+        client.embedBatch([
+          '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAnFakeSecretKeyBody\n-----END RSA PRIVATE KEY-----',
+        ]),
+      ).rejects.toThrow(SensitiveDataBlockedException);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('falls back to local vectors when remote embedding API returns 503', async () => {
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+        body: { cancel: jest.fn().mockResolvedValue(undefined) },
+      });
+      const client = new WorkReportEmbeddingClient(
+        mockConfig({
+          WORK_REPORT_AI_ENABLED: true,
+          WORK_REPORT_AI_EMBEDDING_BASE_URL: 'https://embed.example.com/v1',
+          WORK_REPORT_AI_EMBEDDING_API_KEY: 'sk-test-placeholder',
+          WORK_REPORT_AI_EMBEDDING_MODEL: 'text-embedding-3-small',
+        }),
+        fetchMock,
+      );
+
+      const res = await client.embedBatch(['Tối ưu truy vấn báo cáo']);
+      expect(res.backend).toBe('LOCAL_HASHED_NGRAM');
+      expect(res.vectors).toHaveLength(1);
+      expect(res.vectors[0]?.length).toBe(512);
+    });
+  });
+
+  describe('WorkReportDraftSynthesizer', () => {
+    it('synthesizes grounded Markdown draft with real [TASK-xx] and [NOTE-xx] citations in symbolic fallback mode', async () => {
+      const llm = new WorkReportLlmClient(
+        mockConfig({ WORK_REPORT_AI_ENABLED: false }),
+      );
+      const synthesizer = new WorkReportDraftSynthesizer(llm);
+
+      const draft = await synthesizer.synthesize({
+        reportId: '650000000000000000009001',
+        projectId,
+        authorUserId: authorId,
+        authorName: 'Nguyễn Văn A',
+        reportScope: 'MEMBER',
+        frequency: 'WEEKLY',
+        periodStart: '2026-12-01T00:00:00.000Z',
+        periodEnd: '2026-12-07T23:59:59.000Z',
+        language: 'vi',
+        evidence: baseEvidence,
+      });
+
+      expect(draft.mode).toBe('SYMBOLIC_FALLBACK');
+      expect(draft.contentMarkdown).toContain('[CNT-101]');
+      expect(draft.contentMarkdown).toContain('[CNT-102]');
+      expect(draft.contentMarkdown).toContain('[CNT-103]');
+      expect(draft.contentMarkdown).toContain('[NOTE-0040AA]');
+      expect(draft.evidenceSummary.totalLoggedMinutes).toBe(360);
+      expect(draft.evidenceSummary.tasksBlockedCount).toBe(1);
+    });
+
+    it('strips hallucinated task/note citation codes from LLM output', () => {
+      const allowed = new Set(['CNT-101', 'NOTE-0040AA']);
+      const cleaned = enforceGroundedCitations(
+        '- Đã hoàn thành [CNT-101] và [FAKE-999] theo ghi chú [NOTE-0040AA] và [NOTE-FFFFFF].',
+        allowed,
+      );
+      expect(cleaned).toContain('[CNT-101]');
+      expect(cleaned).toContain('[NOTE-0040AA]');
+      expect(cleaned).not.toContain('[FAKE-999]');
+      expect(cleaned).not.toContain('[NOTE-FFFFFF]');
+    });
+  });
+
+  describe('WorkReportDriftVerifier', () => {
+    const embeddingClient = new WorkReportEmbeddingClient(
+      mockConfig({ WORK_REPORT_AI_ENABLED: false }),
+    );
+    const llmClient = new WorkReportLlmClient(
+      mockConfig({ WORK_REPORT_AI_ENABLED: false }),
+    );
+    const verifier = new WorkReportDriftVerifier(embeddingClient, llmClient);
+
+    it('maps natural-language claims without task keys, detects STATUS_CONFLICT and HIDDEN_BLOCKER, and extracts verifiedTaskIds', async () => {
+      const result = await verifier.verify({
+        authorUserId: authorId,
+        title: 'Báo cáo tuần 1 tháng 12',
+        contentMarkdown: [
+          '## Công việc đã làm',
+          '- Đã hoàn thành API đăng nhập OAuth Google cho người dùng và kiểm thử callback.',
+          '- Đã hoàn thành xong toàn bộ tối ưu truy vấn bảng báo cáo doanh thu tháng.',
+          '- Hỗ trợ khách hàng đổi logo sự kiện nội bộ không nằm trong backlog.',
+        ].join('\n'),
+        evidence: baseEvidence,
+      });
+
+      expect(result.counts.verified).toBe(1);
+      expect(result.counts.statusConflict).toBe(1);
+      expect(result.counts.hiddenBlocker).toBe(1);
+      expect(result.counts.lowEvidence).toBe(1);
+      expect(result.overallVerdict).toBe('HIGH_DRIFT');
+
+      const oauthClaim = result.claims.find((c) =>
+        c.claimText.includes('OAuth Google'),
+      );
+      expect(oauthClaim?.verdict).toBe('VERIFIED');
+      expect(oauthClaim?.matchedTaskKey).toBe('CNT-101');
+
+      const revenueClaim = result.claims.find((c) =>
+        c.claimText.includes('báo cáo doanh thu'),
+      );
+      expect(revenueClaim?.verdict).toBe('STATUS_CONFLICT');
+      expect(revenueClaim?.matchedTaskKey).toBe('CNT-102');
+      expect(revenueClaim?.matchedTaskStatus).toBe('IN_PROGRESS');
+
+      expect(result.hiddenBlockers).toHaveLength(1);
+      expect(result.hiddenBlockers[0]?.taskKey).toBe('CNT-103');
+      expect(result.hiddenBlockers[0]?.isBlocked).toBe(true);
+
+      // Only VERIFIED task IDs may be propagated to SAG typed_links
+      expect(result.verifiedTaskIds).toEqual([taskDoneId]);
+    });
+
+    it('does not flag HIDDEN_BLOCKER when the blocked/overdue task is mentioned in the report', async () => {
+      const result = await verifier.verify({
+        authorUserId: authorId,
+        title: 'Báo cáo tuần đầy đủ',
+        contentMarkdown: [
+          '## Hoàn thành',
+          '- Đã xong [CNT-101] đăng nhập OAuth Google.',
+          '## Đang triển khai',
+          '- Đang tiếp tục tối ưu truy vấn bảng báo cáo doanh thu [CNT-102].',
+          '## Vướng mắc',
+          '- Đang bị chặn ở cấu hình webhook thanh toán Stripe trên staging [CNT-103] vì chờ khóa sandbox.',
+        ].join('\n'),
+        evidence: baseEvidence,
+      });
+
+      expect(result.counts.statusConflict).toBe(0);
+      expect(result.counts.hiddenBlocker).toBe(0);
+      expect(result.overallVerdict).toBe('ALIGNED');
+      expect(result.verifiedTaskIds).toEqual(
+        expect.arrayContaining([taskDoneId, taskInProgressId, taskBlockedId]),
+      );
+    });
+  });
+
+  describe('WorkReportPeriodPulseService', () => {
+    it('clusters semantically overlapping blockers across multiple members and produces Leader Draft Seed', async () => {
+      const embeddingClient = new WorkReportEmbeddingClient(
+        mockConfig({ WORK_REPORT_AI_ENABLED: false }),
+      );
+      const llmClient = new WorkReportLlmClient(
+        mockConfig({ WORK_REPORT_AI_ENABLED: false }),
+      );
+      const pulseService = new WorkReportPeriodPulseService(
+        embeddingClient,
+        llmClient,
+      );
+
+      const pulse = await pulseService.buildPeriodPulse({
+        projectId,
+        periodStart: '2026-12-01T00:00:00.000Z',
+        periodEnd: '2026-12-07T23:59:59.000Z',
+        language: 'vi',
+        projectTasks: baseEvidence.taskSnapshot.tasks,
+        memberReports: [
+          {
+            reportId: '650000000000000000008001',
+            memberId: authorId,
+            memberName: 'An Nguyễn',
+            status: 'PENDING_REVIEW',
+            title: 'Báo cáo An',
+            contentMarkdown:
+              '## Vướng mắc\n- Bị nghẽn cấu hình webhook thanh toán Stripe trên staging [CNT-103] do timeout kết nối.',
+          },
+          {
+            reportId: '650000000000000000008002',
+            memberId: '650000000000000000000102',
+            memberName: 'Bình Trần',
+            status: 'APPROVED',
+            title: 'Báo cáo Bình',
+            contentMarkdown:
+              '## Blockers\n- Lỗi timeout kết nối webhook thanh toán Stripe trên môi trường staging làm chậm test tích hợp.',
+          },
+        ],
+      });
+
+      expect(pulse.coverage.totalReports).toBe(2);
+      expect(pulse.coverage.submittedCount).toBe(2);
+      expect(pulse.blockerClusters.length).toBeGreaterThanOrEqual(1);
+      expect(pulse.blockerClusters[0]?.memberCount).toBe(2);
+      expect(pulse.blockerClusters[0]?.severity).toBe('HIGH');
+      expect(pulse.leaderDraftSeed.title).toContain('2026-12-01');
+      expect(pulse.leaderDraftSeed.contentMarkdown).toContain('CNT-101');
+    });
+  });
+});
