@@ -43,8 +43,9 @@ const responseHeaders = [
 ] as const;
 
 /**
- * INFRA-003: Expose AI Chat (including SSE streams), Knowledge Universe,
- * Mind Map, AI Token Usage, SAG SSO, and Platform AI Feedback through GatewayModule.
+ * INFRA-003 / G28-2: Expose AI Chat (including SSE streams), Knowledge Universe,
+ * Mind Map, AI Token Usage, SAG SSO, Platform AI Feedback, and Platform AI
+ * Diagnostics (RAG Traces) through GatewayModule.
  */
 @Controller()
 export class GatewayAiController {
@@ -214,6 +215,16 @@ export class GatewayAiController {
     return this.forward(request, response);
   }
 
+  @Get('platform/ai/diagnostics/traces')
+  listPlatformRagTraces(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Get('platform/ai/diagnostics/traces/:traceId')
+  getPlatformRagTrace(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
   private async forward(
     request: Request,
     response: Response,
@@ -223,10 +234,14 @@ export class GatewayAiController {
     if (options.stream) {
       response.setHeader('x-accel-buffering', 'no');
     }
+    const configuredAiUrl =
+      typeof this.config.get === 'function'
+        ? this.config.get<string>('AI_ENGINE_SERVICE_URL')?.trim()
+        : undefined;
     const baseUrl =
-      (typeof this.config.get === 'function'
-        ? this.config.get<string>('AI_ENGINE_SERVICE_URL')
-        : undefined) ?? this.config.getOrThrow<string>('IAM_SERVICE_URL');
+      configuredAiUrl && configuredAiUrl.length > 0
+        ? configuredAiUrl
+        : this.config.getOrThrow<string>('IAM_SERVICE_URL');
     const targetUrl = buildSafeInternalProxyUrl(request.originalUrl, baseUrl);
     const headers = collectForwardedRequestHeaders(request, requestHeaders);
     const timeoutMs = options.llmTimeout

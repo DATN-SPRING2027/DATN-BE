@@ -4,6 +4,7 @@ import { AiEngineModule } from '../../integrations/ai-engine/ai-engine.module';
 import { CaptureModule } from '../capture/capture.module';
 import { IamModule } from '../iam/iam.module';
 import { LifecycleModule } from '../lifecycle/lifecycle.module';
+import { MeetingModule } from '../meeting/meeting.module';
 import { HandoverAiService } from './application/handover-ai.service';
 import { HandoverRepository } from './application/handover.repository';
 import { HandoverApplicationService } from './application/handover.service';
@@ -22,6 +23,7 @@ import { HandoverInfrastructureModule } from './infrastructure/handover.infrastr
     CaptureModule,
     LifecycleModule,
     AiEngineModule,
+    MeetingModule,
   ],
   controllers: [HandoverController, HandoverWorkflowController],
   providers: [

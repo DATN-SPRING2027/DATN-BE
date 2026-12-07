@@ -21,7 +21,8 @@ export function meetingWebhookBodyParser(
   while (pathEnd > 0 && originalPath.charCodeAt(pathEnd - 1) === 47) pathEnd--;
   const path = originalPath.slice(0, pathEnd);
   if (
-    path !== '/api/v1/meetings/webhook' ||
+    (path !== '/api/v1/meetings/webhook' &&
+      path !== '/internal/meetings/webhook') ||
     req.method !== 'POST' ||
     !req.is('application/webhook+json')
   ) {

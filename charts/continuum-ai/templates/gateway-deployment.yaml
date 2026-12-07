@@ -42,6 +42,8 @@ spec:
               value: http://{{ include "continuum-ai.fullname" . }}-iam:3001
             - name: AI_ENGINE_SERVICE_URL
               value: http://{{ include "continuum-ai.fullname" . }}-handover:3006
+            - name: MEETING_SERVICE_URL
+              value: http://{{ include "continuum-ai.fullname" . }}-handover:3006
             - name: CAPTURE_SERVICE_URL
               value: http://{{ include "continuum-ai.fullname" . }}-capture:3002
             - name: CHAT_SERVICE_URL
@@ -106,7 +108,7 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/server-snippet: |
       location = /api/v1/metrics { return 403; }
-      location ^~ /internal/ { return 403; }
+      location ~ ^/internal/(?!chat/ws$) { return 403; }
 spec:
   ingressClassName: {{ .Values.ingress.className }}
   tls:
@@ -116,7 +118,7 @@ spec:
     - host: {{ .Values.ingress.host | quote }}
       http:
         paths:
-          - path: /api/v1/chat/ws
+          - path: /internal/chat/ws
             pathType: Exact
             backend:
               service:

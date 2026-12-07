@@ -145,8 +145,33 @@ export class GatewayCaptureController {
   assessTaskNote(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
-  @Post('work-note-drafts/:draftId/agent/assessments/:assessmentId/:action')
-  updateTaskAssessment(@Req() request: Request, @Res() response: Response) {
+  @Post('work-note-drafts/:draftId/agent/assessments/:assessmentId/replies')
+  replyTaskAssessment(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+  @Post('work-note-drafts/:draftId/agent/assessments/:assessmentId/rewrite')
+  rewriteTaskAssessment(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+  @Post('work-note-drafts/:draftId/agent/assessments/:assessmentId/corrections')
+  correctTaskAssessment(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+  @Post('work-note-drafts/:draftId/agent/assessments/:assessmentId/reset')
+  resetTaskAssessment(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+  @Post(
+    'work-note-drafts/:draftId/agent/assessments/:assessmentId/validate-author',
+  )
+  validateTaskAssessmentAuthor(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+  @Post('work-note-drafts/:draftId/agent/assessments/:assessmentId/feedback')
+  feedbackTaskAssessment(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
   @Post('work-note-drafts/:draftId/agent/suggestions/:suggestionId/apply')

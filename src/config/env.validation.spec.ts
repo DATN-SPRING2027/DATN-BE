@@ -243,4 +243,18 @@ describe('validateEnvironment', () => {
       validateEnvironment({ CHAT_DM_ASSISTANT_MAX_CONTEXT_CHARS: '24001' }),
     ).toThrow('CHAT_DM_ASSISTANT_MAX_CONTEXT_CHARS');
   });
+
+  it('validates optional MEETING_SERVICE_URL and normalizes localhost loopback', () => {
+    expect(
+      validateEnvironment({ MEETING_SERVICE_URL: '' }).MEETING_SERVICE_URL,
+    ).toBeUndefined();
+    expect(
+      validateEnvironment({
+        MEETING_SERVICE_URL: 'http://localhost:3009',
+      }).MEETING_SERVICE_URL,
+    ).toBe('http://127.0.0.1:3009');
+    expect(() =>
+      validateEnvironment({ MEETING_SERVICE_URL: 'ftp://127.0.0.1:3009' }),
+    ).toThrow('MEETING_SERVICE_URL');
+  });
 });
