@@ -86,6 +86,16 @@ export interface EnvironmentVariables {
   CONTINUUM_WEB_BASE_URL?: string;
   SAG_WEB_BASE_URL?: string;
   SWAGGER_ENABLED: boolean;
+  MCP_LEGACY_MODE_ENABLED?: boolean;
+  MCP_CODEMODE_MAX_TOOL_CALLS?: number;
+  MCP_CODEMODE_MAX_EXECUTES_PER_BATCH?: number;
+  MCP_CODEMODE_MAX_CONCURRENT_GLOBAL?: number;
+  MCP_CODEMODE_MAX_CONCURRENT_PER_ACTOR?: number;
+  MCP_CODEMODE_MEMORY_MB?: number;
+  MCP_CODEMODE_TIMEOUT_MS?: number;
+  MCP_CODEMODE_MAX_OUTPUT_BYTES?: number;
+  MCP_CODEMODE_MAX_SINGLE_RESULT_BYTES?: number;
+  MCP_CODEMODE_MAX_CALL_CONCURRENCY?: number;
   WORKNOTE_SECURITY_GATEWAY_MODE?: 'enforce' | 'monitor' | 'off';
   WORKNOTE_SECURITY_MAX_FINDINGS?: number;
   WORKNOTE_SECURITY_PLACEHOLDER_KEY?: string;
@@ -398,6 +408,51 @@ const environmentSchema = Joi.object<EnvironmentVariables>({
     .allow('')
     .optional(),
   SWAGGER_ENABLED: Joi.boolean().truthy('true').falsy('false').default(false),
+  MCP_LEGACY_MODE_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  MCP_CODEMODE_MAX_TOOL_CALLS: Joi.number()
+    .integer()
+    .min(1)
+    .max(200)
+    .default(30),
+  MCP_CODEMODE_MAX_EXECUTES_PER_BATCH: Joi.number()
+    .integer()
+    .min(1)
+    .max(25)
+    .default(5),
+  MCP_CODEMODE_MAX_CONCURRENT_GLOBAL: Joi.number()
+    .integer()
+    .min(1)
+    .max(64)
+    .default(8),
+  MCP_CODEMODE_MAX_CONCURRENT_PER_ACTOR: Joi.number()
+    .integer()
+    .min(1)
+    .max(16)
+    .default(3),
+  MCP_CODEMODE_MEMORY_MB: Joi.number().integer().min(4).max(128).default(16),
+  MCP_CODEMODE_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .max(60000)
+    .default(15000),
+  MCP_CODEMODE_MAX_OUTPUT_BYTES: Joi.number()
+    .integer()
+    .min(1024)
+    .max(131072)
+    .default(32768),
+  MCP_CODEMODE_MAX_SINGLE_RESULT_BYTES: Joi.number()
+    .integer()
+    .min(1024)
+    .max(65536)
+    .default(16384),
+  MCP_CODEMODE_MAX_CALL_CONCURRENCY: Joi.number()
+    .integer()
+    .min(1)
+    .max(20)
+    .default(5),
   WORKNOTE_SHARED_EDITOR_ENABLED: Joi.boolean()
     .truthy('true')
     .falsy('false')

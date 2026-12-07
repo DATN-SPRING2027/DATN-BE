@@ -63,6 +63,7 @@ import {
   type McpResourceDefinition,
   type McpResourceReadResult,
   type McpResourceTemplateDefinition,
+  type McpToolDefinition,
   type McpToolCallResult,
 } from './mcp.types';
 
@@ -549,7 +550,13 @@ export class McpToolsService {
     };
   }
 
-  listToolsForActor(actor: AuthenticatedIdentity): McpPublicToolView[] {
+  getEffectiveScope(actor: AuthenticatedIdentity): McpKeyScopeMode {
+    return this.effectiveScope(actor);
+  }
+
+  listToolDefinitionsForActor(
+    actor: AuthenticatedIdentity,
+  ): McpToolDefinition[] {
     const isProjectRestricted = Array.isArray(
       actor.mcpGrant?.allowedProjectIds,
     );
@@ -562,7 +569,11 @@ export class McpToolsService {
         return false;
       }
       return this.hasScope(actor, tool.requiredScope);
-    }).map((tool) => ({
+    });
+  }
+
+  listToolsForActor(actor: AuthenticatedIdentity): McpPublicToolView[] {
+    return this.listToolDefinitionsForActor(actor).map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: tool.inputSchema,

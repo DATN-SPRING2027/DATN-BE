@@ -1,0 +1,233 @@
+import { redactSecrets, sanitizeAndRedactValue } from './mcp-redaction';
+import { executeQuickJsCode } from './mcp-codemode.sandbox';
+
+describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
+  it('executes wrapped async code with callTool and call_tool alias cleanly', async () => {
+    const called: Array<{ name: string; args: unknown }> = [];
+    const outcome = await executeQuickJsCode({
+      code: `
+        const a = await callTool('continuum_list_projects', { page: 1 });
+        const b = await call_tool('continuum_get_context', {});
+        console.log('fetched count=' + a.items.length);
+        return { projectCount: a.items.length, hasActor: Boolean(b.actorId) };
+      `,
+      callTool: (name, args) => {
+        called.push({ name, args });
+        if (name === 'continuum_list_projects') {
+          return Promise.resolve({ items: [{ id: 'p1' }, { id: 'p2' }] });
+        }
+        return Promise.resolve({ actorId: 'u1' });
+      },
+      limits: {
+        timeoutMs: 2000,
+        memoryMb: 16,
+        maxOutputBytes: 16384,
+        maxToolCalls: 10,
+        maxCallConcurrency: 4,
+      },
+    });
+
+    expect(outcome.status).toBe('ok');
+    expect(outcome.result).toEqual({ projectCount: 2, hasActor: true });
+    expect(outcome.stdout).toContain('fetched count=2');
+    expect(called).toEqual([
+      { name: 'continuum_list_projects', args: { page: 1 } },
+      { name: 'continuum_get_context', args: {} },
+    ]);
+  });
+
+  it('blocks Node/host globals (process, require, fetch, Function constructor)', async () => {
+    const probes = [
+      'return typeof process;',
+      'return typeof require;',
+      'return typeof fetch;',
+      'return Function("return typeof process")();',
+    ];
+    for (const code of probes) {
+      const outcome = await executeQuickJsCode({
+        code,
+        callTool: () => Promise.resolve({}),
+        limits: {
+          timeoutMs: 1000,
+          memoryMb: 16,
+          maxOutputBytes: 4096,
+          maxToolCalls: 5,
+          maxCallConcurrency: 2,
+        },
+      });
+      if (outcome.status === 'ok') {
+        expect(outcome.result).toBe('undefined');
+      }
+    }
+  });
+
+  it('terminates synchronous infinite loops via QuickJS interrupt handler', async () => {
+    const started = Date.now();
+    const outcome = await executeQuickJsCode({
+      code: 'while (true) {}',
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 120,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(outcome.status).toBe('timeout');
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('aborts unresolved hanging Promises without leaking runtime', async () => {
+    const started = Date.now();
+    const outcome = await executeQuickJsCode({
+      code: 'await new Promise(() => {});',
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 100,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(outcome.status).toBe('timeout');
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('enforces QuickJS memory cap on OOM allocation attacks without crashing Node', async () => {
+    const outcome = await executeQuickJsCode({
+      code: `
+        let s = 'a'.repeat(1024);
+        for (let i = 0; i < 20; i++) {
+          s = s + s;
+        }
+        return s.length;
+      `,
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 2000,
+        memoryMb: 4,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(['runtime_error', 'timeout']).toContain(outcome.status);
+  });
+
+  it('enforces maxOutputBytes cleanly', async () => {
+    const outcome = await executeQuickJsCode({
+      code: `return { blob: 'A'.repeat(4096) };`,
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 2000,
+        memoryMb: 16,
+        maxOutputBytes: 512,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(outcome.status).toBe('output_too_large');
+  });
+
+  it('strips __proto__/constructor/prototype keys from returned JSON without polluting Node', async () => {
+    const outcome = await executeQuickJsCode({
+      code: `return JSON.parse('{"__proto__":{"polluted":"yes"},"safe":"ok"}');`,
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 2000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(outcome.status).toBe('ok');
+    expect(outcome.result).toEqual({ safe: 'ok' });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(
+      sanitizeAndRedactValue(JSON.parse('{"__proto__":{"x":1},"ok":1}')),
+    ).toEqual({
+      ok: 1,
+    });
+  });
+
+  it('redacts tokens in stdout/output in linear time without ReDoS', async () => {
+    const outcome = await executeQuickJsCode({
+      code: `
+        console.log('Token Bearer secretbearervalue12345 and ctm_mcp_abc123456789xyz');
+        return { jwt: 'eyJhbGciOiJIUzI1NiJ9.payload123.sig456' };
+      `,
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 2000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(outcome.status).toBe('ok');
+    const serialized = JSON.stringify(outcome);
+    expect(serialized).not.toContain('secretbearervalue12345');
+    expect(serialized).not.toContain('ctm_mcp_abc123456789xyz');
+    expect(serialized).not.toContain('payload123');
+    expect(serialized).toContain('[REDACTED]');
+
+    const adversarial = ('Bearer ' + 'a'.repeat(30) + '!').repeat(250);
+    const t0 = Date.now();
+    redactSecrets(adversarial);
+    expect(Date.now() - t0).toBeLessThan(50);
+  });
+
+  it('enforces maxToolCalls across Promise.all without cross-tenant contamination across 20 runs', async () => {
+    const capOutcome = await executeQuickJsCode({
+      code: `
+        await Promise.all([
+          callTool('t1', {}),
+          callTool('t2', {}),
+          callTool('t3', {}),
+          callTool('t4', {}),
+        ]);
+      `,
+      callTool: (name) => Promise.resolve({ ok: name }),
+      limits: {
+        timeoutMs: 2000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 3,
+        maxCallConcurrency: 4,
+      },
+    });
+    expect(capOutcome.status).toBe('runtime_error');
+    expect((capOutcome.errorMessage ?? '').toLowerCase()).toContain('limit');
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 20 }, (_, idx) =>
+        executeQuickJsCode({
+          code: `
+            const d = await callTool('continuum_get_context', { tenant: ${idx} });
+            return { idx: ${idx}, secret: d.secret };
+          `,
+          callTool: async () => {
+            await new Promise((r) => setTimeout(r, 5));
+            return { secret: `SECRET_${idx}_END` };
+          },
+          limits: {
+            timeoutMs: 5000,
+            memoryMb: 16,
+            maxOutputBytes: 8192,
+            maxToolCalls: 5,
+            maxCallConcurrency: 2,
+          },
+        }),
+      ),
+    );
+
+    concurrent.forEach((res, idx) => {
+      expect(res.status).toBe('ok');
+      expect(res.result).toEqual({ idx, secret: `SECRET_${idx}_END` });
+    });
+  });
+});

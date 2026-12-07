@@ -114,6 +114,7 @@ export class McpController {
       protocolVersion: MCP_CANONICAL_PROTOCOL_VERSION,
       endpoint: MCP_ENDPOINT_PATH,
       status: 'ok',
+      mode: 'codemode',
     });
   }
 
@@ -156,18 +157,53 @@ export class McpController {
       return;
     }
 
+    const rawMode = request.query?.mode;
+    let parsedMode: 'codemode' | 'legacy' | undefined;
+    if (rawMode !== undefined) {
+      const modeStr =
+        typeof rawMode === 'string'
+          ? rawMode.trim().toLowerCase()
+          : Array.isArray(rawMode) && typeof rawMode[0] === 'string'
+            ? rawMode[0].trim().toLowerCase()
+            : '';
+      if (modeStr !== '' && modeStr !== 'codemode' && modeStr !== 'legacy') {
+        response.status(HttpStatus.BAD_REQUEST).json({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+            message:
+              "Unsupported MCP mode query parameter. Use 'codemode' or 'legacy'.",
+          },
+        });
+        return;
+      }
+      if (modeStr === 'legacy' || modeStr === 'codemode') {
+        parsedMode = modeStr;
+      }
+    }
+
     const requestId = headerValue(request.headers['x-request-id']);
 
-    const outcome = await this.mcpService.handlePayload(
-      {
-        actor,
-        authorizationHeader: authorization,
-        cookieHeader: cookie,
-        requestId,
-      },
-      body,
-      protocolHeader?.trim(),
-    );
+    const ctx = {
+      actor,
+      authorizationHeader: authorization,
+      cookieHeader: cookie,
+      requestId,
+    };
+    const outcome =
+      parsedMode !== undefined
+        ? await this.mcpService.handlePayload(
+            ctx,
+            body,
+            protocolHeader?.trim(),
+            { mode: parsedMode },
+          )
+        : await this.mcpService.handlePayload(
+            ctx,
+            body,
+            protocolHeader?.trim(),
+          );
 
     if (outcome.kind === 'accepted') {
       response.status(HttpStatus.ACCEPTED).send();

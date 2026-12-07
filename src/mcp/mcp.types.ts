@@ -147,6 +147,12 @@ export interface McpCallContext {
   requestId?: string;
 }
 
+export type McpServerMode = 'codemode' | 'legacy';
+
+export interface McpHandlePayloadOptions {
+  mode?: McpServerMode;
+}
+
 export type McpDispatchOutcome =
   | {
       kind: 'accepted';

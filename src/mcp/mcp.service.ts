@@ -1,4 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { McpCodeModeService } from './mcp-codemode.service';
 import { McpToolsService } from './mcp-tools.service';
 import {
   JSON_RPC_ERROR_CODES,
@@ -12,7 +14,9 @@ import {
   type JsonRpcResponse,
   type McpCallContext,
   type McpDispatchOutcome,
+  type McpHandlePayloadOptions,
   type McpProtocolVersion,
+  type McpServerMode,
 } from './mcp.types';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -55,14 +59,37 @@ function errorResponse(
 
 @Injectable()
 export class McpService {
-  constructor(private readonly toolsService: McpToolsService) {}
+  private readonly codeMode: McpCodeModeService;
+
+  constructor(
+    private readonly toolsService: McpToolsService,
+    @Optional() codeModeService?: McpCodeModeService,
+    @Optional() configService?: ConfigService,
+  ) {
+    this.codeMode =
+      codeModeService ?? new McpCodeModeService(toolsService, configService);
+  }
 
   async handlePayload(
     ctx: McpCallContext,
     payload: unknown,
     headerProtocolVersion?: string,
+    options?: McpHandlePayloadOptions,
   ): Promise<McpDispatchOutcome> {
     const defaultProtocol = negotiateProtocolVersion(headerProtocolVersion);
+    const mode: McpServerMode = options?.mode ?? 'codemode';
+
+    if (mode === 'legacy' && !this.codeMode.isLegacyModeEnabled()) {
+      return {
+        kind: 'response',
+        protocolVersion: defaultProtocol,
+        body: errorResponse(
+          null,
+          JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          "Legacy flat-tool MCP mode is disabled. Use CodeMode ('search_tools' + 'execute_code') or enable MCP_LEGACY_MODE_ENABLED=true.",
+        ),
+      };
+    }
 
     if (Array.isArray(payload)) {
       if (payload.length === 0) {
@@ -87,6 +114,27 @@ export class McpService {
           ),
         };
       }
+      if (mode === 'codemode') {
+        const maxExecutes = this.codeMode.getMaxExecutesPerBatch();
+        const executeCount = payload.filter((item) => {
+          if (!isPlainRecord(item)) return false;
+          if (item.method !== 'tools/call') return false;
+          return (
+            isPlainRecord(item.params) && item.params.name === 'execute_code'
+          );
+        }).length;
+        if (executeCount > maxExecutes) {
+          return {
+            kind: 'response',
+            protocolVersion: defaultProtocol,
+            body: errorResponse(
+              null,
+              JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+              `JSON-RPC batch exceeds maximum execute_code calls (${maxExecutes}).`,
+            ),
+          };
+        }
+      }
 
       const responses: JsonRpcResponse[] = [];
       let negotiatedVersion = defaultProtocol;
@@ -96,6 +144,7 @@ export class McpService {
           ctx,
           item,
           negotiatedVersion,
+          mode,
         );
         if (single.kind === 'response') {
           negotiatedVersion = single.protocolVersion;
@@ -117,6 +166,7 @@ export class McpService {
       ctx,
       payload,
       defaultProtocol,
+      mode,
     );
     if (single.kind === 'accepted') {
       return { kind: 'accepted' };
@@ -132,6 +182,7 @@ export class McpService {
     ctx: McpCallContext,
     rawMessage: unknown,
     activeProtocol: McpProtocolVersion,
+    mode: McpServerMode,
   ): Promise<
     | { kind: 'accepted' }
     | {
@@ -219,7 +270,9 @@ export class McpService {
                   version: MCP_SERVER_VERSION,
                 },
                 instructions:
-                  'Continuum AI MCP Server. Use continuum_get_context or continuum_list_projects to discover accessible projects, then query SAG knowledge, tasks, work notes, documents, handovers, chat, and notifications within your granted scope.',
+                  mode === 'legacy'
+                    ? 'Continuum AI MCP Server (Legacy mode). Use continuum_get_context or continuum_list_projects to discover accessible projects within your granted scope.'
+                    : this.codeMode.renderInstructions(ctx.actor),
               },
             },
           };
@@ -250,7 +303,10 @@ export class McpService {
               jsonrpc: '2.0',
               id: responseId,
               result: {
-                tools: this.toolsService.listToolsForActor(ctx.actor),
+                tools:
+                  mode === 'legacy'
+                    ? this.toolsService.listToolsForActor(ctx.actor)
+                    : this.codeMode.listMetaTools(ctx.actor),
               },
             },
           };
@@ -263,11 +319,24 @@ export class McpService {
               'tools/call requires a non-empty string "name" parameter.',
             );
           }
-          const result = await this.toolsService.callTool(
-            ctx,
-            params.name.trim(),
-            params.arguments,
-          );
+          const toolName = params.name.trim();
+          let result;
+          if (mode === 'legacy') {
+            result = await this.toolsService.callTool(
+              ctx,
+              toolName,
+              params.arguments,
+            );
+          } else if (toolName === 'search_tools') {
+            result = this.codeMode.searchTools(ctx.actor, params.arguments);
+          } else if (toolName === 'execute_code') {
+            result = await this.codeMode.executeCode(ctx, params.arguments);
+          } else {
+            throw new McpJsonRpcError(
+              JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+              `Unknown tool: ${toolName}. CodeMode exposes 'search_tools' and 'execute_code'; call underlying tools inside execute_code via await callTool(name, args).`,
+            );
+          }
           return {
             kind: 'response',
             protocolVersion: activeProtocol,

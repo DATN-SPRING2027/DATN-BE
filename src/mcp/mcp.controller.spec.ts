@@ -106,6 +106,7 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
       protocolVersion: '2025-03-26',
       endpoint: '/api/v1/mcp',
       status: 'ok',
+      mode: 'codemode',
     });
 
     await request(server)
@@ -251,6 +252,30 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
       .set('MCP-Protocol-Version', '2025-11-25')
       .send({ jsonrpc: '2.0', id: 1, method: 'ping' })
       .expect(200);
+
+    // Query parameter ?mode=legacy forwards options.mode = 'legacy'; unsupported ?mode= returns 400
+    await request(server)
+      .post('/api/v1/mcp?mode=legacy')
+      .set('Authorization', 'Bearer ctm_mcp_valid')
+      .send({ jsonrpc: '2.0', id: 2, method: 'ping' })
+      .expect(200);
+    expect(handlePayload).toHaveBeenLastCalledWith(
+      expect.anything(),
+      { jsonrpc: '2.0', id: 2, method: 'ping' },
+      undefined,
+      { mode: 'legacy' },
+    );
+
+    const badMode = await request(server)
+      .post('/api/v1/mcp?mode=invalid_mode')
+      .set('Authorization', 'Bearer ctm_mcp_valid')
+      .send({ jsonrpc: '2.0', id: 3, method: 'ping' })
+      .expect(400);
+    expect(badMode.body).toMatchObject({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600 },
+    });
 
     // 6. CORS preflight allows X-Request-Id
     const preflight = await request(server)

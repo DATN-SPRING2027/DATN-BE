@@ -443,6 +443,7 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
       protocolVersion: '2025-03-26',
       endpoint: '/api/v1/mcp',
       status: 'ok',
+      mode: 'codemode',
     });
 
     const initRpc = await request(server)
@@ -470,24 +471,100 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
       .send({ jsonrpc: '2.0', method: 'notifications/initialized' })
       .expect(202);
 
-    // Full key sees all 36 tools; ReadOnly key sees only READ_ONLY-accessible tools
+    // Default tools/list exposes ONLY CodeMode meta-tools (search_tools + execute_code)
     const fullToolsRes = await request(server)
       .post('/api/v1/mcp')
       .set('Authorization', `Bearer ${fullRawKey}`)
       .send({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
       .expect(200);
-    expect(
-      (fullToolsRes.body as { result: { tools: unknown[] } }).result.tools,
-    ).toHaveLength(36);
+    const fullMetaTools = (
+      fullToolsRes.body as {
+        result: {
+          tools: Array<{
+            name: string;
+            annotations: { readOnlyHint: boolean; destructiveHint: boolean };
+          }>;
+        };
+      }
+    ).result.tools;
+    expect(fullMetaTools.map((t) => t.name)).toEqual([
+      'search_tools',
+      'execute_code',
+    ]);
+    expect(fullMetaTools[1].annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: true,
+    });
 
     const roToolsRes = await request(server)
       .post('/api/v1/mcp')
       .set('Authorization', `Bearer ${roRawKey}`)
       .send({ jsonrpc: '2.0', id: 3, method: 'tools/list' })
       .expect(200);
+    const roMetaTools = (
+      roToolsRes.body as {
+        result: {
+          tools: Array<{
+            name: string;
+            annotations: { readOnlyHint: boolean; destructiveHint: boolean };
+          }>;
+        };
+      }
+    ).result.tools;
+    expect(roMetaTools.map((t) => t.name)).toEqual([
+      'search_tools',
+      'execute_code',
+    ]);
+    expect(roMetaTools[1].annotations).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+    });
+
+    // ?mode=legacy is blocked when MCP_LEGACY_MODE_ENABLED is not enabled
+    const blockedLegacy = await request(server)
+      .post('/api/v1/mcp?mode=legacy')
+      .set('Authorization', `Bearer ${fullRawKey}`)
+      .send({ jsonrpc: '2.0', id: 301, method: 'tools/list' })
+      .expect(200);
+    expect(blockedLegacy.body).toMatchObject({
+      jsonrpc: '2.0',
+      error: { code: -32600 },
+    });
+
+    // search_tools returns 36 tools for fullRawKey and 19 tools for project-restricted roRawKey
+    const fullSearchRes = await request(server)
+      .post('/api/v1/mcp')
+      .set('Authorization', `Bearer ${fullRawKey}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 302,
+        method: 'tools/call',
+        params: { name: 'search_tools', arguments: { query: '' } },
+      })
+      .expect(200);
+    expect(
+      (
+        fullSearchRes.body as {
+          result: { structuredContent: { tools: unknown[] } };
+        }
+      ).result.structuredContent.tools,
+    ).toHaveLength(36);
+
+    const roSearchRes = await request(server)
+      .post('/api/v1/mcp')
+      .set('Authorization', `Bearer ${roRawKey}`)
+      .send({
+        jsonrpc: '2.0',
+        id: 303,
+        method: 'tools/call',
+        params: { name: 'search_tools', arguments: { query: '' } },
+      })
+      .expect(200);
     const roToolNames = (
-      roToolsRes.body as { result: { tools: Array<{ name: string }> } }
-    ).result.tools.map((t) => t.name);
+      roSearchRes.body as {
+        result: { structuredContent: { tools: Array<{ name: string }> } };
+      }
+    ).result.structuredContent.tools.map((t) => t.name);
     // 20 READ_ONLY tools minus continuum_chat (filtered for project-restricted keys) = 19
     expect(roToolNames).toHaveLength(19);
     expect(roToolNames).not.toContain('continuum_create_task');
@@ -495,7 +572,7 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
     expect(roToolNames).toContain('continuum_list_projects');
     expect(roToolNames).toContain('continuum_get_document');
 
-    // continuum_list_projects with roRawKey returns ONLY PROJECT_A (intersects allowedProjectIds!)
+    // continuum_list_projects inside execute_code with roRawKey returns ONLY PROJECT_A (intersects allowedProjectIds!)
     const roProjectsCall = await request(server)
       .post('/api/v1/mcp')
       .set('Authorization', `Bearer ${roRawKey}`)
@@ -503,17 +580,24 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
         jsonrpc: '2.0',
         id: 4,
         method: 'tools/call',
-        params: { name: 'continuum_list_projects', arguments: {} },
+        params: {
+          name: 'execute_code',
+          arguments: {
+            code: "return await callTool('continuum_list_projects', {});",
+          },
+        },
       })
       .expect(200);
     const listedProjects = (
       roProjectsCall.body as {
-        result: { structuredContent: { data: Array<{ id: string }> } };
+        result: {
+          structuredContent: { result: { data: Array<{ id: string }> } };
+        };
       }
-    ).result.structuredContent.data;
+    ).result.structuredContent.result.data;
     expect(listedProjects.map((p) => p.id)).toEqual([PROJECT_A]);
 
-    // Accessing PROJECT_B with roRawKey is rejected with MCP_SCOPE_FORBIDDEN
+    // Accessing PROJECT_B with roRawKey via execute_code is rejected with MCP_SCOPE_FORBIDDEN
     const forbiddenProjCall = await request(server)
       .post('/api/v1/mcp')
       .set('Authorization', `Bearer ${roRawKey}`)
@@ -522,8 +606,10 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
         id: 5,
         method: 'tools/call',
         params: {
-          name: 'continuum_get_project',
-          arguments: { projectId: PROJECT_B },
+          name: 'execute_code',
+          arguments: {
+            code: `return await callTool('continuum_get_project', { projectId: '${PROJECT_B}' });`,
+          },
         },
       })
       .expect(200);
@@ -534,7 +620,7 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
       },
     });
 
-    // Calling SAG knowledge search over MCP succeeds for PROJECT_A
+    // Calling SAG knowledge search over CodeMode execute_code succeeds for PROJECT_A
     const searchCall = await request(server)
       .post('/api/v1/mcp')
       .set('Authorization', `Bearer ${roRawKey}`)
@@ -543,15 +629,20 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
         id: 6,
         method: 'tools/call',
         params: {
-          name: 'continuum_search_knowledge',
-          arguments: { projectId: PROJECT_A, query: 'mcp architecture' },
+          name: 'execute_code',
+          arguments: {
+            code: `return await callTool('continuum_search_knowledge', { projectId: '${PROJECT_A}', query: 'mcp architecture' });`,
+          },
         },
       })
       .expect(200);
     expect(searchCall.body).toMatchObject({
       result: {
         structuredContent: {
-          summary: 'Continuum exposes 28 MCP tools [1].',
+          status: 'ok',
+          result: {
+            summary: 'Continuum exposes 28 MCP tools [1].',
+          },
         },
       },
     });
@@ -722,7 +813,7 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
         error: { code: -32600 },
       });
 
-      // 5. Runtime inputSchema validation rejects unknown argument (additionalProperties: false)
+      // 5. Runtime inputSchema validation rejects unknown argument (additionalProperties: false) inside execute_code
       const badArgs = await request(gwServer)
         .post('/api/v1/mcp')
         .set('Authorization', `Bearer ${scopedRawKey}`)
@@ -731,8 +822,10 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
           id: 10,
           method: 'tools/call',
           params: {
-            name: 'continuum_list_tasks',
-            arguments: { projectId: PROJECT_A, assignee: 'me' },
+            name: 'execute_code',
+            arguments: {
+              code: `return await callTool('continuum_list_tasks', { projectId: '${PROJECT_A}', assignee: 'me' });`,
+            },
           },
         })
         .expect(200);
@@ -743,7 +836,7 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
         },
       });
 
-      // 6. Live allowedProjectIds isolation across continuum_chat, continuum_notifications, and direct REST GET
+      // 6. Live allowedProjectIds isolation across continuum_chat, continuum_notifications, and direct REST GET via CodeMode
       const chatDenied = await request(gwServer)
         .post('/api/v1/mcp')
         .set('Authorization', `Bearer ${scopedRawKey}`)
@@ -752,8 +845,10 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
           id: 11,
           method: 'tools/call',
           params: {
-            name: 'continuum_chat',
-            arguments: { action: 'LIST_CONVERSATIONS' },
+            name: 'execute_code',
+            arguments: {
+              code: "return await callTool('continuum_chat', { action: 'LIST_CONVERSATIONS' });",
+            },
           },
         })
         .expect(200);
@@ -810,8 +905,10 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
           id: 12,
           method: 'tools/call',
           params: {
-            name: 'continuum_notifications',
-            arguments: { action: 'LIST' },
+            name: 'execute_code',
+            arguments: {
+              code: "return await callTool('continuum_notifications', { action: 'LIST' });",
+            },
           },
         })
         .expect(200);
@@ -819,12 +916,14 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
         notifList.body as {
           result: {
             structuredContent: {
-              items: Array<{ id: string; projectId: string }>;
-              unreadCount: number;
+              result: {
+                items: Array<{ id: string; projectId: string }>;
+                unreadCount: number;
+              };
             };
           };
         }
-      ).result.structuredContent;
+      ).result.structuredContent.result;
       expect(notifContent.items.map((n) => n.id)).toEqual([notifA.id]);
       expect(notifContent.unreadCount).toBe(1);
 
@@ -836,8 +935,10 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
           id: 13,
           method: 'tools/call',
           params: {
-            name: 'continuum_notifications',
-            arguments: { action: 'MARK_READ', notificationId: notifB.id },
+            name: 'execute_code',
+            arguments: {
+              code: `return await callTool('continuum_notifications', { action: 'MARK_READ', notificationId: '${notifB.id}' });`,
+            },
           },
         })
         .expect(200);
@@ -856,8 +957,10 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
           id: 14,
           method: 'tools/call',
           params: {
-            name: 'continuum_notifications',
-            arguments: { action: 'MARK_ALL_READ' },
+            name: 'execute_code',
+            arguments: {
+              code: "return await callTool('continuum_notifications', { action: 'MARK_ALL_READ' });",
+            },
           },
         })
         .expect(200);
