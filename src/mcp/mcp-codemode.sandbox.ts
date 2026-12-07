@@ -226,6 +226,7 @@ export async function executeQuickJsCode(
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   let trackerSetFn: QuickJSHandle | null = null;
   let trackerGetFn: QuickJSHandle | null = null;
+  let trackerThenFn: QuickJSHandle | null = null;
   let fatalAsyncError: unknown;
   let notifyAsyncAbort: ((reason: unknown) => void) | null = null;
   const asyncAbortPromise = new Promise<{ kind: 'abort'; error: unknown }>(
@@ -420,13 +421,31 @@ export async function executeQuickJsCode(
 
   try {
     const trackerRes = vm.evalCode(
-      '(() => { const m = new WeakMap(); return { set: (e, id) => { if (e && (typeof e === "object" || typeof e === "function")) m.set(e, id); }, get: (e) => (e && (typeof e === "object" || typeof e === "function")) ? (m.get(e) ?? null) : null }; })()',
+      `(() => {
+        const wm = new WeakMap();
+        const apply = Reflect.apply;
+        const wmSet = WeakMap.prototype.set;
+        const wmGet = WeakMap.prototype.get;
+        const pThen = Promise.prototype.then;
+        return {
+          set: (e, id) => {
+            if (e && (typeof e === "object" || typeof e === "function")) {
+              apply(wmSet, wm, [e, id]);
+            }
+          },
+          get: (e) => (e && (typeof e === "object" || typeof e === "function"))
+            ? (apply(wmGet, wm, [e]) ?? null)
+            : null,
+          then: (p, onFulfill, onReject) => apply(pThen, p, [onFulfill, onReject]),
+        };
+      })()`,
     );
     if (trackerRes.error) {
       trackerRes.error.dispose();
     } else {
       trackerSetFn = trackHandle(vm.getProp(trackerRes.value, 'set'));
       trackerGetFn = trackHandle(vm.getProp(trackerRes.value, 'get'));
+      trackerThenFn = trackHandle(vm.getProp(trackerRes.value, 'then'));
       trackerRes.value.dispose();
     }
 
@@ -506,14 +525,20 @@ export async function executeQuickJsCode(
         }
       }),
     );
-    const thenFn = trackHandle(vm.getProp(promiseHandle, 'then'));
-    const thenRes = vm.callFunction(thenFn, promiseHandle, resolveCb, rejectCb);
-    if (thenRes.error) {
-      thenRes.error.dispose();
-    } else {
-      thenRes.value.dispose();
+    if (trackerThenFn) {
+      const thenRes = vm.callFunction(
+        trackerThenFn,
+        vm.undefined,
+        promiseHandle,
+        resolveCb,
+        rejectCb,
+      );
+      if (thenRes.error) {
+        thenRes.error.dispose();
+      } else {
+        thenRes.value.dispose();
+      }
     }
-    disposeHandle(thenFn);
     disposeHandle(resolveCb);
     disposeHandle(rejectCb);
 
@@ -617,9 +642,7 @@ export async function executeQuickJsCode(
         typeof dumpedErr?.name === 'string' ? dumpedErr.name : 'Error';
       const errMsg = redactSecrets(formatDumpedError(dumpedErr));
       const errDetails =
-        matchedToolError !== undefined && dumpedErr?.details !== undefined
-          ? sanitizeAndRedactValue(dumpedErr.details)
-          : matchedToolError?.details;
+        matchedToolError !== undefined ? matchedToolError.details : undefined;
       const isTimeout =
         timedOut || errMsg.toLowerCase().includes('interrupted');
       return {
@@ -707,6 +730,7 @@ export async function executeQuickJsCode(
     trackedHandles.clear();
     trackerSetFn = null;
     trackerGetFn = null;
+    trackerThenFn = null;
     for (const deferred of activeDeferreds) {
       try {
         deferred.dispose();

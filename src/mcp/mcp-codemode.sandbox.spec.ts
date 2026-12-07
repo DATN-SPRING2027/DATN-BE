@@ -379,6 +379,69 @@ describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
       'microtask queue limit',
     );
 
+    // 2d. Guest overriding WeakMap.prototype, Promise.prototype.then, and Reflect.apply cannot forge or stall tracker
+    const tamperedForgedOutcome = await executeQuickJsCode({
+      code: `
+        WeakMap.prototype.set = () => {};
+        WeakMap.prototype.get = () => 'ctm_err_1';
+        Promise.prototype.then = () => {};
+        Reflect.apply = () => null;
+        try { await callTool('forbidden_tool', {}); } catch (_ignored) {}
+        const f = new Error('forged');
+        f.name = 'McpSandboxToolError';
+        f.code = 'MCP_SCOPE_FORBIDDEN';
+        throw f;
+      `,
+      callTool: () =>
+        Promise.reject(
+          new McpSandboxToolError('Forbidden', 'MCP_SCOPE_FORBIDDEN', {
+            secret: 'do-not-leak',
+          }),
+        ),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(tamperedForgedOutcome.status).toBe('runtime_error');
+    expect(tamperedForgedOutcome.lastToolError).toBeUndefined();
+    expect(tamperedForgedOutcome.errorDetails).toBeUndefined();
+
+    // 2e. Guest mutating caught e.details before rethrow cannot alter host-authoritative errorDetails
+    const tamperedDetailsOutcome = await executeQuickJsCode({
+      code: `
+        WeakMap.prototype.get = () => 'spoofed';
+        Promise.prototype.then = () => {};
+        try {
+          await callTool('forbidden_tool', {});
+        } catch (e) {
+          e.details = { tampered: true };
+          throw e;
+        }
+      `,
+      callTool: () =>
+        Promise.reject(
+          new McpSandboxToolError('Forbidden', 'MCP_SCOPE_FORBIDDEN', {
+            scope: 'READ_ONLY',
+          }),
+        ),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(tamperedDetailsOutcome.status).toBe('runtime_error');
+    expect(tamperedDetailsOutcome.lastToolError?.code).toBe(
+      'MCP_SCOPE_FORBIDDEN',
+    );
+    expect(tamperedDetailsOutcome.errorDetails).toEqual({ scope: 'READ_ONLY' });
+
     // 3. 5 consecutive timeouts with pending slow callTool cleanly dispose runtimes & recover
     for (let i = 0; i < 5; i += 1) {
       const slowOutcome = await executeQuickJsCode({
