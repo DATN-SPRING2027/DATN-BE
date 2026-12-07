@@ -475,4 +475,41 @@ export class HandoverIamScopeService {
         };
       });
   }
+
+  async resolveUserDisplayNames(
+    userIds: readonly string[],
+  ): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    if (!this.connection?.db) return out;
+    const uniqueHex = [
+      ...new Set(
+        userIds
+          .map((id) => (typeof id === 'string' ? id.trim().toLowerCase() : ''))
+          .filter((id) => OBJECT_ID_RE.test(id)),
+      ),
+    ];
+    if (uniqueHex.length === 0) return out;
+    try {
+      const rows = await this.connection.db
+        .collection('users')
+        .find(
+          { _id: { $in: uniqueHex.map((id) => new Types.ObjectId(id)) } },
+          { projection: { _id: 1, fullName: 1, name: 1 } },
+        )
+        .toArray();
+      for (const row of rows) {
+        if (!(row._id instanceof Types.ObjectId)) continue;
+        const label =
+          (typeof row.fullName === 'string' && row.fullName.trim()) ||
+          (typeof row.name === 'string' && row.name.trim()) ||
+          '';
+        if (label) {
+          out.set(row._id.toHexString().toLowerCase(), label);
+        }
+      }
+    } catch {
+      // Display names are optional enrichment for AI context; fail safely.
+    }
+    return out;
+  }
 }

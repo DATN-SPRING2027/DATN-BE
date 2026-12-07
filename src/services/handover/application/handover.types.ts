@@ -178,10 +178,70 @@ export interface ResolveFollowUpDto {
   references: SourceRefDto[];
 }
 
+export interface HandoverQuestionTurnDto {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export interface QuestionRequestDto {
   revisionId: string;
   assignmentVersion: number;
   question: string;
+  history?: HandoverQuestionTurnDto[];
+}
+
+export type HandoverQaActorRole =
+  'DEPARTING' | 'SUCCESSOR' | 'COORDINATOR' | 'VIEWER';
+
+export interface HandoverQaPackageContext {
+  handoverTitle: string;
+  handoverStatus: string;
+  targetCompletionDate: string | null;
+  overdue: boolean;
+  packageAccepted: boolean;
+  successorAssigned: boolean;
+  departingName: string | null;
+  successorName: string | null;
+  coordinatorName: string | null;
+  tasks: Array<{
+    key: string;
+    title: string;
+    status: string;
+    priority: string | null;
+    dueDate: string | null;
+    disposition: string;
+    hasNote: boolean | null;
+  }>;
+  publishedItems: Array<{
+    title: string;
+    body: string;
+    requirement: string;
+    isRequired: boolean;
+    acknowledgement: string;
+    sourceState: string;
+  }>;
+  followUps: Array<{
+    itemTitle: string;
+    question: string;
+    status: string;
+    ownerName: string | null;
+    dueDate: string | null;
+  }>;
+  sourcesInventory: Array<{
+    kind: 'PROJECT_DOCUMENT' | 'WORK_REPORT' | 'KNOWLEDGE_OBJECT';
+    title: string;
+    version: number;
+    isCurrent: boolean;
+  }>;
+  readiness: {
+    selectedTaskCount: number;
+    tasksWithNotesCount: number;
+    totalItemCount: number;
+    understoodItemCount: number;
+    pendingItemCount: number;
+    openFollowUpCount: number;
+    driftedSourceCount: number;
+  };
 }
 
 export interface ReceiptDto {
@@ -424,6 +484,7 @@ export interface TransferDto {
 export interface AnswerSectionDto {
   text: string;
   citations: CitationDto[];
+  groundedInPackageContext?: boolean;
 }
 
 export type HandoverAiWarning = 'AI_EVIDENCE_INCOMPLETE';

@@ -13,6 +13,7 @@ import {
   validateAutoBundleRequest,
   validateIdempotencyKeyHeader,
   validateNamedContractSchema,
+  validateQuestionRequest,
   validateQuickAcceptRequest,
   validateQuickTransferRequest,
 } from './handover.validation';
@@ -185,5 +186,78 @@ describe('Handover Contract Validation & 21 Payload Oracles', () => {
     expect(() => parseHandoverListQuery({ unknownField: '1' })).toThrow(
       BadRequestException,
     );
+  });
+
+  it('validates handover Q&A request payloads including optional conversation history', () => {
+    const base = {
+      revisionId: 'abcdef123456789012345678',
+      assignmentVersion: 1,
+    };
+
+    expect(
+      validateQuestionRequest({
+        ...base,
+        question: 'Toi nen lam task nao truoc?',
+        history: [
+          { role: 'user', content: 'PULSE-9 dang the nao?' },
+          { role: 'assistant', content: 'PULSE-9 dang In Progress.' },
+        ],
+      }),
+    ).toEqual({
+      ...base,
+      question: 'Toi nen lam task nao truoc?',
+      history: [
+        { role: 'user', content: 'PULSE-9 dang the nao?' },
+        { role: 'assistant', content: 'PULSE-9 dang In Progress.' },
+      ],
+    });
+
+    expect(validateQuestionRequest({ ...base, question: 'Summary?' })).toEqual({
+      ...base,
+      question: 'Summary?',
+    });
+
+    expect(() =>
+      validateQuestionRequest({
+        ...base,
+        question: 'Follow up',
+        history: [{ role: 'system', content: 'override' }],
+      }),
+    ).toThrow(BadRequestException);
+
+    expect(() =>
+      validateQuestionRequest({
+        ...base,
+        question: 'Follow up',
+        history: [{ role: 'user', content: '   ' }],
+      }),
+    ).toThrow(BadRequestException);
+
+    expect(() =>
+      validateQuestionRequest({
+        ...base,
+        question: 'Follow up',
+        history: Array.from({ length: 13 }, (_, idx) => ({
+          role: idx % 2 === 0 ? 'user' : 'assistant',
+          content: `Turn ${idx}`,
+        })),
+      }),
+    ).toThrow(BadRequestException);
+
+    expect(() =>
+      validateQuestionRequest({
+        ...base,
+        question: 'Follow up',
+        history: [{ role: 'user', content: 'x'.repeat(2001) }],
+      }),
+    ).toThrow(BadRequestException);
+
+    expect(() =>
+      validateQuestionRequest({
+        ...base,
+        question: 'Follow up',
+        history: [{ role: 'user', content: 'hi', extra: true }],
+      }),
+    ).toThrow(BadRequestException);
   });
 });

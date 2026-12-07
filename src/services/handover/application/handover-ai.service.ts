@@ -44,6 +44,8 @@ import type {
   HandoverAnswerDto,
   HandoverAiCoverageDto,
   HandoverAiWarning,
+  HandoverQaActorRole,
+  HandoverQaPackageContext,
   JobDto,
   QuestionRequestDto,
   RetryJobDto,
@@ -96,6 +98,7 @@ interface SagHandoverAssistResponse {
   sections?: Array<{
     text: string;
     citations: SagCitationPayload[];
+    groundedInPackageContext?: boolean;
   }>;
   usage?: {
     inputTokens?: number;
@@ -1358,6 +1361,8 @@ export class HandoverAiService implements OnModuleInit, OnModuleDestroy {
     actor: HandoverProjectActorContext;
     handover: StoredHandoverDoc;
     dto: QuestionRequestDto;
+    actorRole?: HandoverQaActorRole;
+    packageContext?: HandoverQaPackageContext;
   }): Promise<HandoverAnswerDto> {
     if (!this.aiEngine) {
       throw new ServiceUnavailableException({
@@ -1465,7 +1470,7 @@ export class HandoverAiService implements OnModuleInit, OnModuleDestroy {
       ];
     });
 
-    if (permittedSources.length === 0) {
+    if (permittedSources.length === 0 && !input.packageContext) {
       return {
         revisionId: revision._id.toHexString(),
         answerStatus: 'INSUFFICIENT_EVIDENCE',
@@ -1490,6 +1495,13 @@ export class HandoverAiService implements OnModuleInit, OnModuleDestroy {
           query: input.dto.question,
           maxItems: 10,
           sources: permittedSources,
+          ...(input.actorRole ? { actorRole: input.actorRole } : {}),
+          ...(input.dto.history && input.dto.history.length > 0
+            ? { conversationHistory: input.dto.history }
+            : {}),
+          ...(input.packageContext
+            ? { packageContext: input.packageContext }
+            : {}),
         },
       });
       sagBody = sagRes.body;
@@ -1610,8 +1622,9 @@ export class HandoverAiService implements OnModuleInit, OnModuleDestroy {
       : undefined;
 
     const verifiedSections = (sagBody.sections ?? []).flatMap((sec) => {
+      const rawCitations = sec.citations ?? [];
       const validCitations: CitationDto[] = [];
-      for (const cit of sec.citations ?? []) {
+      for (const cit of rawCitations) {
         const key = `${cit.source.kind}:${cit.source.id.toLowerCase()}:${cit.source.version}`;
         const postEv = postEvalMap.get(key);
         if (
@@ -1634,11 +1647,23 @@ export class HandoverAiService implements OnModuleInit, OnModuleDestroy {
           },
         });
       }
-      if (!sec.text?.trim() || validCitations.length === 0) {
+      const trimmedText = sec.text?.trim();
+      if (!trimmedText) {
+        return [];
+      }
+      const isPkgGrounded =
+        Boolean(input.packageContext) &&
+        sec.groundedInPackageContext === true &&
+        rawCitations.length === 0;
+      if (validCitations.length === 0 && !isPkgGrounded) {
         return [];
       }
       return [
-        { text: sec.text.trim().slice(0, 10000), citations: validCitations },
+        {
+          text: trimmedText.slice(0, 10000),
+          citations: validCitations,
+          ...(isPkgGrounded ? { groundedInPackageContext: true } : {}),
+        },
       ];
     });
 
