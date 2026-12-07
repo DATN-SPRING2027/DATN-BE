@@ -1007,13 +1007,49 @@ export function validateResolveFollowUp(value: unknown): ResolveFollowUpDto {
 export function validateQuestionRequest(value: unknown): QuestionRequestDto {
   const obj = assertObject(
     value,
-    ['revisionId', 'assignmentVersion', 'question'],
+    ['revisionId', 'assignmentVersion', 'question', 'history'],
     'QuestionRequest',
   );
+  let history: QuestionRequestDto['history'];
+  if (obj.history !== undefined) {
+    if (!Array.isArray(obj.history) || obj.history.length > 12) {
+      badRequest(
+        'history must be an array of at most 12 conversation turns.',
+        'history',
+      );
+    }
+    history = obj.history.map((entry, idx) => {
+      const turn = assertObject(entry, ['role', 'content'], `history[${idx}]`);
+      if (turn.role !== 'user' && turn.role !== 'assistant') {
+        badRequest(
+          `history[${idx}].role must be 'user' or 'assistant'.`,
+          `history[${idx}].role`,
+        );
+      }
+      const rawContent = assertString(
+        turn.content,
+        `history[${idx}].content`,
+        1,
+        2000,
+      );
+      const trimmedContent = rawContent.trim();
+      if (!trimmedContent) {
+        badRequest(
+          `history[${idx}].content must not be blank.`,
+          `history[${idx}].content`,
+        );
+      }
+      return {
+        role: turn.role,
+        content: trimmedContent,
+      };
+    });
+  }
   return {
     revisionId: assertHexId(obj.revisionId, 'revisionId'),
     assignmentVersion: assertInt(obj.assignmentVersion, 'assignmentVersion', 1),
     question: assertString(obj.question, 'question', 1, 4000),
+    ...(history && history.length > 0 ? { history } : {}),
   };
 }
 
