@@ -66,7 +66,10 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [McpController],
       providers: [
-        { provide: McpService, useValue: { handlePayload } },
+        {
+          provide: McpService,
+          useValue: { handlePayload, isLegacyModeEnabled: () => false },
+        },
         {
           provide: AuthenticationApplicationService,
           useValue: { getCurrentIdentity },
@@ -106,6 +109,7 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
       protocolVersion: '2025-03-26',
       endpoint: '/api/v1/mcp',
       status: 'ok',
+      mode: 'codemode',
     });
 
     await request(server)
@@ -251,6 +255,59 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
       .set('MCP-Protocol-Version', '2025-11-25')
       .send({ jsonrpc: '2.0', id: 1, method: 'ping' })
       .expect(200);
+
+    // Query parameter ?mode=legacy forwards options.mode = 'legacy'; unsupported ?mode= returns 400
+    await request(server)
+      .post('/api/v1/mcp?mode=legacy')
+      .set('Authorization', 'Bearer ctm_mcp_valid')
+      .send({ jsonrpc: '2.0', id: 2, method: 'ping' })
+      .expect(200);
+    expect(handlePayload).toHaveBeenLastCalledWith(
+      expect.anything(),
+      { jsonrpc: '2.0', id: 2, method: 'ping' },
+      undefined,
+      { mode: 'legacy' },
+    );
+
+    const badMode = await request(server)
+      .post('/api/v1/mcp?mode=invalid_mode')
+      .set('Authorization', 'Bearer ctm_mcp_valid')
+      .send({ jsonrpc: '2.0', id: 3, method: 'ping' })
+      .expect(400);
+    expect(badMode.body).toMatchObject({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600 },
+    });
+
+    // Duplicate/conflicting ?mode= (including case variants) and Express qs object ?mode[foo]=bar reject with 400 on GET and POST
+    for (const badQuery of [
+      '?mode=codemode&mode=legacy',
+      '?mode=codemode&MODE=legacy',
+      '?mode[foo]=bar',
+      '?MODE[foo]=bar',
+      '?mode=legacy',
+      '?MODE=legacy',
+      '?Mode=invalid_mode',
+    ]) {
+      await request(server)
+        .get(`/api/v1/mcp${badQuery}`)
+        .set('Authorization', 'Bearer ctm_mcp_valid')
+        .expect(400);
+    }
+    for (const badPostQuery of [
+      '?mode=codemode&mode=legacy',
+      '?mode=codemode&MODE=legacy',
+      '?mode[foo]=bar',
+      '?MODE[foo]=bar',
+      '?MODE=invalid_mode',
+    ]) {
+      await request(server)
+        .post(`/api/v1/mcp${badPostQuery}`)
+        .set('Authorization', 'Bearer ctm_mcp_valid')
+        .send({ jsonrpc: '2.0', id: 4, method: 'ping' })
+        .expect(400);
+    }
 
     // 6. CORS preflight allows X-Request-Id
     const preflight = await request(server)

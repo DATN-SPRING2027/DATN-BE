@@ -593,8 +593,9 @@ describe('McpService & McpToolsService (Packet C)', () => {
     expect(JSON.stringify(promptRes)).toContain(PROJECT_ID);
   });
 
-  it('filters tools/list by scope tier and rejects unauthorized scope or project on tools/call with MCP_SCOPE_FORBIDDEN', async () => {
-    const { mcpService, taskWorkspaceService, chatService } = createHarness();
+  it('exposes CodeMode meta-tools on tools/list, filters search_tools by scope tier, and enforces MCP_SCOPE_FORBIDDEN inside execute_code', async () => {
+    const { mcpService, toolsService, taskWorkspaceService, chatService } =
+      createHarness();
 
     const readOnlyCtx = {
       actor: {
@@ -614,9 +615,25 @@ describe('McpService & McpToolsService (Packet C)', () => {
       method: 'tools/list',
     });
     if (listRes.kind !== 'response') throw new Error('Expected response');
-    const listedNames = (
+    const metaNames = (
       (listRes.body as { result: { tools: Array<{ name: string }> } }).result
         .tools ?? []
+    ).map((t) => t.name);
+    expect(metaNames).toEqual(['search_tools', 'execute_code']);
+
+    const searchRo = await mcpService.handlePayload(readOnlyCtx, {
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'search_tools', arguments: { query: '' } },
+    });
+    if (searchRo.kind !== 'response') throw new Error('Expected response');
+    const listedNames = (
+      (
+        searchRo.body as {
+          result: { structuredContent: { tools: Array<{ name: string }> } };
+        }
+      ).result.structuredContent.tools ?? []
     ).map((t) => t.name);
 
     expect(listedNames).toContain('continuum_get_context');
@@ -625,8 +642,8 @@ describe('McpService & McpToolsService (Packet C)', () => {
     expect(listedNames).not.toContain('continuum_create_task');
     expect(listedNames).not.toContain('continuum_create_and_bundle_handover');
 
-    // Organization-wide READ_ONLY key DOES see continuum_chat in tools/list
-    const orgWideReadOnlyList = await mcpService.handlePayload(
+    // Organization-wide READ_ONLY key DOES see continuum_chat in search_tools
+    const orgWideReadOnlySearch = await mcpService.handlePayload(
       {
         actor: {
           ...orgWideFullActor,
@@ -638,27 +655,50 @@ describe('McpService & McpToolsService (Packet C)', () => {
         },
         authorizationHeader: 'Bearer ctm_mcp_ro_org',
       },
-      { jsonrpc: '2.0', id: 11, method: 'tools/list' },
+      {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'search_tools', arguments: { query: '' } },
+      },
     );
-    if (orgWideReadOnlyList.kind !== 'response')
+    if (orgWideReadOnlySearch.kind !== 'response')
       throw new Error('Expected response');
     const orgWideListedNames = (
       (
-        orgWideReadOnlyList.body as {
-          result: { tools: Array<{ name: string }> };
+        orgWideReadOnlySearch.body as {
+          result: { structuredContent: { tools: Array<{ name: string }> } };
         }
-      ).result.tools ?? []
+      ).result.structuredContent.tools ?? []
     ).map((t) => t.name);
     expect(orgWideListedNames).toContain('continuum_chat');
 
-    // Calling READ_WRITE tool with READ_ONLY key -> isError: true + MCP_SCOPE_FORBIDDEN
+    // Direct call to non-meta tool on default CodeMode server fails closed with -32602
+    const directLegacyDenied = await mcpService.handlePayload(readOnlyCtx, {
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: {
+        name: 'continuum_create_task',
+        arguments: { projectId: PROJECT_ID, title: 'Direct call disallowed' },
+      },
+    });
+    if (directLegacyDenied.kind !== 'response')
+      throw new Error('Expected response');
+    expect(directLegacyDenied.body).toMatchObject({
+      error: { code: -32602 },
+    });
+
+    // Calling READ_WRITE tool via execute_code with READ_ONLY key -> isError: true + MCP_SCOPE_FORBIDDEN
     const deniedWrite = await mcpService.handlePayload(readOnlyCtx, {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
       params: {
-        name: 'continuum_create_task',
-        arguments: { projectId: PROJECT_ID, title: 'Unauthorized' },
+        name: 'execute_code',
+        arguments: {
+          code: `return await callTool('continuum_create_task', { projectId: '${PROJECT_ID}', title: 'Unauthorized' });`,
+        },
       },
     });
     if (deniedWrite.kind !== 'response') throw new Error('Expected response');
@@ -670,7 +710,7 @@ describe('McpService & McpToolsService (Packet C)', () => {
     });
     expect(taskWorkspaceService.createProjectTask).not.toHaveBeenCalled();
 
-    // Calling continuum_chat SEND_MESSAGE with READ_WRITE key -> requires FULL_OPERATIONS -> MCP_SCOPE_FORBIDDEN
+    // Calling continuum_chat SEND_MESSAGE via execute_code with READ_WRITE key -> requires FULL_OPERATIONS -> MCP_SCOPE_FORBIDDEN
     const readWriteCtx = {
       actor: {
         ...fullActor,
@@ -687,11 +727,9 @@ describe('McpService & McpToolsService (Packet C)', () => {
       id: 3,
       method: 'tools/call',
       params: {
-        name: 'continuum_chat',
+        name: 'execute_code',
         arguments: {
-          action: 'SEND_MESSAGE',
-          conversationId: CONV_ID,
-          content: 'Attempted send',
+          code: `return await callTool('continuum_chat', { action: 'SEND_MESSAGE', conversationId: '${CONV_ID}', content: 'Attempted send' });`,
         },
       },
     });
@@ -705,14 +743,16 @@ describe('McpService & McpToolsService (Packet C)', () => {
     });
     expect(chatService.sendMessage).not.toHaveBeenCalled();
 
-    // Calling project outside allowedProjectIds -> MCP_SCOPE_FORBIDDEN
+    // Calling project outside allowedProjectIds via execute_code -> MCP_SCOPE_FORBIDDEN
     const deniedProject = await mcpService.handlePayload(readOnlyCtx, {
       jsonrpc: '2.0',
       id: 4,
       method: 'tools/call',
       params: {
-        name: 'continuum_list_tasks',
-        arguments: { projectId: FORBIDDEN_PROJECT_ID },
+        name: 'execute_code',
+        arguments: {
+          code: `return await callTool('continuum_list_tasks', { projectId: '${FORBIDDEN_PROJECT_ID}' });`,
+        },
       },
     });
     if (deniedProject.kind !== 'response') throw new Error('Expected response');
@@ -721,6 +761,51 @@ describe('McpService & McpToolsService (Packet C)', () => {
         isError: true,
         structuredContent: { code: 'MCP_SCOPE_FORBIDDEN' },
       },
+    });
+
+    // Legacy mode is gated behind MCP_LEGACY_MODE_ENABLED
+    const blockedLegacy = await mcpService.handlePayload(
+      readOnlyCtx,
+      { jsonrpc: '2.0', id: 5, method: 'tools/list' },
+      undefined,
+      { mode: 'legacy' },
+    );
+    if (blockedLegacy.kind !== 'response') throw new Error('Expected response');
+    expect(blockedLegacy.body).toMatchObject({
+      error: { code: -32600 },
+    });
+
+    const optInLegacyService = new McpService(toolsService, undefined, {
+      get: (key: string) =>
+        key === 'MCP_LEGACY_MODE_ENABLED' ? true : undefined,
+    } as never);
+    const allowedLegacy = await optInLegacyService.handlePayload(
+      readOnlyCtx,
+      { jsonrpc: '2.0', id: 6, method: 'tools/list' },
+      undefined,
+      { mode: 'legacy' },
+    );
+    if (allowedLegacy.kind !== 'response') throw new Error('Expected response');
+    const legacyToolNames = (
+      (allowedLegacy.body as { result: { tools: Array<{ name: string }> } })
+        .result.tools ?? []
+    ).map((t) => t.name);
+    expect(legacyToolNames).toContain('continuum_list_projects');
+
+    // Batch execute_code count > 5 is rejected fail-closed (including whitespace-padded method or tool name)
+    const oversizeExecuteBatch = Array.from({ length: 6 }, (_, i) => ({
+      jsonrpc: '2.0',
+      id: 100 + i,
+      method: ' tools/call ',
+      params: { name: ' execute_code ', arguments: { code: 'return 1;' } },
+    }));
+    const batchDenied = await mcpService.handlePayload(
+      readOnlyCtx,
+      oversizeExecuteBatch,
+    );
+    if (batchDenied.kind !== 'response') throw new Error('Expected response');
+    expect(batchDenied.body).toMatchObject({
+      error: { code: -32600 },
     });
   });
 

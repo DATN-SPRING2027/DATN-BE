@@ -8,8 +8,9 @@ Continuum exposes a stateless **Streamable HTTP JSON-RPC 2.0 Model Context Proto
 
 | Layer | Module / File | Responsibility |
 | :--- | :--- | :--- |
-| **MCP Protocol Server** | `src/mcp/mcp.controller.ts`, `src/mcp/mcp.service.ts` | Handles `GET` discovery (or `405` on passive `text/event-stream` probe), `POST` JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, `202` notifications), and `DELETE` on `/api/v1/mcp` & `/internal/mcp`. |
-| **Catalog & Runtime Validation** | `src/mcp/mcp-tools.catalog.ts`, `src/mcp/mcp-schema-validator.ts` | Canonical registry of **36 tools**, **2 resources**, and **4 prompts** with strict JSON Schema validation (`additionalProperties: false`, bounded depth `<= 32` + `WeakSet` cycle guard). |
+| **MCP Protocol Server** | `src/mcp/mcp.controller.ts`, `src/mcp/mcp.service.ts` | Handles `GET` discovery (`mode: "codemode"`, or `405` on passive `text/event-stream` probe), `POST` JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, `202` notifications), and `DELETE` on `/api/v1/mcp` & `/internal/mcp`. |
+| **CodeMode Runtime & Sandbox** | `src/mcp/mcp-codemode.service.ts`, `src/mcp/mcp-codemode.sandbox.ts`, `src/mcp/mcp-redaction.ts` | Defaults MCP external interface to Cloudflare CodeMode (`search_tools` + `execute_code`) powered by per-request isolated `quickjs-emscripten` WASM runtimes, per-actor/global concurrency caps, strict tool-call limits, prototype sanitization, and linear-time secret redaction. |
+| **Catalog & Runtime Validation** | `src/mcp/mcp-tools.catalog.ts`, `src/mcp/mcp-schema-validator.ts` | Canonical registry of **36 underlying tools** (invocable inside `execute_code` via `await callTool(name, args)`), **2 resources**, and **4 prompts** with strict JSON Schema validation (`additionalProperties: false`, bounded depth `<= 32` + `WeakSet` cycle guard). |
 | **Tool Dispatcher & Guardrails** | `src/mcp/mcp-tools.service.ts` | Executes all 6 subsystems, auto-resolves optimistic concurrency `If-Match` ETags, enforces `READ_ONLY` / `READ_WRITE` / `FULL_OPERATIONS` scope checks (including dynamic escalation for `continuum_ask_knowledge` `persistThread: true`, `continuum_save_work_report_draft` `submit: true`, `continuum_chat` `SEND_MESSAGE`, `continuum_notifications` `MARK_READ`/`MARK_ALL_READ`), and checks `allowedProjectIds`. |
 | **Personal MCP API Key Vault** | `src/services/iam/controllers/mcp-api-keys.controller.ts`, `src/services/iam/application/mcp-api-keys/mcp-api-keys.service.ts` | Generates `ctm_mcp_<43-char-base64url>` secrets (32-byte CSPRNG), stores only SHA-256 digest + 16-char `keyPrefix` in MongoDB `continuum_iam.mcp_api_keys`, supports list / mint / revoke with live RBAC intersection. |
 | **REST Mutation Boundary** | `src/common/http/mcp-key-rest-guard.middleware.ts` | Blocks `ctm_mcp_` tokens from mutating non-MCP REST endpoints (`POST`, `PUT`, `PATCH`, `DELETE` outside `/api/v1/mcp` and `/internal/mcp`) with `403 MCP_KEY_DIRECT_MUTATION_FORBIDDEN`. |
@@ -18,7 +19,11 @@ Continuum exposes a stateless **Streamable HTTP JSON-RPC 2.0 Model Context Proto
 
 ### Capability Matrix Summary
 
-- **36 Tools:**
+- **Exposed CodeMode Meta-Tools (2):**
+  - `search_tools`: Zero-hardcode discovery over all actor-authorized Continuum tools (empty `query` lists the full authorized subset with complete JSON Schemas).
+  - `execute_code`: Executes async JavaScript in a fresh per-request `quickjs-emscripten` WASM runtime exposing `await callTool(name, args)` (and `call_tool`), `Promise.all(...)`, and bounded `console.log`.
+  - *(Legacy flat-tool `?mode=legacy` mode is disabled by default unless `MCP_LEGACY_MODE_ENABLED=true`.)*
+- **36 Underlying Tools (accessible via `await callTool(name, args)` inside `execute_code`):**
   - *IAM & Projects (7):* `continuum_get_context`, `continuum_list_projects`, `continuum_get_project`, `continuum_list_project_members`, `continuum_create_project`, `continuum_update_project`, `continuum_manage_project_members`
   - *Tasks & Sprints (8):* `continuum_list_tasks`, `continuum_get_task`, `continuum_get_project_task_summary`, `continuum_list_sprints`, `continuum_create_task`, `continuum_update_task`, `continuum_transition_task`, `continuum_add_task_comment`
   - *Work Notes, Documents & Reports (12):* `continuum_list_work_notes`, `continuum_get_work_note`, `continuum_create_work_note`, `continuum_review_work_note`, `continuum_list_documents`, `continuum_get_document`, `continuum_create_document`, `continuum_upload_document_file`, `continuum_review_document`, `continuum_list_work_reports`, `continuum_save_work_report_draft`, `continuum_review_work_report`
@@ -71,6 +76,10 @@ What works automatically on `http://localhost:3001` / `http://localhost:3000` re
 | `SAG_CHAT_STREAM_TIMEOUT_MS` | Budget for `GatewayMcpController` & SSE collection inside `askKnowledgeQuestion`. Keep `>= 120000`. | `120000` |
 | `JWT_SECRET` & `IAM_GATEWAY_SECRET` | Distinct 32+ char secrets for IAM auth and Gateway ↔ IAM internal verification. | `<32+ char secrets>` |
 | `MONGODB_AUTO_INDEX` | Keep `false` in production; run the manual `mcp_api_keys` index creation script below! | `false` |
+| `MCP_LEGACY_MODE_ENABLED` | Keep `false` in production to enforce CodeMode (`search_tools` + `execute_code`); set `true` only if an older client temporarily requires `?mode=legacy`. | `false` |
+| `MCP_CODEMODE_TIMEOUT_MS` | Per-invocation QuickJS-WASM execution deadline (`1000–60000` ms). | `15000` |
+| `MCP_CODEMODE_MEMORY_MB` | QuickJS WASM memory limit per execution (`4–128` MiB). | `16` |
+| `MCP_CODEMODE_MAX_TOOL_CALLS` | Max underlying `callTool` invocations per `execute_code` call (`1–200`). | `30` |
 
 ---
 
@@ -121,12 +130,18 @@ curl -i -X POST "https://api.yourdomain.com/api/v1/mcp" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
 
-# 2. Initialize & list all 36 tools with a personal key minted from /organization/integrations
+# 2. List CodeMode meta-tools (`search_tools` + `execute_code`) and query full authorized catalog
 curl -sS -X POST "https://api.yourdomain.com/api/v1/mcp" \
   -H "Authorization: Bearer ctm_mcp_YOUR_KEY" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | jq '.result.tools | length'
-# Expect: 36
+# Expect: 2
+
+curl -sS -X POST "https://api.yourdomain.com/api/v1/mcp" \
+  -H "Authorization: Bearer ctm_mcp_YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":""}}}' | jq '.result.structuredContent.tools | length'
+# Expect: 36 (for FULL_OPERATIONS org-wide key)
 
 # 3. Verify REST mutation boundary blocks ctm_mcp_ outside /api/v1/mcp (HTTP 403 MCP_KEY_DIRECT_MUTATION_FORBIDDEN)
 curl -i -X POST "https://api.yourdomain.com/api/v1/iam/mcp-api-keys" \
@@ -135,9 +150,9 @@ curl -i -X POST "https://api.yourdomain.com/api/v1/iam/mcp-api-keys" \
   -d '{"name":"escape-attempt","scope":"READ_ONLY"}'
 # Expect: 403 MCP_KEY_DIRECT_MUTATION_FORBIDDEN
 
-# 4. Verify live SAG search & chat reachability (replace <PROJECT_ID>)
+# 4. Verify live SAG search via CodeMode execute_code (replace <PROJECT_ID>)
 curl -sS -X POST "https://api.yourdomain.com/api/v1/mcp" \
   -H "Authorization: Bearer ctm_mcp_YOUR_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"continuum_search_knowledge","arguments":{"projectId":"<PROJECT_ID>","query":"architecture"}}}'
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":"return await callTool(\"continuum_search_knowledge\", { projectId: \"<PROJECT_ID>\", query: \"architecture\" });"}}}'
 ```

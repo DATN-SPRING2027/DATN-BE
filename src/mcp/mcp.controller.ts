@@ -43,6 +43,66 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+function parseMcpModeQuery(
+  request: Request,
+): { ok: true; mode?: 'codemode' | 'legacy' } | { ok: false } {
+  const queryObj = isPlainRecord(request.query) ? request.query : undefined;
+  let queryModeValue: unknown;
+  if (queryObj) {
+    let queryModeCount = 0;
+    for (const [key, value] of Object.entries(queryObj)) {
+      const lowerKey = key.toLowerCase();
+      if (lowerKey.startsWith('mode[')) {
+        return { ok: false };
+      }
+      if (lowerKey === 'mode') {
+        queryModeCount += 1;
+        if (queryModeCount > 1) {
+          return { ok: false };
+        }
+        queryModeValue = value;
+      }
+    }
+  }
+
+  let urlModeValue: string | undefined;
+  const rawUrl = request.originalUrl || request.url || '';
+  const queryIdx = rawUrl.indexOf('?');
+  if (queryIdx !== -1) {
+    const searchParams = new URLSearchParams(rawUrl.slice(queryIdx + 1));
+    const urlModes: string[] = [];
+    for (const [key, value] of searchParams.entries()) {
+      const lowerKey = key.toLowerCase();
+      if (lowerKey.startsWith('mode[')) {
+        return { ok: false };
+      }
+      if (lowerKey === 'mode') {
+        urlModes.push(value);
+      }
+    }
+    if (urlModes.length > 1) {
+      return { ok: false };
+    }
+    urlModeValue = urlModes[0];
+  }
+
+  const rawMode = queryModeValue !== undefined ? queryModeValue : urlModeValue;
+  if (rawMode === undefined) {
+    return { ok: true, mode: undefined };
+  }
+  if (typeof rawMode !== 'string') {
+    return { ok: false };
+  }
+  const normalized = rawMode.trim().toLowerCase();
+  if (normalized === '') {
+    return { ok: true, mode: undefined };
+  }
+  if (normalized === 'codemode' || normalized === 'legacy') {
+    return { ok: true, mode: normalized };
+  }
+  return { ok: false };
+}
+
 function assertCsrfIfCookieAuthenticated(
   authorization: string | undefined,
   cookie: string | undefined,
@@ -107,6 +167,35 @@ export class McpController {
       return;
     }
 
+    const parsedQuery = parseMcpModeQuery(request);
+    if (!parsedQuery.ok) {
+      response.status(HttpStatus.BAD_REQUEST).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          message:
+            "Unsupported or conflicting MCP mode query parameter. Use 'codemode' or 'legacy'.",
+        },
+      });
+      return;
+    }
+    if (
+      parsedQuery.mode === 'legacy' &&
+      !this.mcpService.isLegacyModeEnabled()
+    ) {
+      response.status(HttpStatus.BAD_REQUEST).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          message:
+            "Legacy flat-tool MCP mode is disabled. Use CodeMode ('search_tools' + 'execute_code') or enable MCP_LEGACY_MODE_ENABLED=true.",
+        },
+      });
+      return;
+    }
+
     response.setHeader('MCP-Protocol-Version', MCP_CANONICAL_PROTOCOL_VERSION);
     response.status(HttpStatus.OK).json({
       name: MCP_SERVER_NAME,
@@ -114,6 +203,7 @@ export class McpController {
       protocolVersion: MCP_CANONICAL_PROTOCOL_VERSION,
       endpoint: MCP_ENDPOINT_PATH,
       status: 'ok',
+      mode: parsedQuery.mode ?? 'codemode',
     });
   }
 
@@ -156,18 +246,41 @@ export class McpController {
       return;
     }
 
+    const parsedQuery = parseMcpModeQuery(request);
+    if (!parsedQuery.ok) {
+      response.status(HttpStatus.BAD_REQUEST).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          message:
+            "Unsupported or conflicting MCP mode query parameter. Use 'codemode' or 'legacy'.",
+        },
+      });
+      return;
+    }
+
     const requestId = headerValue(request.headers['x-request-id']);
 
-    const outcome = await this.mcpService.handlePayload(
-      {
-        actor,
-        authorizationHeader: authorization,
-        cookieHeader: cookie,
-        requestId,
-      },
-      body,
-      protocolHeader?.trim(),
-    );
+    const ctx = {
+      actor,
+      authorizationHeader: authorization,
+      cookieHeader: cookie,
+      requestId,
+    };
+    const outcome =
+      parsedQuery.mode !== undefined
+        ? await this.mcpService.handlePayload(
+            ctx,
+            body,
+            protocolHeader?.trim(),
+            { mode: parsedQuery.mode },
+          )
+        : await this.mcpService.handlePayload(
+            ctx,
+            body,
+            protocolHeader?.trim(),
+          );
 
     if (outcome.kind === 'accepted') {
       response.status(HttpStatus.ACCEPTED).send();
