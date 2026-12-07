@@ -442,6 +442,21 @@ describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
     );
     expect(tamperedDetailsOutcome.errorDetails).toEqual({ scope: 'READ_ONLY' });
 
+    // 2f. Deep guest recursion hits QuickJS stack limit before V8 WASM stack unwind
+    const recOutcome = await executeQuickJsCode({
+      code: 'function rec() { return rec() + 1; } return rec();',
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(recOutcome.status).toBe('runtime_error');
+    expect((recOutcome.errorMessage ?? '').toLowerCase()).toContain('stack');
+
     // 3. 5 consecutive timeouts with pending slow callTool cleanly dispose runtimes & recover
     for (let i = 0; i < 5; i += 1) {
       const slowOutcome = await executeQuickJsCode({

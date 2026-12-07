@@ -57,7 +57,7 @@ export interface ExecuteQuickJsOptions {
   readonly limits: QuickJsSandboxLimits;
 }
 
-const DEFAULT_STACK_BYTES = 512 * 1024;
+const DEFAULT_STACK_BYTES = 128 * 1024;
 const MAX_PENDING_JOB_STEPS = 10_000;
 const DEFAULT_SINGLE_RESULT_BYTES = 16 * 1024;
 
