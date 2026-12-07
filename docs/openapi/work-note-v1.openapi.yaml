@@ -626,6 +626,125 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/WorkReport' }
         default: { $ref: '#/components/responses/Error' }
+  /capture/projects/{projectId}/work-reports/ai/period-pulse:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [WorkReports]
+      operationId: getWorkReportPeriodPulse
+      parameters:
+        - name: periodStart
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: language
+          in: query
+          required: false
+          schema: { type: string, enum: [vi, en] }
+      responses:
+        '200':
+          description: Period Pulse summary, semantic blocker clusters, and Leader Draft Seed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkReportPeriodPulse' }
+        default: { $ref: '#/components/responses/Error' }
+  /capture/projects/{projectId}/work-reports/ai/period-pulse/refresh:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/CsrfToken'
+    post:
+      tags: [WorkReports]
+      operationId: refreshWorkReportPeriodPulse
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                periodStart: { type: string, format: date-time }
+                language: { type: string, enum: [vi, en] }
+      responses:
+        '200':
+          description: Refreshed Period Pulse result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkReportPeriodPulse' }
+        default: { $ref: '#/components/responses/Error' }
+  /capture/projects/{projectId}/work-reports/{reportId}/ai/auto-draft:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/ReportId'
+      - $ref: '#/components/parameters/CsrfToken'
+    post:
+      tags: [WorkReports]
+      operationId: generateWorkReportAutoDraft
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                language: { type: string, enum: [vi, en] }
+      responses:
+        '200':
+          description: Evidence-grounded Markdown draft preview with real Task and Task Note citations.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkReportAutoDraft' }
+        default: { $ref: '#/components/responses/Error' }
+  /capture/projects/{projectId}/work-reports/{reportId}/ai/verification:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/ReportId'
+    get:
+      tags: [WorkReports]
+      operationId: getWorkReportVerification
+      responses:
+        '200':
+          description: Latest AI Drift & Contradiction Verification record for the report.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verification]
+                properties:
+                  verification:
+                    oneOf:
+                      - $ref: '#/components/schemas/WorkReportVerification'
+                      - { type: 'null' }
+        default: { $ref: '#/components/responses/Error' }
+  /capture/projects/{projectId}/work-reports/{reportId}/ai/verification/run:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/ReportId'
+      - $ref: '#/components/parameters/CsrfToken'
+    post:
+      tags: [WorkReports]
+      operationId: runWorkReportVerification
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                language: { type: string, enum: [vi, en] }
+      responses:
+        '200':
+          description: Freshly executed AI Drift & Contradiction Verification record.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verification]
+                properties:
+                  verification: { $ref: '#/components/schemas/WorkReportVerification' }
+        default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     sessionCookie:
@@ -1149,6 +1268,76 @@ components:
             reviewedBy: { type: [string, 'null'] }
             reviewComment: { type: [string, 'null'] }
             permissions: { $ref: '#/components/schemas/Permissions' }
+            aiVerification: { $ref: '#/components/schemas/WorkReportVerificationSummary' }
             reviewHistory:
               type: array
               items: { $ref: '#/components/schemas/ReviewEvent' }
+    WorkReportAutoDraft:
+      type: object
+      required: [reportId, projectId, periodStart, periodEnd, title, contentMarkdown, citations, evidenceSummary, mode, language, generatedAt]
+      properties:
+        reportId: { $ref: '#/components/schemas/ObjectId' }
+        projectId: { $ref: '#/components/schemas/ObjectId' }
+        periodStart: { type: string, format: date-time }
+        periodEnd: { type: string, format: date-time }
+        title: { type: string, maxLength: 300 }
+        contentMarkdown: { type: string, maxLength: 30000 }
+        mode: { type: string, enum: [LLM_HYBRID, SYMBOLIC_FALLBACK] }
+        language: { type: string, enum: [vi, en] }
+        generatedAt: { type: string, format: date-time }
+        citations: { type: array, items: { type: object } }
+        evidenceSummary: { type: object }
+    WorkReportVerificationSummary:
+      type: object
+      required: [reportVersion, status, overallVerdict, counts, verifiedTaskIds]
+      properties:
+        verificationId: { $ref: '#/components/schemas/ObjectId' }
+        reportVersion: { type: integer, minimum: 1 }
+        status: { type: string, enum: [PENDING, COMPLETED, BLOCKED_SENSITIVE_DATA, EVIDENCE_UNAVAILABLE, FAILED] }
+        overallVerdict: { type: string, enum: [PENDING, ALIGNED, NEEDS_ATTENTION, HIGH_DRIFT] }
+        mode: { type: string, enum: [LLM_HYBRID, SYMBOLIC_FALLBACK] }
+        counts:
+          type: object
+          required: [verified, statusConflict, hiddenBlocker, lowEvidence]
+          properties:
+            verified: { type: integer, minimum: 0 }
+            statusConflict: { type: integer, minimum: 0 }
+            hiddenBlocker: { type: integer, minimum: 0 }
+            lowEvidence: { type: integer, minimum: 0 }
+        verifiedTaskIds:
+          type: array
+          items: { $ref: '#/components/schemas/ObjectId' }
+        queuedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+        errorCode: { type: string }
+    WorkReportVerification:
+      allOf:
+        - $ref: '#/components/schemas/WorkReportVerificationSummary'
+        - type: object
+          required: [id, reportId, claims, hiddenBlockers, evidenceSummary, embeddingBackend]
+          properties:
+            id: { $ref: '#/components/schemas/ObjectId' }
+            reportId: { $ref: '#/components/schemas/ObjectId' }
+            claims: { type: array, items: { type: object } }
+            hiddenBlockers: { type: array, items: { type: object } }
+            evidenceSummary: { type: object }
+            embeddingBackend: { type: string, enum: [REMOTE_API, LOCAL_HASHED_NGRAM] }
+    WorkReportPeriodPulse:
+      type: object
+      required: [projectId, periodStart, periodEnd, mode, coverage, blockerClusters, driftHighlights, summaryMarkdown, leaderDraftSeed, generatedAt]
+      properties:
+        projectId: { $ref: '#/components/schemas/ObjectId' }
+        periodStart: { type: string, format: date-time }
+        periodEnd: { type: string, format: date-time }
+        mode: { type: string, enum: [LLM_HYBRID, SYMBOLIC_FALLBACK] }
+        coverage: { type: object }
+        blockerClusters: { type: array, items: { type: object } }
+        driftHighlights: { type: array, items: { type: object } }
+        summaryMarkdown: { type: string }
+        leaderDraftSeed:
+          type: object
+          required: [title, contentMarkdown]
+          properties:
+            title: { type: string }
+            contentMarkdown: { type: string }
+        generatedAt: { type: string, format: date-time }

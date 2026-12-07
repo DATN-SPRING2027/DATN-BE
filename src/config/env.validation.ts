@@ -97,6 +97,14 @@ export interface EnvironmentVariables {
   WORKNOTE_HISTORY_STALE_DAYS?: number;
   WORKNOTE_HISTORY_RELATED_ENABLED?: boolean;
   WORKNOTE_HISTORY_MAX_RELATED_NOTES?: number;
+  WORK_REPORT_AI_ENABLED?: boolean;
+  WORK_REPORT_AI_LLM_BASE_URL?: string;
+  WORK_REPORT_AI_LLM_API_KEY?: string;
+  WORK_REPORT_AI_LLM_MODEL?: string;
+  WORK_REPORT_AI_EMBEDDING_BASE_URL?: string;
+  WORK_REPORT_AI_EMBEDDING_API_KEY?: string;
+  WORK_REPORT_AI_EMBEDDING_MODEL?: string;
+  WORK_REPORT_AI_TIMEOUT_MS?: number;
   IAM_DEV_SYNTHETIC_INVITATION_READINESS?: boolean;
   CHAT_STORAGE_CLOUD_FALLBACK_ENABLED?: boolean;
   CHAT_DM_ASSISTANT_ENABLED: boolean;
@@ -469,6 +477,33 @@ const environmentSchema = Joi.object<EnvironmentVariables>({
   XKIRO_MODEL: Joi.string()
     .pattern(/^[\w.-]+\/[\w.:-]+$/)
     .allow('')
+    .optional(),
+  WORK_REPORT_AI_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  WORK_REPORT_AI_LLM_BASE_URL: Joi.string()
+    .trim()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .optional(),
+  WORK_REPORT_AI_LLM_API_KEY: Joi.string().trim().allow('').optional(),
+  WORK_REPORT_AI_LLM_MODEL: Joi.string().trim().max(120).allow('').optional(),
+  WORK_REPORT_AI_EMBEDDING_BASE_URL: Joi.string()
+    .trim()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .optional(),
+  WORK_REPORT_AI_EMBEDDING_API_KEY: Joi.string().trim().allow('').optional(),
+  WORK_REPORT_AI_EMBEDDING_MODEL: Joi.string()
+    .trim()
+    .max(120)
+    .allow('')
+    .optional(),
+  WORK_REPORT_AI_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .max(90000)
     .optional(),
 }).unknown(true);
 

@@ -744,6 +744,59 @@ const captureSchemas: Record<string, Schema> = {
     },
     { collection: 'work_report_versions', timestamps: true, strict: true },
   ),
+  work_report_ai_verifications: new Schema(
+    {
+      organizationId: { type: Schema.Types.ObjectId, required: true },
+      projectId: { type: Schema.Types.ObjectId, required: true },
+      reportId: { type: Schema.Types.ObjectId, required: true },
+      memberUserId: { type: Schema.Types.ObjectId, required: true },
+      reportVersion: { type: Number, min: 1, required: true },
+      status: {
+        type: String,
+        enum: [
+          'PENDING',
+          'COMPLETED',
+          'BLOCKED_SENSITIVE_DATA',
+          'EVIDENCE_UNAVAILABLE',
+          'FAILED',
+        ],
+        required: true,
+      },
+      overallVerdict: {
+        type: String,
+        enum: ['PENDING', 'ALIGNED', 'NEEDS_ATTENTION', 'HIGH_DRIFT'],
+        required: true,
+      },
+      mode: {
+        type: String,
+        enum: ['LLM_HYBRID', 'SYMBOLIC_FALLBACK'],
+      },
+      counts: {
+        verified: { type: Number, min: 0, required: true },
+        statusConflict: { type: Number, min: 0, required: true },
+        hiddenBlocker: { type: Number, min: 0, required: true },
+        lowEvidence: { type: Number, min: 0, required: true },
+      },
+      claims: { type: [Schema.Types.Mixed], default: [] },
+      hiddenBlockers: { type: [Schema.Types.Mixed], default: [] },
+      verifiedTaskIds: { type: [String], default: [] },
+      evidenceSummary: { type: Schema.Types.Mixed, required: true },
+      embeddingBackend: {
+        type: String,
+        enum: ['REMOTE_API', 'LOCAL_HASHED_NGRAM'],
+        default: 'LOCAL_HASHED_NGRAM',
+      },
+      security: Schema.Types.Mixed,
+      queuedAt: Date,
+      completedAt: Date,
+      errorCode: String,
+    },
+    {
+      collection: 'work_report_ai_verifications',
+      timestamps: true,
+      strict: true,
+    },
+  ),
   project_document_editor_versions: new Schema(
     {
       organizationId: { type: Schema.Types.ObjectId, required: true },
