@@ -9,7 +9,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 ];
 
 const SENSITIVE_KEY_RE =
-  /^(?:authorization|cookie|set-cookie|x-csrf-token|x-sag-principal-assertion|api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|mcpKeySecret)$/i;
+  /^(?:authorization|cookie|cookies|set-cookie|x[-_]?csrf[-_]?token|x[-_]?sag[-_]?principal[-_]?assertion|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|api[_-]?keys?|secret[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|token|secret|secrets|password|passwords|passphrase|credential|credentials|client[_-]?secrets?|mcpKeySecret)$/i;
 
 /**
  * Redact common API keys, Bearer tokens, JWTs, and auth secrets using flat O(N) regexes.
@@ -78,12 +78,10 @@ export function sanitizeAndRedactValue(
   if (typeof value === 'string') {
     return redactSecrets(value);
   }
-  if (
-    value === null ||
-    value === undefined ||
-    typeof value === 'number' ||
-    typeof value === 'boolean'
-  ) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (value === null || value === undefined || typeof value === 'boolean') {
     return value;
   }
   if (Array.isArray(value)) {
@@ -105,12 +103,12 @@ export function sanitizeAndRedactValue(
           continue;
         }
         const safeKey = redactSecrets(k);
-        if (
-          SENSITIVE_KEY_RE.test(safeKey) &&
-          v !== null &&
-          v !== undefined &&
-          v !== ''
-        ) {
+        const isPlainChildObj =
+          typeof v === 'object' && v !== null && !Array.isArray(v);
+        const isSensitive =
+          SENSITIVE_KEY_RE.test(safeKey) ||
+          (safeKey.toLowerCase() === 'headers' && isPlainChildObj);
+        if (isSensitive && v !== null && v !== undefined && v !== '') {
           out[safeKey] = redactAllLeaves(v, depth + 1, seen);
         } else {
           out[safeKey] = sanitizeAndRedactValue(v, depth + 1, seen);

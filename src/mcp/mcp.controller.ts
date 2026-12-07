@@ -47,29 +47,46 @@ function parseMcpModeQuery(
   request: Request,
 ): { ok: true; mode?: 'codemode' | 'legacy' } | { ok: false } {
   const queryObj = isPlainRecord(request.query) ? request.query : undefined;
+  let queryModeValue: unknown;
   if (queryObj) {
-    for (const key of Object.keys(queryObj)) {
-      if (key.startsWith('mode[')) {
+    let queryModeCount = 0;
+    for (const [key, value] of Object.entries(queryObj)) {
+      const lowerKey = key.toLowerCase();
+      if (lowerKey.startsWith('mode[')) {
         return { ok: false };
+      }
+      if (lowerKey === 'mode') {
+        queryModeCount += 1;
+        if (queryModeCount > 1) {
+          return { ok: false };
+        }
+        queryModeValue = value;
       }
     }
   }
 
+  let urlModeValue: string | undefined;
   const rawUrl = request.originalUrl || request.url || '';
   const queryIdx = rawUrl.indexOf('?');
   if (queryIdx !== -1) {
     const searchParams = new URLSearchParams(rawUrl.slice(queryIdx + 1));
-    for (const key of searchParams.keys()) {
-      if (key.startsWith('mode[')) {
+    const urlModes: string[] = [];
+    for (const [key, value] of searchParams.entries()) {
+      const lowerKey = key.toLowerCase();
+      if (lowerKey.startsWith('mode[')) {
         return { ok: false };
       }
+      if (lowerKey === 'mode') {
+        urlModes.push(value);
+      }
     }
-    if (searchParams.getAll('mode').length > 1) {
+    if (urlModes.length > 1) {
       return { ok: false };
     }
+    urlModeValue = urlModes[0];
   }
 
-  const rawMode = queryObj?.mode;
+  const rawMode = queryModeValue !== undefined ? queryModeValue : urlModeValue;
   if (rawMode === undefined) {
     return { ok: true, mode: undefined };
   }

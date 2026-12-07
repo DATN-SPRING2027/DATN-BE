@@ -1,5 +1,8 @@
 import { redactSecrets, sanitizeAndRedactValue } from './mcp-redaction';
-import { executeQuickJsCode } from './mcp-codemode.sandbox';
+import {
+  executeQuickJsCode,
+  McpSandboxToolError,
+} from './mcp-codemode.sandbox';
 
 describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
   it('executes wrapped async code with callTool and call_tool alias cleanly', async () => {
@@ -208,11 +211,11 @@ describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
         executeQuickJsCode({
           code: `
             const d = await callTool('continuum_get_context', { tenant: ${idx} });
-            return { idx: ${idx}, secret: d.secret };
+            return { idx: ${idx}, marker: d.marker };
           `,
           callTool: async () => {
             await new Promise((r) => setTimeout(r, 5));
-            return { secret: `SECRET_${idx}_END` };
+            return { marker: `MARKER_${idx}_END` };
           },
           limits: {
             timeoutMs: 5000,
@@ -227,7 +230,7 @@ describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
 
     concurrent.forEach((res, idx) => {
       expect(res.status).toBe('ok');
-      expect(res.result).toEqual({ idx, secret: `SECRET_${idx}_END` });
+      expect(res.result).toEqual({ idx, marker: `MARKER_${idx}_END` });
     });
   });
 
@@ -247,11 +250,15 @@ describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
     expect(undefOutcome.status).toBe('ok');
     expect(undefOutcome.result).toEqual({ v: null });
 
-    // 2. Dict-key secrets and nested sensitive object values are redacted
+    // 2. Dict-key secrets, nested auth objects, headers/credentials, and NaN/Infinity are sanitized & redacted
     const secretOutcome = await executeQuickJsCode({
       code: `return {
         "Bearer secretHeaderVal99999": "v",
         "ctm_mcp_key_1234567890": "v2",
+        nanVal: NaN,
+        infVal: Infinity,
+        headers: { "x-api-key": "abc-key-leak", "x-other": "raw-header-secret" },
+        credentials: ["pw1-secret", { token: "tok-nested-secret" }],
         nested: { authorization: { token: "raw-unprefixed-secret" } }
       };`,
       callTool: () => Promise.resolve({}),
@@ -264,10 +271,113 @@ describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
       },
     });
     expect(secretOutcome.status).toBe('ok');
+    expect((secretOutcome.result as Record<string, unknown>).nanVal).toBeNull();
+    expect((secretOutcome.result as Record<string, unknown>).infVal).toBeNull();
     const secJson = JSON.stringify(secretOutcome.result);
     expect(secJson).not.toContain('secretHeaderVal99999');
     expect(secJson).not.toContain('ctm_mcp_key_1234567890');
     expect(secJson).not.toContain('raw-unprefixed-secret');
+    expect(secJson).not.toContain('abc-key-leak');
+    expect(secJson).not.toContain('raw-header-secret');
+    expect(secJson).not.toContain('pw1-secret');
+    expect(secJson).not.toContain('tok-nested-secret');
+
+    // 2b. Caught tool error never bleeds into forged error or subsequent microtask overflow; genuine rethrow preserves it
+    const caughtThenForged = await executeQuickJsCode({
+      code: `
+        try { await callTool("forbidden_tool", {}); } catch (_ignored) {}
+        const forged = new Error("user boom");
+        forged.name = "McpSandboxToolError";
+        forged.code = "MCP_SCOPE_FORBIDDEN";
+        throw forged;
+      `,
+      callTool: () =>
+        Promise.reject(
+          new McpSandboxToolError('Forbidden', 'MCP_SCOPE_FORBIDDEN', {
+            secretField: 'top-secret',
+          }),
+        ),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(caughtThenForged.status).toBe('runtime_error');
+    expect(caughtThenForged.lastToolError).toBeUndefined();
+    expect(caughtThenForged.errorDetails).toBeUndefined();
+
+    const genuineRethrow = await executeQuickJsCode({
+      code: 'try { await callTool("forbidden_tool", {}); } catch (e) { throw e; }',
+      callTool: () =>
+        Promise.reject(
+          new McpSandboxToolError('Forbidden', 'MCP_SCOPE_FORBIDDEN', {
+            scope: 'READ_ONLY',
+          }),
+        ),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(genuineRethrow.status).toBe('runtime_error');
+    expect(genuineRethrow.lastToolError?.code).toBe('MCP_SCOPE_FORBIDDEN');
+    expect(genuineRethrow.errorDetails).toEqual({ scope: 'READ_ONLY' });
+
+    // 2c. Microtask queue overflows (sync spin & post-callTool spin) fail cleanly without process crash or stale error bleed
+    const caughtThenSpin = await executeQuickJsCode({
+      code: `
+        try { await callTool("forbidden_tool", {}); } catch (_ignored) {}
+        function spin() { return Promise.resolve().then(spin); }
+        return spin();
+      `,
+      callTool: () =>
+        Promise.reject(
+          new McpSandboxToolError('Forbidden', 'MCP_SCOPE_FORBIDDEN', {
+            leak: true,
+          }),
+        ),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(caughtThenSpin.status).toBe('runtime_error');
+    expect((caughtThenSpin.errorMessage ?? '').toLowerCase()).toContain(
+      'microtask queue limit',
+    );
+    expect(caughtThenSpin.lastToolError).toBeUndefined();
+    expect(caughtThenSpin.errorDetails).toBeUndefined();
+
+    const loopSpinOutcome = await executeQuickJsCode({
+      code: `
+        await callTool("ok", {});
+        for (let i = 0; i < 25000; i += 1) {
+          await Promise.resolve();
+        }
+        return true;
+      `,
+      callTool: () => Promise.resolve({ ok: true }),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(loopSpinOutcome.status).toBe('runtime_error');
+    expect((loopSpinOutcome.errorMessage ?? '').toLowerCase()).toContain(
+      'microtask queue limit',
+    );
 
     // 3. 5 consecutive timeouts with pending slow callTool cleanly dispose runtimes & recover
     for (let i = 0; i < 5; i += 1) {

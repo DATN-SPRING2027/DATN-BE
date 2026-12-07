@@ -195,15 +195,62 @@ export async function executeQuickJsCode(
 
   const vm = rt.newContext();
   const activeDeferreds = new Set<QuickJSDeferredPromise>();
+  const trackedHandles = new Set<QuickJSHandle>();
+  const trackHandle = <T extends QuickJSHandle>(handle: T): T => {
+    trackedHandles.add(handle);
+    return handle;
+  };
+  const disposeHandle = (handle: QuickJSHandle | null | undefined): void => {
+    if (!handle) return;
+    trackedHandles.delete(handle);
+    try {
+      if (handle !== vm.undefined && handle.alive) {
+        handle.dispose();
+      }
+    } catch {
+      // Safe best-effort teardown
+    }
+  };
+
   const stdoutParts: string[] = [];
   let stdoutChars = 0;
   const toolsCalled: string[] = [];
   let callsUsed = 0;
   let activeHostCalls = 0;
   const slotWaiters: Array<() => void> = [];
-  let lastToolError:
-    { code?: string; message?: string; details?: unknown } | undefined;
+  const toolErrorRecords = new Map<
+    string,
+    { code?: string; message?: string; details?: unknown }
+  >();
+  let toolErrorSeq = 0;
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  let trackerSetFn: QuickJSHandle | null = null;
+  let trackerGetFn: QuickJSHandle | null = null;
+  let fatalAsyncError: unknown;
+  let notifyAsyncAbort: ((reason: unknown) => void) | null = null;
+  const asyncAbortPromise = new Promise<{ kind: 'abort'; error: unknown }>(
+    (resolve) => {
+      notifyAsyncAbort = (reason: unknown) => {
+        if (fatalAsyncError === undefined) {
+          fatalAsyncError = reason;
+        }
+        resolve({ kind: 'abort', error: reason });
+      };
+    },
+  );
+
+  const safeDrain = (): boolean => {
+    if (disposed || timedOut || fatalAsyncError !== undefined) {
+      return false;
+    }
+    try {
+      drainPendingJobs(rt, vm);
+      return true;
+    } catch (drainErr: unknown) {
+      notifyAsyncAbort?.(drainErr);
+      return false;
+    }
+  };
 
   const acquireHostCallSlot = async (): Promise<void> => {
     if (activeHostCalls < maxCallConcurrency) {
@@ -237,11 +284,28 @@ export async function executeQuickJsCode(
       message: msg,
     });
     if (err instanceof McpSandboxToolError) {
-      lastToolError = {
+      toolErrorSeq += 1;
+      const recordId = `ctm_err_${toolErrorSeq}`;
+      toolErrorRecords.set(recordId, {
         code: err.code,
         message: msg,
         details: sanitizeAndRedactValue(err.details),
-      };
+      });
+      if (trackerSetFn) {
+        const idHandle = vm.newString(recordId);
+        const tagRes = vm.callFunction(
+          trackerSetFn,
+          vm.undefined,
+          errHandle,
+          idHandle,
+        );
+        idHandle.dispose();
+        if (tagRes.error) {
+          tagRes.error.dispose();
+        } else {
+          tagRes.value.dispose();
+        }
+      }
       if (err.code) {
         const codeHandle = vm.newString(err.code);
         vm.setProp(errHandle, 'code', codeHandle);
@@ -283,13 +347,7 @@ export async function executeQuickJsCode(
           deferred.reject(errHandle);
           errHandle.dispose();
           void deferred.settled.then(() => {
-            if (!disposed && !timedOut) {
-              try {
-                drainPendingJobs(rt, vm);
-              } catch {
-                // Handled during promise resolution
-              }
-            }
+            safeDrain();
           });
           return deferred.handle;
         }
@@ -302,13 +360,7 @@ export async function executeQuickJsCode(
           deferred.reject(errHandle);
           errHandle.dispose();
           void deferred.settled.then(() => {
-            if (!disposed && !timedOut) {
-              try {
-                drainPendingJobs(rt, vm);
-              } catch {
-                // Handled during promise resolution
-              }
-            }
+            safeDrain();
           });
           return deferred.handle;
         }
@@ -319,42 +371,43 @@ export async function executeQuickJsCode(
         const safeArgs = sanitizeAndRedactValue(dumpedArgs ?? {});
 
         void (async () => {
-          await acquireHostCallSlot();
           try {
-            if (disposed || timedOut) return;
-            const rawResult = await options.callTool(cleanName, safeArgs);
-            if (disposed || timedOut) return;
+            await acquireHostCallSlot();
+            if (disposed || timedOut || fatalAsyncError !== undefined) return;
+            try {
+              const rawResult = await options.callTool(cleanName, safeArgs);
+              if (disposed || timedOut || fatalAsyncError !== undefined) return;
 
-            const safeResult = sanitizeAndRedactValue(rawResult);
-            const jsonText = safeJsonEncode(safeResult);
-            if (Buffer.byteLength(jsonText, 'utf8') > maxSingleResultBytes) {
-              rejectWithJsError(
-                deferred,
-                new Error(
-                  `Result from tool '${cleanName}' exceeded ${maxSingleResultBytes} bytes limit; query with narrower filters or pagination.`,
-                ),
-              );
-              return;
-            }
+              const safeResult = sanitizeAndRedactValue(rawResult);
+              const jsonText = safeJsonEncode(safeResult);
+              if (Buffer.byteLength(jsonText, 'utf8') > maxSingleResultBytes) {
+                rejectWithJsError(
+                  deferred,
+                  new Error(
+                    `Result from tool '${cleanName}' exceeded ${maxSingleResultBytes} bytes limit; query with narrower filters or pagination.`,
+                  ),
+                );
+                safeDrain();
+                return;
+              }
 
-            const parsed = vm.evalCode(`(${jsonText})`);
-            if (parsed.error) {
-              deferred.reject(parsed.error);
-              parsed.error.dispose();
-            } else {
-              deferred.resolve(parsed.value);
-              parsed.value.dispose();
+              const parsed = vm.evalCode(`(${jsonText})`);
+              if (parsed.error) {
+                deferred.reject(parsed.error);
+                parsed.error.dispose();
+              } else {
+                deferred.resolve(parsed.value);
+                parsed.value.dispose();
+              }
+              safeDrain();
+            } catch (err: unknown) {
+              rejectWithJsError(deferred, err);
+              safeDrain();
+            } finally {
+              releaseHostCallSlot();
             }
-            if (!disposed && !timedOut) {
-              drainPendingJobs(rt, vm);
-            }
-          } catch (err: unknown) {
-            rejectWithJsError(deferred, err);
-            if (!disposed && !timedOut) {
-              drainPendingJobs(rt, vm);
-            }
-          } finally {
-            releaseHostCallSlot();
+          } catch (fatalErr: unknown) {
+            notifyAsyncAbort?.(fatalErr);
           }
         })();
 
@@ -366,6 +419,17 @@ export async function executeQuickJsCode(
   };
 
   try {
+    const trackerRes = vm.evalCode(
+      '(() => { const m = new WeakMap(); return { set: (e, id) => { if (e && (typeof e === "object" || typeof e === "function")) m.set(e, id); }, get: (e) => (e && (typeof e === "object" || typeof e === "function")) ? (m.get(e) ?? null) : null }; })()',
+    );
+    if (trackerRes.error) {
+      trackerRes.error.dispose();
+    } else {
+      trackerSetFn = trackHandle(vm.getProp(trackerRes.value, 'set'));
+      trackerGetFn = trackHandle(vm.getProp(trackerRes.value, 'get'));
+      trackerRes.value.dispose();
+    }
+
     injectConsole(
       vm,
       stdoutParts,
@@ -407,17 +471,53 @@ export async function executeQuickJsCode(
           : errMsg,
         elapsedMs: Date.now() - startedAt,
         toolsCalled,
-        lastToolError,
       };
     }
 
-    const promiseHandle = evalOutcome.value;
-    let raceOutcome:
-      | { kind: 'timeout' }
-      | {
-          kind: 'settled';
-          resolved: Awaited<ReturnType<typeof vm.resolvePromise>>;
-        };
+    const promiseHandle = trackHandle(evalOutcome.value);
+    let settledOutcome:
+      | { kind: 'ok'; handle: QuickJSHandle }
+      | { kind: 'err'; handle: QuickJSHandle }
+      | null = null;
+    let wakeRace: (() => void) | null = null;
+    const settledRacePromise = new Promise<'settled'>((resolve) => {
+      wakeRace = () => resolve('settled');
+    });
+
+    const resolveCb = trackHandle(
+      vm.newFunction('__ctmResolve', (valHandle?: QuickJSHandle) => {
+        if (!disposed && !settledOutcome) {
+          settledOutcome = {
+            kind: 'ok',
+            handle: trackHandle(valHandle ? valHandle.dup() : vm.undefined),
+          };
+          wakeRace?.();
+        }
+      }),
+    );
+    const rejectCb = trackHandle(
+      vm.newFunction('__ctmReject', (errHandle?: QuickJSHandle) => {
+        if (!disposed && !settledOutcome) {
+          settledOutcome = {
+            kind: 'err',
+            handle: trackHandle(errHandle ? errHandle.dup() : vm.undefined),
+          };
+          wakeRace?.();
+        }
+      }),
+    );
+    const thenFn = trackHandle(vm.getProp(promiseHandle, 'then'));
+    const thenRes = vm.callFunction(thenFn, promiseHandle, resolveCb, rejectCb);
+    if (thenRes.error) {
+      thenRes.error.dispose();
+    } else {
+      thenRes.value.dispose();
+    }
+    disposeHandle(thenFn);
+    disposeHandle(resolveCb);
+    disposeHandle(rejectCb);
+
+    let raceResult: 'settled' | 'timeout' | { kind: 'abort'; error: unknown };
     try {
       if (timedOut) {
         return {
@@ -428,43 +528,36 @@ export async function executeQuickJsCode(
           errorMessage: `Execution timed out after ${limits.timeoutMs}ms.`,
           elapsedMs: Date.now() - startedAt,
           toolsCalled,
-          lastToolError,
         };
       }
+      safeDrain();
       const remainingMs = Math.max(10, deadline - Date.now());
-      const resolvedPromise = vm.resolvePromise(promiseHandle);
-      drainPendingJobs(rt, vm);
-
-      raceOutcome = await Promise.race([
-        resolvedPromise.then((resolved) => {
-          if (!disposed && !timedOut) {
-            drainPendingJobs(rt, vm);
-          }
-          return { kind: 'settled' as const, resolved };
-        }),
-        new Promise<{ kind: 'timeout' }>((resolve) => {
-          timeoutTimer = setTimeout(() => {
-            timedOut = true;
-            resolve({ kind: 'timeout' });
-          }, remainingMs);
-        }),
-      ]);
+      raceResult =
+        fatalAsyncError !== undefined
+          ? { kind: 'abort', error: fatalAsyncError }
+          : settledOutcome !== null
+            ? 'settled'
+            : await Promise.race([
+                settledRacePromise,
+                asyncAbortPromise,
+                new Promise<'timeout'>((resolve) => {
+                  timeoutTimer = setTimeout(() => {
+                    timedOut = true;
+                    resolve('timeout');
+                  }, remainingMs);
+                }),
+              ]);
     } finally {
-      try {
-        promiseHandle.dispose();
-      } catch {
-        // Safe cleanup if already released on interrupt
-      }
+      disposeHandle(promiseHandle);
     }
 
-    if (raceOutcome.kind === 'timeout' || timedOut) {
-      if (raceOutcome.kind === 'settled') {
-        if (raceOutcome.resolved.error) {
-          raceOutcome.resolved.error.dispose();
-        } else {
-          raceOutcome.resolved.value.dispose();
-        }
-      }
+    if (typeof raceResult === 'object' && raceResult.kind === 'abort') {
+      throw raceResult.error instanceof Error
+        ? raceResult.error
+        : new Error(String(raceResult.error));
+    }
+
+    if (raceResult === 'timeout' || timedOut) {
       return {
         status: 'timeout',
         result: null,
@@ -476,27 +569,55 @@ export async function executeQuickJsCode(
       };
     }
 
-    const resolved = raceOutcome.resolved;
-    if (resolved.error) {
-      const dumpedErr = vm.dump(resolved.error) as {
+    if (!settledOutcome) {
+      throw new Error('QuickJS execution settled without an outcome.');
+    }
+
+    const activeOutcome = settledOutcome as
+      | { kind: 'ok'; handle: QuickJSHandle }
+      | { kind: 'err'; handle: QuickJSHandle };
+
+    if (activeOutcome.kind === 'err') {
+      let dumpedErr: {
         name?: unknown;
         message?: unknown;
         code?: unknown;
         details?: unknown;
       };
-      resolved.error.dispose();
+      let matchedToolError:
+        { code?: string; message?: string; details?: unknown } | undefined;
+      try {
+        if (trackerGetFn) {
+          const lookupRes = vm.callFunction(
+            trackerGetFn,
+            vm.undefined,
+            activeOutcome.handle,
+          );
+          if (lookupRes.error) {
+            lookupRes.error.dispose();
+          } else {
+            const recordId = vm.dump(lookupRes.value) as unknown;
+            lookupRes.value.dispose();
+            if (typeof recordId === 'string') {
+              matchedToolError = toolErrorRecords.get(recordId);
+            }
+          }
+        }
+        dumpedErr = vm.dump(activeOutcome.handle) as {
+          name?: unknown;
+          message?: unknown;
+          code?: unknown;
+          details?: unknown;
+        };
+      } finally {
+        disposeHandle(activeOutcome.handle);
+      }
+
       const errName =
         typeof dumpedErr?.name === 'string' ? dumpedErr.name : 'Error';
       const errMsg = redactSecrets(formatDumpedError(dumpedErr));
-      const matchedToolError =
-        lastToolError &&
-        (typeof dumpedErr?.code === 'string'
-          ? dumpedErr.code === lastToolError.code
-          : errName === 'McpSandboxToolError')
-          ? lastToolError
-          : undefined;
       const errDetails =
-        dumpedErr?.details !== undefined
+        matchedToolError !== undefined && dumpedErr?.details !== undefined
           ? sanitizeAndRedactValue(dumpedErr.details)
           : matchedToolError?.details;
       const isTimeout =
@@ -516,8 +637,12 @@ export async function executeQuickJsCode(
       };
     }
 
-    const rawValue = vm.dump(resolved.value) as unknown;
-    resolved.value.dispose();
+    let rawValue: unknown;
+    try {
+      rawValue = vm.dump(activeOutcome.handle) as unknown;
+    } finally {
+      disposeHandle(activeOutcome.handle);
+    }
 
     const cleanResult = sanitizeAndRedactValue(rawValue);
     const cleanStdout = redactSecrets(stdoutParts.join(''));
@@ -559,10 +684,8 @@ export async function executeQuickJsCode(
       errorMessage: isTimeout
         ? `Execution timed out after ${limits.timeoutMs}ms.`
         : errMsg,
-      errorDetails: lastToolError?.details,
       elapsedMs: Date.now() - startedAt,
       toolsCalled,
-      lastToolError,
     };
   } finally {
     disposed = true;
@@ -572,6 +695,18 @@ export async function executeQuickJsCode(
     while (slotWaiters.length > 0) {
       slotWaiters.shift();
     }
+    for (const handle of trackedHandles) {
+      try {
+        if (handle !== vm.undefined && handle.alive) {
+          handle.dispose();
+        }
+      } catch {
+        // Safe best-effort teardown
+      }
+    }
+    trackedHandles.clear();
+    trackerSetFn = null;
+    trackerGetFn = null;
     for (const deferred of activeDeferreds) {
       try {
         deferred.dispose();

@@ -280,11 +280,15 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
       error: { code: -32600 },
     });
 
-    // Duplicate/conflicting ?mode= and Express qs object ?mode[foo]=bar reject with 400 on GET and POST
+    // Duplicate/conflicting ?mode= (including case variants) and Express qs object ?mode[foo]=bar reject with 400 on GET and POST
     for (const badQuery of [
       '?mode=codemode&mode=legacy',
+      '?mode=codemode&MODE=legacy',
       '?mode[foo]=bar',
+      '?MODE[foo]=bar',
       '?mode=legacy',
+      '?MODE=legacy',
+      '?Mode=invalid_mode',
     ]) {
       await request(server)
         .get(`/api/v1/mcp${badQuery}`)
@@ -293,7 +297,10 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
     }
     for (const badPostQuery of [
       '?mode=codemode&mode=legacy',
+      '?mode=codemode&MODE=legacy',
       '?mode[foo]=bar',
+      '?MODE[foo]=bar',
+      '?MODE=invalid_mode',
     ]) {
       await request(server)
         .post(`/api/v1/mcp${badPostQuery}`)
