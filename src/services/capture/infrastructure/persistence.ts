@@ -181,6 +181,19 @@ export const CAPTURE_PERSISTENCE: ServicePersistenceDefinition = {
       ],
     },
     {
+      name: 'work_report_ai_verifications',
+      indexes: [
+        index(
+          { organizationId: 1, projectId: 1, reportId: 1, createdAt: -1 },
+          { name: 'work_report_ai_verifications_report_latest' },
+        ),
+        index(
+          { organizationId: 1, projectId: 1, reportId: 1, reportVersion: 1 },
+          { name: 'work_report_ai_verifications_report_version' },
+        ),
+      ],
+    },
+    {
       name: 'project_document_editor_versions',
       indexes: [
         index(

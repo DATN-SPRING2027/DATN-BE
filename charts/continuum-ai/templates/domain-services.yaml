@@ -52,6 +52,12 @@ spec:
                   key: password
             - name: SERVICE_DATABASE
               value: {{ $service.database | quote }}
+            {{- if eq $name "capture" }}
+            - name: IAM_SERVICE_URL
+              value: http://{{ include "continuum-ai.fullname" $ }}-iam:3001
+            - name: TASK_SERVICE_URL
+              value: http://{{ include "continuum-ai.fullname" $ }}-iam:3001
+            {{- end }}
             {{- if eq $name "chat" }}
             - name: IAM_SERVICE_URL
               value: http://{{ include "continuum-ai.fullname" $ }}-iam:3001

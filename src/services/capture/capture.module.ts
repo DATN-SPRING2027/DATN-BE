@@ -20,6 +20,14 @@ import { WorkNoteEditorService } from './application/work-note-agent/work-note-e
 import { WorkNoteEditorController } from './controllers/work-note-editor.controller';
 import { WorkNoteAssessmentController } from './controllers/work-note-assessment.controller';
 import { WorkNoteAssessmentService } from './application/work-note-agent/work-note-assessment.service';
+import { WorkReportAiController } from './controllers/work-report-ai.controller';
+import { WorkReportEmbeddingClient } from './application/work-report-ai/work-report-embedding.client';
+import { WorkReportLlmClient } from './application/work-report-ai/work-report-llm.client';
+import { WorkReportEvidenceCollector } from './application/work-report-ai/work-report-evidence.collector';
+import { WorkReportDraftSynthesizer } from './application/work-report-ai/work-report-draft.synthesizer';
+import { WorkReportDriftVerifier } from './application/work-report-ai/work-report-drift.verifier';
+import { WorkReportPeriodPulseService } from './application/work-report-ai/work-report-period-pulse.service';
+import { WorkReportAiService } from './application/work-report-ai/work-report-ai.service';
 
 @Module({
   imports: [
@@ -30,6 +38,7 @@ import { WorkNoteAssessmentService } from './application/work-note-agent/work-no
   ],
   controllers: [
     CaptureController,
+    WorkReportAiController,
     WorkNotesController,
     WorkNoteAgentController,
     WorkNoteEditorController,
@@ -38,6 +47,13 @@ import { WorkNoteAssessmentService } from './application/work-note-agent/work-no
   providers: [
     CaptureApplicationService,
     WorkNotesAuthorizationService,
+    WorkReportEmbeddingClient,
+    WorkReportLlmClient,
+    WorkReportEvidenceCollector,
+    WorkReportDraftSynthesizer,
+    WorkReportDriftVerifier,
+    WorkReportPeriodPulseService,
+    WorkReportAiService,
     WorkNotesService,
     WorkNoteAgentDraftsService,
     WorkNoteAgentModel,
@@ -49,6 +65,10 @@ import { WorkNoteAssessmentService } from './application/work-note-agent/work-no
     WorkReportReminderService,
     WorkReportReminderMailer,
   ],
-  exports: [WorkNotesService, HandoverCaptureSourceService],
+  exports: [
+    WorkNotesService,
+    WorkReportAiService,
+    HandoverCaptureSourceService,
+  ],
 })
 export class CaptureModule {}

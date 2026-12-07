@@ -394,6 +394,43 @@ export class GatewayCaptureController {
     return this.forward(request, response);
   }
 
+  @Get('work-reports/ai/period-pulse')
+  getWorkReportPeriodPulse(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Post('work-reports/ai/period-pulse/refresh')
+  refreshWorkReportPeriodPulse(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('work-reports/:reportId/ai/auto-draft')
+  generateWorkReportAutoDraft(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Get('work-reports/:reportId/ai/verification')
+  getWorkReportVerification(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('work-reports/:reportId/ai/verification/run')
+  runWorkReportVerification(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
   @Get('work-reports/:reportId')
   getWorkReport(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
@@ -497,7 +534,7 @@ export class GatewayCaptureController {
         ...(streamUpload ? { duplex: 'half' } : {}),
         redirect: 'manual',
         signal: AbortSignal.timeout(
-          /\/(?:work-note-drafts|editor-drafts)\/[^/]+\/agent\/(?:messages(?:\?|$)|assessments(?:\/|\?|$))/.test(
+          /\/(?:work-note-drafts|editor-drafts)\/[^/]+\/agent\/(?:messages(?:\?|$)|assessments(?:\/|\?|$))|\/work-reports\/(?:ai\/period-pulse|[^/]+\/ai\/(?:auto-draft|verification))/.test(
             request.originalUrl,
           )
             ? Math.max(
