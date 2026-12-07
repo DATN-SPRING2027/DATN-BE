@@ -145,7 +145,52 @@ function fixture() {
     locator: { kind: 'SECTION', value: 'runbook' },
   };
   const ai = {
-    request: jest.fn(() =>
+    request: jest.fn<
+      Promise<{
+        body: {
+          task: string;
+          answerStatus: string;
+          message: string;
+          sections: Array<{
+            text: string;
+            citations: Array<typeof citation>;
+            groundedInPackageContext?: boolean;
+          }>;
+          items?: Array<{
+            title: string;
+            body: string;
+            requirement: string;
+            sources: Array<{
+              kind: SourceRefDto['kind'];
+              id: string;
+              version: number;
+            }>;
+            citations: Array<typeof citation>;
+          }>;
+          coverage?: {
+            requestedSources: number;
+            includedSources: Array<{
+              kind: SourceRefDto['kind'];
+              id: string;
+              version: number;
+            }>;
+            skippedSources: Array<{
+              kind: SourceRefDto['kind'];
+              id: string;
+              version: number;
+            }>;
+            truncatedSources: Array<{
+              kind: SourceRefDto['kind'];
+              id: string;
+              version: number;
+            }>;
+            totalEvidenceUnits: number;
+            truncated: boolean;
+          };
+        };
+      }>,
+      [unknown]
+    >(() =>
       Promise.resolve({
         body: {
           task: 'QUESTION_ANSWER',
@@ -446,4 +491,105 @@ describe('Handover AI live authorization boundary (review round 2)', () => {
       }
     },
   );
+
+  it('forwards actorRole, conversationHistory & packageContext, accepts package-grounded sections when authorized, and discards them if a source loses access post-call', async () => {
+    const f = fixture();
+    const packageContext = {
+      handoverTitle: 'Handover Sprint 1',
+      handoverStatus: 'OPEN',
+      targetCompletionDate: '2026-11-08T17:00:00.000Z',
+      overdue: false,
+      packageAccepted: false,
+      successorAssigned: true,
+      departingName: 'Pham Anh',
+      successorName: 'Vo Khoa',
+      coordinatorName: 'Nguyen Minh',
+      tasks: [
+        {
+          key: 'PULSE-9',
+          title: 'Fix duplicate ticket',
+          status: 'IN_REVIEW',
+          priority: 'HIGH',
+          dueDate: '2026-10-31T18:00:00.000Z',
+          disposition: 'DEPARTING',
+          hasNote: true,
+        },
+      ],
+      publishedItems: [],
+      followUps: [],
+      sourcesInventory: [],
+      readiness: {
+        selectedTaskCount: 1,
+        tasksWithNotesCount: 1,
+        totalItemCount: 0,
+        understoodItemCount: 0,
+        pendingItemCount: 0,
+        openFollowUpCount: 0,
+        driftedSourceCount: 0,
+      },
+    };
+
+    f.ai.request.mockResolvedValue({
+      body: {
+        task: 'QUESTION_ANSWER',
+        answerStatus: 'ANSWERED',
+        message: 'PRIVATE_UNCITED_MESSAGE',
+        sections: [
+          {
+            text: 'PULSE-9 is currently In Review with a handover note.',
+            citations: [],
+            groundedInPackageContext: true,
+          },
+        ],
+      },
+    });
+
+    // Authorized pre + post -> accepted with safe deterministic message
+    const okResult = await f.service.askQuestion({
+      actor: f.actor,
+      handover: f.handover,
+      actorRole: 'SUCCESSOR',
+      packageContext,
+      dto: {
+        revisionId: f.handover.publishedRevisionId!.toHexString(),
+        assignmentVersion: 1,
+        question: 'What is the status of PULSE-9?',
+        history: [{ role: 'user', content: 'Hello' }],
+      },
+    });
+
+    expect(okResult.answerStatus).toBe('ANSWERED');
+    expect(okResult.sections).toHaveLength(1);
+    expect(okResult.sections[0]?.groundedInPackageContext).toBe(true);
+    expect(JSON.stringify(okResult)).not.toContain('PRIVATE_UNCITED_MESSAGE');
+    const sentCalls = f.ai.request.mock.calls as unknown as Array<
+      [{ body?: Record<string, unknown> }]
+    >;
+    expect(sentCalls[0]?.[0]?.body).toMatchObject({
+      actorRole: 'SUCCESSOR',
+      conversationHistory: [{ role: 'user', content: 'Hello' }],
+      packageContext,
+    });
+
+    // Source revoked post-call -> must fail closed even for package-grounded section
+    f.sources.evaluateSourceRefsMap
+      .mockResolvedValueOnce(new Map([[sourceRefKey(f.ref), f.ev]]))
+      .mockResolvedValueOnce(
+        new Map([[sourceRefKey(f.ref), { ...f.ev, readable: false }]]),
+      );
+
+    const revokedResult = await f.service.askQuestion({
+      actor: f.actor,
+      handover: f.handover,
+      actorRole: 'SUCCESSOR',
+      packageContext,
+      dto: {
+        revisionId: f.handover.publishedRevisionId!.toHexString(),
+        assignmentVersion: 1,
+        question: 'What is the status of PULSE-9?',
+      },
+    });
+    expect(revokedResult.answerStatus).toBe('INSUFFICIENT_EVIDENCE');
+    expect(revokedResult.sections).toEqual([]);
+  });
 });
