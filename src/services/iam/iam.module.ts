@@ -119,6 +119,7 @@ import {
   TaskWorkspaceRepository,
 } from '../task/workspace/task-workspace.repository';
 import { TaskWorkspaceService } from '../task/workspace/task-workspace.service';
+import { WorkReportTaskEvidenceService } from '../task/workspace/work-report-task-evidence.service';
 import { HandoverTaskAssignmentService } from '../task/workspace/handover-task-assignment.service';
 import { HandoverIamScopeService } from './application/projects/handover-iam-scope.service';
 import { IamActorContextService } from './application/projects/iam-actor-context.service';
@@ -354,6 +355,7 @@ import { MongoMcpApiKeyRepository } from './infrastructure/mongodb/mcp-api-key.r
       useExisting: TaskWorkspaceIamBridge,
     },
     TaskWorkspaceService,
+    WorkReportTaskEvidenceService,
     HandoverTaskAssignmentService,
     HandoverIamScopeService,
     IamActorContextService,
@@ -382,6 +384,7 @@ import { MongoMcpApiKeyRepository } from './infrastructure/mongodb/mcp-api-key.r
     MCP_API_KEY_REPOSITORY,
     TaskWorkspaceService,
     TaskWorkspaceRepository,
+    WorkReportTaskEvidenceService,
     HandoverTaskAssignmentService,
     HandoverIamScopeService,
     IamActorContextService,

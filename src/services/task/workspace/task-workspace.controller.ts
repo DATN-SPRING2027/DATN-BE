@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Optional,
   Param,
   Patch,
   Post,
@@ -15,11 +16,16 @@ import {
   TaskWorkspaceService,
   type WorkspaceHttpResult,
 } from './task-workspace.service';
+import { WorkReportTaskEvidenceService } from './work-report-task-evidence.service';
 
 // SEC-BE-008: Expose only 'tasks' (monolith mounts /api/v1/tasks; standalone service sets global prefix 'internal').
 @Controller('tasks')
 export class TaskWorkspaceController {
-  constructor(private readonly service: TaskWorkspaceService) {}
+  constructor(
+    private readonly service: TaskWorkspaceService,
+    @Optional()
+    private readonly workReportEvidence?: WorkReportTaskEvidenceService,
+  ) {}
 
   private applyHeadersAndStatus<T>(
     res: Response,
@@ -337,6 +343,24 @@ export class TaskWorkspaceController {
       projectId,
     });
     return this.applyHeadersAndStatus(res, result);
+  }
+
+  @Get('projects/:projectId/work-report-evidence')
+  async getProjectWorkReportEvidence(
+    @Param('projectId') projectId: string,
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+  ) {
+    if (!this.workReportEvidence) {
+      throw new Error('WorkReportTaskEvidenceService is not configured.');
+    }
+    return this.workReportEvidence.collectForAuthorizedRequest({
+      authorizationHeader: this.header(req, 'authorization'),
+      cookieHeader: this.header(req, 'cookie'),
+      headerOrgId: resolveExpectedOrganizationHeader(req.headers),
+      projectId,
+      query,
+    });
   }
 
   @Get('organization/tasks')
