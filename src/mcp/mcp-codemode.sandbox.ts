@@ -57,7 +57,7 @@ export interface ExecuteQuickJsOptions {
   readonly limits: QuickJsSandboxLimits;
 }
 
-const DEFAULT_STACK_BYTES = 128 * 1024;
+const DEFAULT_STACK_BYTES = 28 * 1024;
 const MAX_PENDING_JOB_STEPS = 10_000;
 const DEFAULT_SINGLE_RESULT_BYTES = 16 * 1024;
 
@@ -103,7 +103,10 @@ function formatDumpedError(dumped: unknown): string {
   }
 }
 
-function drainPendingJobs(rt: QuickJSRuntime, vm: QuickJSContext): void {
+function drainPendingJobs(
+  rt: QuickJSRuntime,
+  dumpSafe: (handle: QuickJSHandle) => unknown,
+): void {
   let steps = 0;
   while (rt.hasPendingJob()) {
     steps += 1;
@@ -112,7 +115,7 @@ function drainPendingJobs(rt: QuickJSRuntime, vm: QuickJSContext): void {
     }
     const jobRes = rt.executePendingJobs(1);
     if (jobRes.error) {
-      const dumped = vm.dump(jobRes.error) as unknown;
+      const dumped = dumpSafe(jobRes.error);
       jobRes.error.dispose();
       throw new Error(redactSecrets(formatDumpedError(dumped)));
     }
@@ -125,13 +128,14 @@ function injectConsole(
   getStdoutLen: () => number,
   addStdoutLen: (delta: number) => void,
   maxStdoutBytes: number,
+  dumpSafe: (handle: QuickJSHandle) => unknown,
 ): void {
   const consoleHandle = vm.newObject();
   const appendLog = (args: QuickJSHandle[]): void => {
     if (getStdoutLen() >= maxStdoutBytes) return;
     const formatted = args
       .map((arg) => {
-        const dumped = vm.dump(arg) as unknown;
+        const dumped = dumpSafe(arg);
         if (typeof dumped === 'string') return dumped;
         try {
           return JSON.stringify(dumped);
@@ -227,6 +231,8 @@ export async function executeQuickJsCode(
   let trackerSetFn: QuickJSHandle | null = null;
   let trackerGetFn: QuickJSHandle | null = null;
   let trackerThenFn: QuickJSHandle | null = null;
+  let trackerDumpFn: QuickJSHandle | null = null;
+  let trackerParseJsonFn: QuickJSHandle | null = null;
   let fatalAsyncError: unknown;
   let notifyAsyncAbort: ((reason: unknown) => void) | null = null;
   const asyncAbortPromise = new Promise<{ kind: 'abort'; error: unknown }>(
@@ -240,12 +246,40 @@ export async function executeQuickJsCode(
     },
   );
 
+  const dumpSafe = (handle: QuickJSHandle): unknown => {
+    const kind = vm.typeof(handle);
+    if (kind === 'undefined') return undefined;
+    if (kind === 'string') return vm.getString(handle);
+    if (kind === 'number') return vm.getNumber(handle);
+    if (kind === 'boolean') return Boolean(vm.dump(handle));
+    if (!trackerDumpFn) return null;
+    const dumpRes = vm.callFunction(trackerDumpFn, vm.undefined, handle);
+    if (dumpRes.error) {
+      dumpRes.error.dispose();
+      return { name: 'Error', message: 'Sandbox value serialization error' };
+    }
+    let jsonStr = 'null';
+    try {
+      jsonStr =
+        vm.typeof(dumpRes.value) === 'string'
+          ? vm.getString(dumpRes.value)
+          : 'null';
+    } finally {
+      dumpRes.value.dispose();
+    }
+    try {
+      return JSON.parse(jsonStr) as unknown;
+    } catch {
+      return null;
+    }
+  };
+
   const safeDrain = (): boolean => {
     if (disposed || timedOut || fatalAsyncError !== undefined) {
       return false;
     }
     try {
-      drainPendingJobs(rt, vm);
+      drainPendingJobs(rt, dumpSafe);
       return true;
     } catch (drainErr: unknown) {
       notifyAsyncAbort?.(drainErr);
@@ -313,9 +347,12 @@ export async function executeQuickJsCode(
         codeHandle.dispose();
       }
       if (err.details !== undefined) {
-        const jsonRes = vm.evalCode(
-          `(${safeJsonEncode(sanitizeAndRedactValue(err.details))})`,
-        );
+        const encoded = safeJsonEncode(sanitizeAndRedactValue(err.details));
+        const strHandle = vm.newString(encoded);
+        const jsonRes = trackerParseJsonFn
+          ? vm.callFunction(trackerParseJsonFn, vm.undefined, strHandle)
+          : vm.evalCode(`(${encoded})`);
+        strHandle.dispose();
         if (jsonRes.error) {
           jsonRes.error.dispose();
         } else {
@@ -337,8 +374,8 @@ export async function executeQuickJsCode(
         void deferred.settled.finally(() => {
           activeDeferreds.delete(deferred);
         });
-        const dumpedName = nameHandle ? (vm.dump(nameHandle) as unknown) : '';
-        const dumpedArgs = argsHandle ? (vm.dump(argsHandle) as unknown) : {};
+        const dumpedName = nameHandle ? dumpSafe(nameHandle) : '';
+        const dumpedArgs = argsHandle ? dumpSafe(argsHandle) : {};
 
         if (typeof dumpedName !== 'string' || !dumpedName.trim()) {
           const errHandle = vm.newError({
@@ -392,7 +429,11 @@ export async function executeQuickJsCode(
                 return;
               }
 
-              const parsed = vm.evalCode(`(${jsonText})`);
+              const strHandle = vm.newString(jsonText);
+              const parsed = trackerParseJsonFn
+                ? vm.callFunction(trackerParseJsonFn, vm.undefined, strHandle)
+                : vm.evalCode(`(${jsonText})`);
+              strHandle.dispose();
               if (parsed.error) {
                 deferred.reject(parsed.error);
                 parsed.error.dispose();
@@ -423,10 +464,161 @@ export async function executeQuickJsCode(
     const trackerRes = vm.evalCode(
       `(() => {
         const wm = new WeakMap();
+        const WeakSetCtor = WeakSet;
+        const ErrCtor = Error;
         const apply = Reflect.apply;
         const wmSet = WeakMap.prototype.set;
         const wmGet = WeakMap.prototype.get;
         const pThen = Promise.prototype.then;
+        const wsHas = WeakSet.prototype.has;
+        const wsAdd = WeakSet.prototype.add;
+        const wsDelete = WeakSet.prototype.delete;
+        const isArray = Array.isArray;
+        const objKeys = Object.keys;
+        const jsonStringify = JSON.stringify;
+        const jsonParse = JSON.parse;
+        const isFiniteNum = Number.isFinite;
+        const arrPush = Array.prototype.push;
+        const arrPop = Array.prototype.pop;
+        const arrJoin = Array.prototype.join;
+        const strCtor = String;
+        const MAX_DEPTH = 36;
+        const MAX_ITEMS = 25000;
+        const MAX_ARRAY_LEN = 20000;
+
+        const dumpSafe = (root) => {
+          if (root === undefined || root === null) return "null";
+          const rt = typeof root;
+          if (rt === "boolean") return root ? "true" : "false";
+          if (rt === "number") return isFiniteNum(root) ? strCtor(root) : "null";
+          if (rt === "string") return apply(jsonStringify, null, [root]);
+          if (rt !== "object" && rt !== "function") return apply(jsonStringify, null, [strCtor(root)]);
+
+          const seen = new WeakSetCtor();
+          const out = [];
+          let count = 0;
+          const stack = [{ t: "val", v: root, d: 0 }];
+
+          while (stack.length > 0) {
+            const op = apply(arrPop, stack, []);
+            if (op.t === "lit") {
+              apply(arrPush, out, [op.s]);
+              continue;
+            }
+            if (op.t === "leave") {
+              apply(wsDelete, seen, [op.v]);
+              continue;
+            }
+            count += 1;
+            if (count > MAX_ITEMS) {
+              apply(arrPush, out, ['"[TRUNCATED_SIZE]"']);
+              continue;
+            }
+            const v = op.v;
+            const d = op.d;
+            if (v === undefined || v === null) {
+              apply(arrPush, out, ["null"]);
+              continue;
+            }
+            const tv = typeof v;
+            if (tv === "boolean") {
+              apply(arrPush, out, [v ? "true" : "false"]);
+              continue;
+            }
+            if (tv === "number") {
+              apply(arrPush, out, [isFiniteNum(v) ? strCtor(v) : "null"]);
+              continue;
+            }
+            if (tv === "string") {
+              apply(arrPush, out, [apply(jsonStringify, null, [v])]);
+              continue;
+            }
+            if (tv !== "object") {
+              apply(arrPush, out, [apply(jsonStringify, null, [strCtor(v)])]);
+              continue;
+            }
+            if (apply(wsHas, seen, [v])) {
+              apply(arrPush, out, ['"[CIRCULAR]"']);
+              continue;
+            }
+            if (d > MAX_DEPTH) {
+              apply(arrPush, out, ['"[TRUNCATED_DEPTH]"']);
+              continue;
+            }
+
+            apply(wsAdd, seen, [v]);
+            apply(arrPush, stack, [{ t: "leave", v }]);
+
+            if (isArray(v)) {
+              let len = 0;
+              try { len = v.length >>> 0; } catch { len = 0; }
+              if (len > MAX_ARRAY_LEN) {
+                apply(arrPush, out, ['"[ARRAY_TOO_LARGE]"']);
+                continue;
+              }
+              apply(arrPush, out, ["["]);
+              apply(arrPush, stack, [{ t: "lit", s: "]" }]);
+              for (let i = len - 1; i >= 0; i -= 1) {
+                let elem;
+                try { elem = v[i]; } catch { elem = "[THREW]"; }
+                apply(arrPush, stack, [{ t: "val", v: elem, d: d + 1 }]);
+                if (i > 0) {
+                  apply(arrPush, stack, [{ t: "lit", s: "," }]);
+                }
+              }
+              continue;
+            }
+
+            const pairs = [];
+            let hasName = false;
+            let hasMessage = false;
+            let hasCode = false;
+            let keys = [];
+            try { keys = objKeys(v); } catch { keys = []; }
+            const keyLimit = keys.length > MAX_ARRAY_LEN ? MAX_ARRAY_LEN : keys.length;
+            for (let i = 0; i < keyLimit; i += 1) {
+              const k = keys[i];
+              if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+              if (k === "name") hasName = true;
+              else if (k === "message") hasMessage = true;
+              else if (k === "code") hasCode = true;
+              let propVal;
+              try { propVal = v[k]; } catch { propVal = "[THREW]"; }
+              if (propVal === undefined) continue;
+              apply(arrPush, pairs, [[k, propVal]]);
+            }
+            let isErr = false;
+            try {
+              isErr = v instanceof ErrCtor;
+            } catch {
+              isErr = false;
+            }
+            if (isErr) {
+              if (!hasName) {
+                try { if (typeof v.name === "string") apply(arrPush, pairs, [["name", v.name]]); } catch {}
+              }
+              if (!hasMessage) {
+                try { if (typeof v.message === "string") apply(arrPush, pairs, [["message", v.message]]); } catch {}
+              }
+              if (!hasCode) {
+                try { if (typeof v.code === "string") apply(arrPush, pairs, [["code", v.code]]); } catch {}
+              }
+            }
+
+            apply(arrPush, out, ["{"]);
+            apply(arrPush, stack, [{ t: "lit", s: "}" }]);
+            for (let i = pairs.length - 1; i >= 0; i -= 1) {
+              const pair = pairs[i];
+              apply(arrPush, stack, [{ t: "val", v: pair[1], d: d + 1 }]);
+              apply(arrPush, stack, [{ t: "lit", s: apply(jsonStringify, null, [strCtor(pair[0])]) + ":" }]);
+              if (i > 0) {
+                apply(arrPush, stack, [{ t: "lit", s: "," }]);
+              }
+            }
+          }
+          return apply(arrJoin, out, [""]);
+        };
+
         return {
           set: (e, id) => {
             if (e && (typeof e === "object" || typeof e === "function")) {
@@ -437,6 +629,8 @@ export async function executeQuickJsCode(
             ? (apply(wmGet, wm, [e]) ?? null)
             : null,
           then: (p, onFulfill, onReject) => apply(pThen, p, [onFulfill, onReject]),
+          dump: dumpSafe,
+          parseJson: (s) => apply(jsonParse, null, [s]),
         };
       })()`,
     );
@@ -446,6 +640,10 @@ export async function executeQuickJsCode(
       trackerSetFn = trackHandle(vm.getProp(trackerRes.value, 'set'));
       trackerGetFn = trackHandle(vm.getProp(trackerRes.value, 'get'));
       trackerThenFn = trackHandle(vm.getProp(trackerRes.value, 'then'));
+      trackerDumpFn = trackHandle(vm.getProp(trackerRes.value, 'dump'));
+      trackerParseJsonFn = trackHandle(
+        vm.getProp(trackerRes.value, 'parseJson'),
+      );
       trackerRes.value.dispose();
     }
 
@@ -457,6 +655,7 @@ export async function executeQuickJsCode(
         stdoutChars += delta;
       },
       maxStdoutChars,
+      dumpSafe,
     );
     injectCallBridge('callTool');
     injectCallBridge('call_tool');
@@ -465,7 +664,7 @@ export async function executeQuickJsCode(
     const evalOutcome = vm.evalCode(wrappedSource, 'mcp_execute_code.js');
 
     if (evalOutcome.error) {
-      const dumpedErr = vm.dump(evalOutcome.error) as {
+      const dumpedErr = dumpSafe(evalOutcome.error) as {
         name?: unknown;
         message?: unknown;
       };
@@ -621,14 +820,17 @@ export async function executeQuickJsCode(
           if (lookupRes.error) {
             lookupRes.error.dispose();
           } else {
-            const recordId = vm.dump(lookupRes.value) as unknown;
+            const recordId =
+              vm.typeof(lookupRes.value) === 'string'
+                ? vm.getString(lookupRes.value)
+                : null;
             lookupRes.value.dispose();
             if (typeof recordId === 'string') {
               matchedToolError = toolErrorRecords.get(recordId);
             }
           }
         }
-        dumpedErr = vm.dump(activeOutcome.handle) as {
+        dumpedErr = dumpSafe(activeOutcome.handle) as {
           name?: unknown;
           message?: unknown;
           code?: unknown;
@@ -662,7 +864,7 @@ export async function executeQuickJsCode(
 
     let rawValue: unknown;
     try {
-      rawValue = vm.dump(activeOutcome.handle) as unknown;
+      rawValue = dumpSafe(activeOutcome.handle);
     } finally {
       disposeHandle(activeOutcome.handle);
     }
@@ -731,6 +933,8 @@ export async function executeQuickJsCode(
     trackerSetFn = null;
     trackerGetFn = null;
     trackerThenFn = null;
+    trackerDumpFn = null;
+    trackerParseJsonFn = null;
     for (const deferred of activeDeferreds) {
       try {
         deferred.dispose();

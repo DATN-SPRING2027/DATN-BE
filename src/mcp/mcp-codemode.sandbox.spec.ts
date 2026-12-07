@@ -457,6 +457,66 @@ describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
     expect(recOutcome.status).toBe('runtime_error');
     expect((recOutcome.errorMessage ?? '').toLowerCase()).toContain('stack');
 
+    // 2g. 5000-deep structures, JSON.stringify/parse, eval parens, throw, and console.log never overflow WASM C-stack
+    const baseLimits = {
+      timeoutMs: 1000,
+      memoryMb: 16,
+      maxOutputBytes: 4096,
+      maxToolCalls: 5,
+      maxCallConcurrency: 2,
+    };
+    const deepReturn = await executeQuickJsCode({
+      code: 'let a=[1]; for(let i=0;i<5000;i++) a=[a]; return a;',
+      callTool: () => Promise.resolve({}),
+      limits: baseLimits,
+    });
+    expect(deepReturn.status).toBe('ok');
+    expect(JSON.stringify(deepReturn.result)).toContain('[TRUNCATED_DEPTH]');
+
+    const deepCallArg = await executeQuickJsCode({
+      code: 'let a=[1]; for(let i=0;i<5000;i++) a=[a]; console.log(a); return await callTool("echo", a);',
+      callTool: (_n, args) => Promise.resolve({ echoed: args }),
+      limits: baseLimits,
+    });
+    expect(deepCallArg.status).toBe('ok');
+    expect(deepCallArg.stdout).toContain('[TRUNCATED_DEPTH]');
+
+    const deepThrow = await executeQuickJsCode({
+      code: 'let a=[1]; for(let i=0;i<5000;i++) a=[a]; throw a;',
+      callTool: () => Promise.resolve({}),
+      limits: baseLimits,
+    });
+    expect(deepThrow.status).toBe('runtime_error');
+
+    const cStackGuards = await Promise.all([
+      executeQuickJsCode({
+        code: 'let a=[1]; for(let i=0;i<5000;i++) a=[a]; return JSON.stringify(a).length;',
+        callTool: () => Promise.resolve({}),
+        limits: baseLimits,
+      }),
+      executeQuickJsCode({
+        code: 'return JSON.parse("[".repeat(5000)+"1"+"]".repeat(5000));',
+        callTool: () => Promise.resolve({}),
+        limits: baseLimits,
+      }),
+      executeQuickJsCode({
+        code: 'return eval("(".repeat(1500)+"1"+")".repeat(1500));',
+        callTool: () => Promise.resolve({}),
+        limits: baseLimits,
+      }),
+    ]);
+    for (const guardOutcome of cStackGuards) {
+      expect(guardOutcome.status).toBe('runtime_error');
+    }
+
+    const normalTree = await executeQuickJsCode({
+      code: 'function node(d){return d<=0?1:{l:node(d-1),r:d};} return JSON.stringify(node(60)).length;',
+      callTool: () => Promise.resolve({}),
+      limits: baseLimits,
+    });
+    expect(normalTree.status).toBe('ok');
+    expect(normalTree.result).toBe(772);
+
     // 3. 5 consecutive timeouts with pending slow callTool cleanly dispose runtimes & recover
     for (let i = 0; i < 5; i += 1) {
       const slowOutcome = await executeQuickJsCode({
