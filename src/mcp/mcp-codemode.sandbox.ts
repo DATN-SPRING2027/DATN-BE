@@ -81,9 +81,9 @@ function loadQuickJsModule(): Promise<QuickJSWASMModule> {
 }
 
 function safeJsonEncode(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
+  const normalized = value === undefined ? null : value;
+  const serialized = JSON.stringify(normalized) ?? 'null';
+  return serialized.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 }
 
 function formatDumpedError(dumped: unknown): string {
@@ -194,6 +194,7 @@ export async function executeQuickJsCode(
   });
 
   const vm = rt.newContext();
+  const activeDeferreds = new Set<QuickJSDeferredPromise>();
   const stdoutParts: string[] = [];
   let stdoutChars = 0;
   const toolsCalled: string[] = [];
@@ -267,6 +268,10 @@ export async function executeQuickJsCode(
       globalName,
       (nameHandle?: QuickJSHandle, argsHandle?: QuickJSHandle) => {
         const deferred = vm.newPromise();
+        activeDeferreds.add(deferred);
+        void deferred.settled.finally(() => {
+          activeDeferreds.delete(deferred);
+        });
         const dumpedName = nameHandle ? (vm.dump(nameHandle) as unknown) : '';
         const dumpedArgs = argsHandle ? (vm.dump(argsHandle) as unknown) : {};
 
@@ -468,7 +473,6 @@ export async function executeQuickJsCode(
         errorMessage: `Execution timed out after ${limits.timeoutMs}ms.`,
         elapsedMs: Date.now() - startedAt,
         toolsCalled,
-        lastToolError,
       };
     }
 
@@ -484,10 +488,17 @@ export async function executeQuickJsCode(
       const errName =
         typeof dumpedErr?.name === 'string' ? dumpedErr.name : 'Error';
       const errMsg = redactSecrets(formatDumpedError(dumpedErr));
+      const matchedToolError =
+        lastToolError &&
+        (typeof dumpedErr?.code === 'string'
+          ? dumpedErr.code === lastToolError.code
+          : errName === 'McpSandboxToolError')
+          ? lastToolError
+          : undefined;
       const errDetails =
         dumpedErr?.details !== undefined
           ? sanitizeAndRedactValue(dumpedErr.details)
-          : lastToolError?.details;
+          : matchedToolError?.details;
       const isTimeout =
         timedOut || errMsg.toLowerCase().includes('interrupted');
       return {
@@ -501,7 +512,7 @@ export async function executeQuickJsCode(
         errorDetails: errDetails,
         elapsedMs: Date.now() - startedAt,
         toolsCalled,
-        lastToolError,
+        lastToolError: isTimeout ? undefined : matchedToolError,
       };
     }
 
@@ -561,6 +572,14 @@ export async function executeQuickJsCode(
     while (slotWaiters.length > 0) {
       slotWaiters.shift();
     }
+    for (const deferred of activeDeferreds) {
+      try {
+        deferred.dispose();
+      } catch {
+        // Already disposed/settled
+      }
+    }
+    activeDeferreds.clear();
     try {
       vm.dispose();
     } catch {

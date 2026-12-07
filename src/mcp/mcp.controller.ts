@@ -43,6 +43,49 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+function parseMcpModeQuery(
+  request: Request,
+): { ok: true; mode?: 'codemode' | 'legacy' } | { ok: false } {
+  const queryObj = isPlainRecord(request.query) ? request.query : undefined;
+  if (queryObj) {
+    for (const key of Object.keys(queryObj)) {
+      if (key.startsWith('mode[')) {
+        return { ok: false };
+      }
+    }
+  }
+
+  const rawUrl = request.originalUrl || request.url || '';
+  const queryIdx = rawUrl.indexOf('?');
+  if (queryIdx !== -1) {
+    const searchParams = new URLSearchParams(rawUrl.slice(queryIdx + 1));
+    for (const key of searchParams.keys()) {
+      if (key.startsWith('mode[')) {
+        return { ok: false };
+      }
+    }
+    if (searchParams.getAll('mode').length > 1) {
+      return { ok: false };
+    }
+  }
+
+  const rawMode = queryObj?.mode;
+  if (rawMode === undefined) {
+    return { ok: true, mode: undefined };
+  }
+  if (typeof rawMode !== 'string') {
+    return { ok: false };
+  }
+  const normalized = rawMode.trim().toLowerCase();
+  if (normalized === '') {
+    return { ok: true, mode: undefined };
+  }
+  if (normalized === 'codemode' || normalized === 'legacy') {
+    return { ok: true, mode: normalized };
+  }
+  return { ok: false };
+}
+
 function assertCsrfIfCookieAuthenticated(
   authorization: string | undefined,
   cookie: string | undefined,
@@ -107,6 +150,35 @@ export class McpController {
       return;
     }
 
+    const parsedQuery = parseMcpModeQuery(request);
+    if (!parsedQuery.ok) {
+      response.status(HttpStatus.BAD_REQUEST).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          message:
+            "Unsupported or conflicting MCP mode query parameter. Use 'codemode' or 'legacy'.",
+        },
+      });
+      return;
+    }
+    if (
+      parsedQuery.mode === 'legacy' &&
+      !this.mcpService.isLegacyModeEnabled()
+    ) {
+      response.status(HttpStatus.BAD_REQUEST).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          message:
+            "Legacy flat-tool MCP mode is disabled. Use CodeMode ('search_tools' + 'execute_code') or enable MCP_LEGACY_MODE_ENABLED=true.",
+        },
+      });
+      return;
+    }
+
     response.setHeader('MCP-Protocol-Version', MCP_CANONICAL_PROTOCOL_VERSION);
     response.status(HttpStatus.OK).json({
       name: MCP_SERVER_NAME,
@@ -114,7 +186,7 @@ export class McpController {
       protocolVersion: MCP_CANONICAL_PROTOCOL_VERSION,
       endpoint: MCP_ENDPOINT_PATH,
       status: 'ok',
-      mode: 'codemode',
+      mode: parsedQuery.mode ?? 'codemode',
     });
   }
 
@@ -157,30 +229,18 @@ export class McpController {
       return;
     }
 
-    const rawMode = request.query?.mode;
-    let parsedMode: 'codemode' | 'legacy' | undefined;
-    if (rawMode !== undefined) {
-      const modeStr =
-        typeof rawMode === 'string'
-          ? rawMode.trim().toLowerCase()
-          : Array.isArray(rawMode) && typeof rawMode[0] === 'string'
-            ? rawMode[0].trim().toLowerCase()
-            : '';
-      if (modeStr !== '' && modeStr !== 'codemode' && modeStr !== 'legacy') {
-        response.status(HttpStatus.BAD_REQUEST).json({
-          jsonrpc: '2.0',
-          id: null,
-          error: {
-            code: JSON_RPC_ERROR_CODES.INVALID_REQUEST,
-            message:
-              "Unsupported MCP mode query parameter. Use 'codemode' or 'legacy'.",
-          },
-        });
-        return;
-      }
-      if (modeStr === 'legacy' || modeStr === 'codemode') {
-        parsedMode = modeStr;
-      }
+    const parsedQuery = parseMcpModeQuery(request);
+    if (!parsedQuery.ok) {
+      response.status(HttpStatus.BAD_REQUEST).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          message:
+            "Unsupported or conflicting MCP mode query parameter. Use 'codemode' or 'legacy'.",
+        },
+      });
+      return;
     }
 
     const requestId = headerValue(request.headers['x-request-id']);
@@ -192,12 +252,12 @@ export class McpController {
       requestId,
     };
     const outcome =
-      parsedMode !== undefined
+      parsedQuery.mode !== undefined
         ? await this.mcpService.handlePayload(
             ctx,
             body,
             protocolHeader?.trim(),
-            { mode: parsedMode },
+            { mode: parsedQuery.mode },
           )
         : await this.mcpService.handlePayload(
             ctx,

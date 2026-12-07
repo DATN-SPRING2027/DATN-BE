@@ -118,9 +118,16 @@ export class McpService {
         const maxExecutes = this.codeMode.getMaxExecutesPerBatch();
         const executeCount = payload.filter((item) => {
           if (!isPlainRecord(item)) return false;
-          if (item.method !== 'tools/call') return false;
+          if (
+            typeof item.method !== 'string' ||
+            item.method.trim() !== 'tools/call'
+          ) {
+            return false;
+          }
           return (
-            isPlainRecord(item.params) && item.params.name === 'execute_code'
+            isPlainRecord(item.params) &&
+            typeof item.params.name === 'string' &&
+            item.params.name.trim() === 'execute_code'
           );
         }).length;
         if (executeCount > maxExecutes) {
@@ -176,6 +183,10 @@ export class McpService {
       protocolVersion: single.protocolVersion,
       body: single.body,
     };
+  }
+
+  isLegacyModeEnabled(): boolean {
+    return this.codeMode.isLegacyModeEnabled();
   }
 
   private async handleSingleMessage(

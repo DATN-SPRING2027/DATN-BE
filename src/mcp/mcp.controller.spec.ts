@@ -66,7 +66,10 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [McpController],
       providers: [
-        { provide: McpService, useValue: { handlePayload } },
+        {
+          provide: McpService,
+          useValue: { handlePayload, isLegacyModeEnabled: () => false },
+        },
         {
           provide: AuthenticationApplicationService,
           useValue: { getCurrentIdentity },
@@ -276,6 +279,28 @@ describe('McpController Streamable HTTP Contract (Packet C)', () => {
       id: null,
       error: { code: -32600 },
     });
+
+    // Duplicate/conflicting ?mode= and Express qs object ?mode[foo]=bar reject with 400 on GET and POST
+    for (const badQuery of [
+      '?mode=codemode&mode=legacy',
+      '?mode[foo]=bar',
+      '?mode=legacy',
+    ]) {
+      await request(server)
+        .get(`/api/v1/mcp${badQuery}`)
+        .set('Authorization', 'Bearer ctm_mcp_valid')
+        .expect(400);
+    }
+    for (const badPostQuery of [
+      '?mode=codemode&mode=legacy',
+      '?mode[foo]=bar',
+    ]) {
+      await request(server)
+        .post(`/api/v1/mcp${badPostQuery}`)
+        .set('Authorization', 'Bearer ctm_mcp_valid')
+        .send({ jsonrpc: '2.0', id: 4, method: 'ping' })
+        .expect(400);
+    }
 
     // 6. CORS preflight allows X-Request-Id
     const preflight = await request(server)

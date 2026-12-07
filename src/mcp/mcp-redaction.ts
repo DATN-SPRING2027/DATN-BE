@@ -25,10 +25,53 @@ export function redactSecrets(input: string): string {
   return output;
 }
 
+function redactAllLeaves(
+  value: unknown,
+  depth = 0,
+  seen = new WeakSet<object>(),
+): unknown {
+  if (depth > MAX_REDACT_DEPTH) {
+    return '[REDACTED]';
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '[CIRCULAR]';
+    seen.add(value);
+    try {
+      return value.map((item) => redactAllLeaves(item, depth + 1, seen));
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (typeof value === 'object' && value !== null) {
+    if (seen.has(value)) return '[CIRCULAR]';
+    seen.add(value);
+    try {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+          continue;
+        }
+        out[redactSecrets(k)] = redactAllLeaves(v, depth + 1, seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (value === null || value === undefined || value === '') {
+    return value;
+  }
+  return '[REDACTED]';
+}
+
 /**
  * Recursively sanitize strings and strip unsafe prototype keys (`__proto__`, `constructor`, `prototype`).
  */
-export function sanitizeAndRedactValue(value: unknown, depth = 0): unknown {
+export function sanitizeAndRedactValue(
+  value: unknown,
+  depth = 0,
+  seen = new WeakSet<object>(),
+): unknown {
   if (depth > MAX_REDACT_DEPTH) {
     return '[TRUNCATED_DEPTH]';
   }
@@ -44,21 +87,39 @@ export function sanitizeAndRedactValue(value: unknown, depth = 0): unknown {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeAndRedactValue(item, depth + 1));
+    if (seen.has(value)) return '[CIRCULAR]';
+    seen.add(value);
+    try {
+      return value.map((item) => sanitizeAndRedactValue(item, depth + 1, seen));
+    } finally {
+      seen.delete(value);
+    }
   }
   if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
-        continue;
+    if (seen.has(value)) return '[CIRCULAR]';
+    seen.add(value);
+    try {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+          continue;
+        }
+        const safeKey = redactSecrets(k);
+        if (
+          SENSITIVE_KEY_RE.test(safeKey) &&
+          v !== null &&
+          v !== undefined &&
+          v !== ''
+        ) {
+          out[safeKey] = redactAllLeaves(v, depth + 1, seen);
+        } else {
+          out[safeKey] = sanitizeAndRedactValue(v, depth + 1, seen);
+        }
       }
-      if (SENSITIVE_KEY_RE.test(k) && typeof v === 'string' && v.length > 0) {
-        out[k] = '[REDACTED]';
-      } else {
-        out[k] = sanitizeAndRedactValue(v, depth + 1);
-      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    return out;
   }
   if (typeof value === 'function') {
     return '[Function]';

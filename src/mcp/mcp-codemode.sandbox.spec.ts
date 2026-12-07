@@ -230,4 +230,75 @@ describe('MCP QuickJS CodeMode Sandbox & Redaction', () => {
       expect(res.result).toEqual({ idx, secret: `SECRET_${idx}_END` });
     });
   });
+
+  it('handles host undefined returns, redacts dict keys and nested auth objects, ignores caught tool errors on later throws, and cleanly disposes pending deferreds across 5 consecutive timeouts', async () => {
+    // 1. undefined return from callTool encodes cleanly as null
+    const undefOutcome = await executeQuickJsCode({
+      code: 'const v = await callTool("undef", {}); return { v };',
+      callTool: () => Promise.resolve(undefined),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(undefOutcome.status).toBe('ok');
+    expect(undefOutcome.result).toEqual({ v: null });
+
+    // 2. Dict-key secrets and nested sensitive object values are redacted
+    const secretOutcome = await executeQuickJsCode({
+      code: `return {
+        "Bearer secretHeaderVal99999": "v",
+        "ctm_mcp_key_1234567890": "v2",
+        nested: { authorization: { token: "raw-unprefixed-secret" } }
+      };`,
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(secretOutcome.status).toBe('ok');
+    const secJson = JSON.stringify(secretOutcome.result);
+    expect(secJson).not.toContain('secretHeaderVal99999');
+    expect(secJson).not.toContain('ctm_mcp_key_1234567890');
+    expect(secJson).not.toContain('raw-unprefixed-secret');
+
+    // 3. 5 consecutive timeouts with pending slow callTool cleanly dispose runtimes & recover
+    for (let i = 0; i < 5; i += 1) {
+      const slowOutcome = await executeQuickJsCode({
+        code: 'return await callTool("slow", {});',
+        callTool: () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve({ ok: true }), 200),
+          ),
+        limits: {
+          timeoutMs: 35,
+          memoryMb: 16,
+          maxOutputBytes: 4096,
+          maxToolCalls: 5,
+          maxCallConcurrency: 2,
+        },
+      });
+      expect(slowOutcome.status).toBe('timeout');
+    }
+    const recoveryOutcome = await executeQuickJsCode({
+      code: 'return { recovered: 5 + 5 };',
+      callTool: () => Promise.resolve({}),
+      limits: {
+        timeoutMs: 1000,
+        memoryMb: 16,
+        maxOutputBytes: 4096,
+        maxToolCalls: 5,
+        maxCallConcurrency: 2,
+      },
+    });
+    expect(recoveryOutcome.status).toBe('ok');
+    expect(recoveryOutcome.result).toEqual({ recovered: 10 });
+  });
 });

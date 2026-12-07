@@ -792,12 +792,12 @@ describe('McpService & McpToolsService (Packet C)', () => {
     ).map((t) => t.name);
     expect(legacyToolNames).toContain('continuum_list_projects');
 
-    // Batch execute_code count > 5 is rejected fail-closed
+    // Batch execute_code count > 5 is rejected fail-closed (including whitespace-padded method or tool name)
     const oversizeExecuteBatch = Array.from({ length: 6 }, (_, i) => ({
       jsonrpc: '2.0',
       id: 100 + i,
-      method: 'tools/call',
-      params: { name: 'execute_code', arguments: { code: 'return 1;' } },
+      method: ' tools/call ',
+      params: { name: ' execute_code ', arguments: { code: 'return 1;' } },
     }));
     const batchDenied = await mcpService.handlePayload(
       readOnlyCtx,
