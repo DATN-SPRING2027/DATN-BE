@@ -145,7 +145,52 @@ function fixture() {
     locator: { kind: 'SECTION', value: 'runbook' },
   };
   const ai = {
-    request: jest.fn(() =>
+    request: jest.fn<
+      Promise<{
+        body: {
+          task: string;
+          answerStatus: string;
+          message: string;
+          sections: Array<{
+            text: string;
+            citations: Array<typeof citation>;
+            groundedInPackageContext?: boolean;
+          }>;
+          items?: Array<{
+            title: string;
+            body: string;
+            requirement: string;
+            sources: Array<{
+              kind: SourceRefDto['kind'];
+              id: string;
+              version: number;
+            }>;
+            citations: Array<typeof citation>;
+          }>;
+          coverage?: {
+            requestedSources: number;
+            includedSources: Array<{
+              kind: SourceRefDto['kind'];
+              id: string;
+              version: number;
+            }>;
+            skippedSources: Array<{
+              kind: SourceRefDto['kind'];
+              id: string;
+              version: number;
+            }>;
+            truncatedSources: Array<{
+              kind: SourceRefDto['kind'];
+              id: string;
+              version: number;
+            }>;
+            totalEvidenceUnits: number;
+            truncated: boolean;
+          };
+        };
+      }>,
+      [unknown]
+    >(() =>
       Promise.resolve({
         body: {
           task: 'QUESTION_ANSWER',
@@ -517,7 +562,7 @@ describe('Handover AI live authorization boundary (review round 2)', () => {
     expect(okResult.sections).toHaveLength(1);
     expect(okResult.sections[0]?.groundedInPackageContext).toBe(true);
     expect(JSON.stringify(okResult)).not.toContain('PRIVATE_UNCITED_MESSAGE');
-    const sentCalls = f.ai.request.mock.calls as Array<
+    const sentCalls = f.ai.request.mock.calls as unknown as Array<
       [{ body?: Record<string, unknown> }]
     >;
     expect(sentCalls[0]?.[0]?.body).toMatchObject({
