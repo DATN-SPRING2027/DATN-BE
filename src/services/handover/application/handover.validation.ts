@@ -7,7 +7,9 @@ import {
 import type {
   AcceptRequestDto,
   AcknowledgeRequestDto,
+  AutoBundleDeclaredGapDto,
   AutoBundleHandoverDto,
+  AutoBundlePreflightRequestDto,
   CancelRequestDto,
   CitationDto,
   CompleteRequestDto,
@@ -32,6 +34,7 @@ import type {
   SetSuccessorDto,
   SourceJobRequestDto,
   SourceRefDto,
+  SourceRefKind,
   StartTransferDto,
   SubmitEvidenceDto,
   TransferTaskInputDto,
@@ -39,6 +42,7 @@ import type {
 } from './handover.types';
 
 const ID_RE = /^[a-f0-9]{24}$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const UUID_V4_RE =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/;
 const ETAG_RE = /^"(handover|handover-followup):([a-f0-9]{24}):([1-9][0-9]*)"$/;
@@ -328,6 +332,9 @@ export function parseHandoverListQuery(query: Record<string, unknown>): {
   departingUserId?: string;
   successorUserId?: string;
   search?: string;
+  taskId?: string;
+  sourceKind?: SourceRefKind;
+  sourceId?: string;
 } {
   const obj = assertObject(
     query,
@@ -339,6 +346,9 @@ export function parseHandoverListQuery(query: Record<string, unknown>): {
       'departingUserId',
       'successorUserId',
       'search',
+      'taskId',
+      'sourceKind',
+      'sourceId',
     ],
     'query',
   );
@@ -402,6 +412,34 @@ export function parseHandoverListQuery(query: Record<string, unknown>): {
     }
   }
 
+  let taskId: string | undefined;
+  if (obj.taskId !== undefined) {
+    if (typeof obj.taskId !== 'string') {
+      badRequest('taskId must be a 24-character hex identifier.', 'taskId');
+    }
+    taskId = assertHexId(obj.taskId.trim().toLowerCase(), 'taskId');
+  }
+
+  let sourceKind: SourceRefKind | undefined;
+  if (obj.sourceKind !== undefined) {
+    if (
+      typeof obj.sourceKind !== 'string' ||
+      !SOURCE_KINDS.has(obj.sourceKind)
+    ) {
+      badRequest('Invalid sourceKind filter.', 'sourceKind');
+    }
+    sourceKind = obj.sourceKind as SourceRefKind;
+  }
+
+  let sourceId: string | undefined;
+  if (obj.sourceId !== undefined) {
+    const rawSourceId = assertString(obj.sourceId, 'sourceId', 1, 200).trim();
+    if (!rawSourceId) {
+      badRequest('sourceId must not be blank.', 'sourceId');
+    }
+    sourceId = rawSourceId.toLowerCase();
+  }
+
   return {
     cursor,
     limit,
@@ -410,6 +448,9 @@ export function parseHandoverListQuery(query: Record<string, unknown>): {
     ...(departingUserId ? { departingUserId } : {}),
     ...(successorUserId ? { successorUserId } : {}),
     ...(search ? { search } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(sourceKind ? { sourceKind } : {}),
+    ...(sourceId ? { sourceId } : {}),
   };
 }
 
@@ -1053,12 +1094,73 @@ export function validateQuestionRequest(value: unknown): QuestionRequestDto {
   };
 }
 
+function validateAutoBundleDeclaredGap(
+  value: unknown,
+  label = 'DeclaredGap',
+): AutoBundleDeclaredGapDto {
+  const obj = assertObject(
+    value,
+    ['itemId', 'reason', 'ownerUserId', 'dueAt'],
+    label,
+  );
+  const reason = assertString(obj.reason, `${label}.reason`, 1, 2000).trim();
+  if (!reason) {
+    badRequest(`${label}.reason must not be blank.`, `${label}.reason`);
+  }
+  return {
+    ...(obj.itemId !== undefined
+      ? { itemId: assertHexId(obj.itemId, `${label}.itemId`) }
+      : {}),
+    reason,
+    ownerUserId: assertHexId(obj.ownerUserId, `${label}.ownerUserId`),
+    dueAt: assertIsoDateTime(obj.dueAt, `${label}.dueAt`),
+  };
+}
+
+export function validateAutoBundlePreflightRequest(
+  value: unknown,
+): AutoBundlePreflightRequestDto {
+  const obj = assertObject(
+    value ?? {},
+    ['taskIds', 'selectedSources'],
+    'AutoBundlePreflight',
+  );
+  const out: AutoBundlePreflightRequestDto = {};
+  if (obj.taskIds !== undefined) {
+    out.taskIds = assertUniqueArray(
+      obj.taskIds,
+      'taskIds',
+      0,
+      100,
+      (entry, i) => assertHexId(entry, `taskIds[${i}]`),
+      (id) => id,
+    );
+  }
+  if (obj.selectedSources !== undefined) {
+    out.selectedSources = assertUniqueArray(
+      obj.selectedSources,
+      'selectedSources',
+      0,
+      100,
+      (entry, i) => validateSourceRef(entry, `selectedSources[${i}]`),
+      (s) => `${s.kind}:${s.id}:${s.version}`,
+    );
+  }
+  return out;
+}
+
 export function validateAutoBundleRequest(
   value: unknown,
 ): AutoBundleHandoverDto {
   const obj = assertObject(
     value ?? {},
-    ['taskIds', 'selectedSources'],
+    [
+      'taskIds',
+      'selectedSources',
+      'expectedPreflightHash',
+      'acknowledgeWarnings',
+      'declaredGaps',
+    ],
     'AutoBundleHandover',
   );
   const out: AutoBundleHandoverDto = {};
@@ -1080,6 +1182,34 @@ export function validateAutoBundleRequest(
       100,
       (entry, i) => validateSourceRef(entry, `selectedSources[${i}]`),
       (s) => `${s.kind}:${s.id}:${s.version}`,
+    );
+  }
+  if (obj.expectedPreflightHash !== undefined) {
+    if (
+      typeof obj.expectedPreflightHash !== 'string' ||
+      !SHA256_HEX_RE.test(obj.expectedPreflightHash)
+    ) {
+      badRequest(
+        'expectedPreflightHash must be a 64-character lowercase hex SHA-256 digest.',
+        'expectedPreflightHash',
+      );
+    }
+    out.expectedPreflightHash = obj.expectedPreflightHash;
+  }
+  if (obj.acknowledgeWarnings !== undefined) {
+    out.acknowledgeWarnings = assertBoolean(
+      obj.acknowledgeWarnings,
+      'acknowledgeWarnings',
+    );
+  }
+  if (obj.declaredGaps !== undefined) {
+    out.declaredGaps = assertUniqueArray(
+      obj.declaredGaps,
+      'declaredGaps',
+      0,
+      100,
+      (entry, i) => validateAutoBundleDeclaredGap(entry, `declaredGaps[${i}]`),
+      (g) => `${g.itemId ?? ''}:${g.ownerUserId}:${g.dueAt}:${g.reason}`,
     );
   }
   return out;

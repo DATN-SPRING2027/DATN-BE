@@ -647,6 +647,25 @@ export class HandoverWorkflowController {
     );
   }
 
+  @Post(':handoverId/auto-bundle/preflight')
+  @HttpCode(HttpStatus.OK)
+  preflightAutoBundleHandover(
+    @Param('projectId') projectId: string,
+    @Param('handoverId') handoverId: string,
+    @Body() body: unknown,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    return this.respond(response, () =>
+      this.workflowService.preflightAutoBundle(
+        projectId,
+        handoverId,
+        body,
+        this.extractHeaders(request),
+      ),
+    );
+  }
+
   @Post(':handoverId/auto-bundle')
   @HttpCode(HttpStatus.OK)
   autoBundleHandover(

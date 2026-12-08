@@ -41,121 +41,133 @@ const responseHeaders = [
   'x-request-id',
 ] as const;
 
-@Controller('handover/projects/:projectId/handovers')
+@Controller('handover')
 export class GatewayHandoverController {
   constructor(private readonly config: ConfigService) {}
 
-  @Get()
+  @Get('organizations/:organizationId/members/:userId/offboarding-summary')
+  getMemberOffboardingSummary(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Get('projects/:projectId/handovers')
   listHandovers(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post()
+  @Post('projects/:projectId/handovers')
   createHandover(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Get('departing-preview')
+  @Get('projects/:projectId/handovers/departing-preview')
   previewDepartingMember(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId')
+  @Get('projects/:projectId/handovers/:handoverId')
   getHandover(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Patch(':handoverId')
+  @Patch('projects/:projectId/handovers/:handoverId')
   updateHandoverMetadata(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Put(':handoverId/successor')
+  @Put('projects/:projectId/handovers/:handoverId/successor')
   setHandoverSuccessor(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Put(':handoverId/coordinator')
+  @Put('projects/:projectId/handovers/:handoverId/coordinator')
   setHandoverCoordinator(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId/draft')
+  @Get('projects/:projectId/handovers/:handoverId/draft')
   getHandoverDraft(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Put(':handoverId/draft')
+  @Put('projects/:projectId/handovers/:handoverId/draft')
   replaceHandoverDraft(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/source-proposals')
+  @Post('projects/:projectId/handovers/:handoverId/source-proposals')
   proposeHandoverSources(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/generations')
+  @Post('projects/:projectId/handovers/:handoverId/generations')
   generateHandoverDraft(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId/jobs/:jobId')
+  @Get('projects/:projectId/handovers/:handoverId/jobs/:jobId')
   getHandoverJob(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId/jobs/:jobId/candidates')
+  @Get('projects/:projectId/handovers/:handoverId/jobs/:jobId/candidates')
   getHandoverCandidates(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/jobs/:jobId/retry')
+  @Post('projects/:projectId/handovers/:handoverId/jobs/:jobId/retry')
   retryHandoverJob(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/revisions')
+  @Post('projects/:projectId/handovers/:handoverId/revisions')
   publishHandoverRevision(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId/revisions/:revisionId')
+  @Get('projects/:projectId/handovers/:handoverId/revisions/:revisionId')
   getHandoverRevision(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/acceptance')
+  @Post('projects/:projectId/handovers/:handoverId/acceptance')
   acceptHandoverPackage(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/questions')
+  @Post('projects/:projectId/handovers/:handoverId/questions')
   askHandoverQuestion(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/items/:itemId/acknowledgements')
+  @Post(
+    'projects/:projectId/handovers/:handoverId/items/:itemId/acknowledgements',
+  )
   acknowledgeHandoverItem(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId/items/:itemId/evidence')
+  @Get('projects/:projectId/handovers/:handoverId/items/:itemId/evidence')
   listItemEvidence(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/items/:itemId/evidence')
+  @Post('projects/:projectId/handovers/:handoverId/items/:itemId/evidence')
   submitHandoverEvidence(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/items/:itemId/evidence/:evidenceId/reviews')
+  @Post(
+    'projects/:projectId/handovers/:handoverId/items/:itemId/evidence/:evidenceId/reviews',
+  )
   reviewHandoverEvidence(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/items/:itemId/exceptions')
+  @Post('projects/:projectId/handovers/:handoverId/items/:itemId/exceptions')
   acceptOptionalHandoverGap(
     @Req() request: Request,
     @Res() response: Response,
@@ -163,7 +175,7 @@ export class GatewayHandoverController {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId/task-transfers')
+  @Get('projects/:projectId/handovers/:handoverId/task-transfers')
   listHandoverTaskTransfers(
     @Req() request: Request,
     @Res() response: Response,
@@ -171,7 +183,7 @@ export class GatewayHandoverController {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/task-transfers')
+  @Post('projects/:projectId/handovers/:handoverId/task-transfers')
   startHandoverTaskTransfer(
     @Req() request: Request,
     @Res() response: Response,
@@ -179,12 +191,14 @@ export class GatewayHandoverController {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId/task-transfers/:transferId')
+  @Get('projects/:projectId/handovers/:handoverId/task-transfers/:transferId')
   getHandoverTaskTransfer(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/task-transfers/:transferId/reconciliation')
+  @Post(
+    'projects/:projectId/handovers/:handoverId/task-transfers/:transferId/reconciliation',
+  )
   reconcileHandoverTaskTransfer(
     @Req() request: Request,
     @Res() response: Response,
@@ -192,37 +206,47 @@ export class GatewayHandoverController {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/completion')
+  @Post('projects/:projectId/handovers/:handoverId/completion')
   completeHandover(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/cancellation')
+  @Post('projects/:projectId/handovers/:handoverId/cancellation')
   cancelHandover(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Get(':handoverId/follow-ups')
+  @Get('projects/:projectId/handovers/:handoverId/follow-ups')
   listHandoverFollowUps(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/follow-ups/:followupId/resolution')
+  @Post(
+    'projects/:projectId/handovers/:handoverId/follow-ups/:followupId/resolution',
+  )
   resolveHandoverFollowUp(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/auto-bundle')
+  @Post('projects/:projectId/handovers/:handoverId/auto-bundle/preflight')
+  preflightAutoBundleHandover(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/handovers/:handoverId/auto-bundle')
   autoBundleHandover(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/quick-accept')
+  @Post('projects/:projectId/handovers/:handoverId/quick-accept')
   quickAcceptHandover(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);
   }
 
-  @Post(':handoverId/quick-transfer')
+  @Post('projects/:projectId/handovers/:handoverId/quick-transfer')
   quickTransferHandoverTasks(
     @Req() request: Request,
     @Res() response: Response,

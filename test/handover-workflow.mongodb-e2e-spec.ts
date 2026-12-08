@@ -3449,6 +3449,7 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
             version: '1',
           },
         ],
+        acknowledgeWarnings: true,
       })
       .expect(200);
 
@@ -3958,6 +3959,7 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       .send({
         taskIds: [taskQaId.toHexString()],
         selectedSources: [],
+        acknowledgeWarnings: true,
       })
       .expect(200);
     etag = bundleRes.headers['etag'];

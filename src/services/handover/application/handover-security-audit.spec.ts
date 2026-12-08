@@ -1298,7 +1298,11 @@ describe('Handover Security & Performance Audit Regressions', () => {
       await workflow.autoBundleAndPublish(
         projObj.toHexString(),
         handoverObj.toHexString(),
-        { taskIds: [], selectedSources: [docRef, reportRef] },
+        {
+          taskIds: [],
+          selectedSources: [docRef, reportRef],
+          acknowledgeWarnings: true,
+        },
         {
           idempotencyKey: randomUUID(),
           ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
@@ -1727,7 +1731,7 @@ describe('Handover Security & Performance Audit Regressions', () => {
       await workflow.autoBundleAndPublish(
         projObj.toHexString(),
         handoverObj.toHexString(),
-        { taskIds: [taskId], selectedSources: [] },
+        { taskIds: [taskId], selectedSources: [], acknowledgeWarnings: true },
         {
           idempotencyKey: randomUUID(),
           ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
