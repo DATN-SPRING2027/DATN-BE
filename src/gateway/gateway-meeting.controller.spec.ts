@@ -487,6 +487,20 @@ describe('GatewayModule Meet HTTP boundary & raw webhook preservation', () => {
           .expect(401);
       }
 
+      // Rolling-upgrade compatibility: Monolith continues accepting the deprecated
+      // /api/v1/internal/meetings/:meetingId/javis/ask path with identical auth checks.
+      await request(monolithApp.getHttpServer() as App)
+        .post('/api/v1/internal/meetings/507f1f77bcf86cd799439022/javis/ask')
+        .set('Authorization', `Bearer ${workerSecret}`)
+        .send(payload)
+        .expect(200);
+
+      await request(monolithApp.getHttpServer() as App)
+        .post('/api/v1/internal/meetings/507f1f77bcf86cd799439022/javis/ask')
+        .set('Authorization', 'Bearer wrong-secret')
+        .send(payload)
+        .expect(401);
+
       // Old double-prefixed standalone path must not exist
       await request(standaloneApp.getHttpServer() as App)
         .post('/internal/internal/meetings/507f1f77bcf86cd799439022/javis/ask')
