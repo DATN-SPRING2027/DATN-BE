@@ -232,7 +232,7 @@ paths:
       - $ref: '#/components/parameters/Handover'
       - $ref: '#/components/parameters/ExpectedOrganizationId'
     post:
-      description: Project Leader publishes a snapshot. Re-runs live preflight server-side before committing. Hard blockers (`HANDOVER_EMPTY_SCOPE`, `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, `SOURCE_VERSION_NOT_CURRENT`, `SOURCE_REVOKED`) return `422` and cannot be bypassed. Mismatched `expectedPreflightHash` returns `409 PREFLIGHT_STALE`; unacknowledged warnings return `409 PREFLIGHT_WARNINGS_UNACKNOWLEDGED` unless `acknowledgeWarnings: true`.
+      description: Project Leader publishes a snapshot. Re-runs live preflight server-side before committing. Hard blockers (`HANDOVER_EMPTY_SCOPE`, `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, `SOURCE_VERSION_NOT_CURRENT`, `SOURCE_REVOKED`, `SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER`) return `422` and cannot be bypassed. Mismatched `expectedPreflightHash` returns `409 PREFLIGHT_STALE`; unacknowledged warnings return `409 PREFLIGHT_WARNINGS_UNACKNOWLEDGED` unless `acknowledgeWarnings: true`.
       parameters: &command
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -272,7 +272,7 @@ paths:
         '409':
           description: Version, state, organization context, idempotency, `PREFLIGHT_STALE`, or `PREFLIGHT_WARNINGS_UNACKNOWLEDGED` conflict.
         '422':
-          description: Selection violates a non-bypassable workflow rule (`HANDOVER_EMPTY_SCOPE`, `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, `SOURCE_VERSION_NOT_CURRENT`, `SOURCE_REVOKED`, or `GAP_OWNER_NOT_ELIGIBLE`).
+          description: Selection violates a non-bypassable workflow rule (`HANDOVER_EMPTY_SCOPE`, `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, `SOURCE_VERSION_NOT_CURRENT`, `SOURCE_REVOKED`, `SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER`, or `GAP_OWNER_NOT_ELIGIBLE`).
         '428':
           description: Missing If-Match.
   /api/v1/handover/projects/{projectId}/handovers/{handoverId}/quick-transfer:

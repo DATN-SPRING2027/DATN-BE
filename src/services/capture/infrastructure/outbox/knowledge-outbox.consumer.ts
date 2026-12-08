@@ -580,7 +580,7 @@ interface LiveProjectDocument {
   documentType?: string;
   status?: string;
   currentVersionNumber?: number;
-  latestApprovedVersionNumber?: number;
+  latestApprovedVersionNumber?: number | null;
   createdByUserId?: Types.ObjectId;
   updatedByUserId?: Types.ObjectId;
   updatedAt?: Date | string;
@@ -1754,15 +1754,36 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           }
           if (
             typeof (documents as { updateOne?: unknown }).updateOne ===
-              'function' &&
-            (liveDoc.status === 'ARCHIVED' ||
-              liveDoc.currentVersionNumber === undefined ||
-              Number(liveDoc.currentVersionNumber) === version ||
-              latestApprovedVersion === null ||
-              latestApprovedVersion <= version)
+            'function'
           ) {
             await documents.updateOne(
-              { _id: liveDoc._id },
+              {
+                _id: liveDoc._id,
+                $and: [
+                  {
+                    $or: [
+                      { latestApprovedVersionNumber: { $exists: false } },
+                      { latestApprovedVersionNumber: null },
+                      { latestApprovedVersionNumber: { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { 'knowledgeSync.version': { $exists: false } },
+                      { 'knowledgeSync.version': null },
+                      { 'knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { status: 'ARCHIVED' },
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                      { 'knowledgeSync.version': version },
+                    ],
+                  },
+                ],
+              },
               { $set: { knowledgeSync: revokedSync } },
             );
           }
@@ -2451,10 +2472,36 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         {
           _id: new Types.ObjectId(reportId),
           ...(options?.allowOverwriteRevoked
-            ? {}
+            ? {
+                $and: [
+                  {
+                    $or: [
+                      {
+                        'provenance.knowledgeSync.version': { $exists: false },
+                      },
+                      { 'provenance.knowledgeSync.version': null },
+                      { 'provenance.knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                      {
+                        'provenance.knowledgeSync.version': version,
+                        status: { $ne: 'APPROVED' },
+                      },
+                    ],
+                  },
+                ],
+              }
             : {
                 'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
                 'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+                $or: [
+                  { currentVersionNumber: { $exists: false } },
+                  { currentVersionNumber: { $lte: version } },
+                ],
               }),
         },
         {
@@ -2883,7 +2930,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
     },
     noteId: string,
     version: number,
-    baseProv: Record<string, unknown>,
+    _baseProv: Record<string, unknown>,
     syncRecord: Record<string, unknown>,
     options?: { allowOverwriteRevoked?: boolean },
   ): Promise<void> {
@@ -2911,18 +2958,42 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         {
           _id: new Types.ObjectId(noteId),
           ...(options?.allowOverwriteRevoked
-            ? {}
+            ? {
+                $and: [
+                  {
+                    $or: [
+                      {
+                        'provenance.knowledgeSync.version': { $exists: false },
+                      },
+                      { 'provenance.knowledgeSync.version': null },
+                      { 'provenance.knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { deletedAt: { $ne: null } },
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                      {
+                        'provenance.knowledgeSync.version': version,
+                        'provenance.review.status': { $ne: 'APPROVED' },
+                      },
+                    ],
+                  },
+                ],
+              }
             : {
                 'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
                 'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+                $or: [
+                  { currentVersionNumber: { $exists: false } },
+                  { currentVersionNumber: { $lte: version } },
+                ],
               }),
         },
         {
           $set: {
-            provenance: {
-              ...baseProv,
-              knowledgeSync: syncRecord,
-            },
+            'provenance.knowledgeSync': syncRecord,
           },
         },
       );
@@ -3064,6 +3135,11 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           status: { $ne: 'ARCHIVED' },
           'knowledgeSync.status': { $ne: 'REVOKED' },
           'knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+          $or: [
+            { latestApprovedVersionNumber: { $exists: false } },
+            { latestApprovedVersionNumber: null },
+            { latestApprovedVersionNumber: { $lte: version } },
+          ],
         },
         { $set: { knowledgeSync: syncRecord } },
       );

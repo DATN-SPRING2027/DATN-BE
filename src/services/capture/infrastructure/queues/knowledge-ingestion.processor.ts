@@ -7,7 +7,10 @@ import {
 } from '../outbox/knowledge-outbox.consumer';
 import { QueueRuntime, type QueueJobData } from './queue-runtime';
 import { QUEUE_NAMES } from './queue.names';
-import { KNOWLEDGE_INGESTION_INITIAL_RETRY_MS } from './queue.policy';
+import {
+  buildKnowledgeIngestionJobId,
+  KNOWLEDGE_INGESTION_INITIAL_RETRY_MS,
+} from './queue.policy';
 
 const INGESTION_WORKER_CONCURRENCY = Math.max(
   1,
@@ -70,10 +73,13 @@ export class KnowledgeIngestionProcessor extends WorkerHost {
         'KNOWLEDGE_SOURCE_APPROVED';
       const retryVersion =
         retrySchedule?.version ?? Number(job.data?.payload?.version ?? 0);
-      const outboxSuffix = retrySchedule?.outboxId
-        ? `:${retrySchedule.outboxId}`
-        : '';
-      const retryJobId = `knowledge:${documentId}:${retryEvent}:v${retryVersion}${outboxSuffix}:retry:${retryAttempt}`;
+      const retryJobId = buildKnowledgeIngestionJobId({
+        documentId,
+        event: retryEvent,
+        version: retryVersion,
+        outboxId: retrySchedule?.outboxId,
+        retryAttempt,
+      });
 
       this.logger.warn(
         `knowledge_ingestion_worker_retry_scheduled (${documentId}, job=${String(job.id ?? '')}, delayMs=${delayMs}, nextJobId=${retryJobId})`,

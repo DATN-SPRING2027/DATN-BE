@@ -43,6 +43,7 @@ import {
   QUEUE_NAMES,
   type CaptureQueuePublisher,
 } from '../infrastructure/queues/queue.names';
+import { buildKnowledgeIngestionJobId } from '../infrastructure/queues/queue.policy';
 import {
   isDocumentStorageKeyInScope,
   ProjectDocumentStorage,
@@ -84,7 +85,7 @@ import type {
   BulkTaskNoteGovernanceAction,
   BulkWorkReportGovernanceAction,
   CaptureRequestHeaders,
-  ContinuumKnowledgeSourceRef,
+  ContinuumSourceResolutionResult,
   AiChatProjectDocumentReadinessStatus,
   AiChatProjectDocumentSourceRecord,
   AiChatProjectDocumentSourcesResponse,
@@ -11141,14 +11142,12 @@ export class WorkNotesService {
     retryAttempt?: number,
   ): Promise<void> {
     if (!this.queueRuntime) return;
-    // BE-REL-001: Initial dispatch uses deterministic jobId without Date.now();
+    // BE-REL-001: Initial dispatch uses deterministic colon-free BullMQ jobId without Date.now();
     // retries append an attempt-scoped suffix so BullMQ does not deduplicate against retained jobs.
-    const attemptSuffix =
+    const hasRetryAttempt =
       typeof retryAttempt === 'number' &&
       Number.isInteger(retryAttempt) &&
-      retryAttempt > 0
-        ? `:retry:${retryAttempt}`
-        : '';
+      retryAttempt > 0;
     await this.queueRuntime
       .add(
         QUEUE_NAMES.ingestion,
@@ -11159,12 +11158,17 @@ export class WorkNotesService {
             projectId,
             documentId,
             version,
-            ...(attemptSuffix ? { retryAttempt } : {}),
+            ...(hasRetryAttempt ? { retryAttempt } : {}),
           },
           ...(requestId ? { requestId } : {}),
         },
         {
-          jobId: `knowledge:${documentId}:${event}:v${version}${attemptSuffix}`,
+          jobId: buildKnowledgeIngestionJobId({
+            documentId,
+            event,
+            version,
+            ...(hasRetryAttempt ? { retryAttempt } : {}),
+          }),
         },
       )
       .catch(() => undefined);
@@ -13046,9 +13050,12 @@ export class WorkNotesService {
   }
 
   /**
-   * G07: Resolve a SAG internal `document_id` back to its authorized Continuum source
+   * G07: Resolve a SAG internal `document_id` back to its Continuum source
    * strictly scoped to `(organizationId, projectId)` and the live viewer's ACL.
-   * Returns `null` if missing, cross-project, or unauthorized (zero existence leak).
+   * Explicitly distinguishes:
+   * - `AUTHORIZED`: verified Continuum source (with `isRevoked` flag for stale-cache redaction)
+   * - `DENIED`: Continuum source exists or caller scope is unauthorized (caller MUST fail closed!)
+   * - `NOT_CONTINUUM_SOURCE`: verified not backed by any Continuum Capture entity
    */
   async resolveContinuumSourceBySagDocumentId(params: {
     organizationId: string;
@@ -13061,17 +13068,19 @@ export class WorkNotesService {
       isManager: boolean;
       isProjectMember: boolean;
     };
-  }): Promise<ContinuumKnowledgeSourceRef | null> {
+  }): Promise<ContinuumSourceResolutionResult> {
     const sagDocId = params.sagDocumentId.trim();
+    if (!sagDocId) {
+      return { outcome: 'NOT_CONTINUUM_SOURCE' };
+    }
     if (
-      !sagDocId ||
       sagDocId.length > 160 ||
       !params.viewer.isProjectMember ||
       !validId(params.organizationId) ||
       !validId(params.projectId) ||
       !validId(params.viewer.userId)
     ) {
-      return null;
+      return { outcome: 'DENIED' };
     }
 
     const db = this.database();
@@ -13115,22 +13124,28 @@ export class WorkNotesService {
             isKnowledgeSyncRevoked(parentDoc.knowledgeSync));
         if (isRevoked) {
           return {
-            kind: 'PROJECT_DOCUMENT',
-            id: String(parentDoc._id),
-            version: versionNo,
-            status: docStatus === 'ARCHIVED' ? 'ARCHIVED' : 'REVOKED',
-            isRevoked: true,
+            outcome: 'AUTHORIZED',
+            source: {
+              kind: 'PROJECT_DOCUMENT',
+              id: String(parentDoc._id),
+              version: versionNo,
+              status: docStatus === 'ARCHIVED' ? 'ARCHIVED' : 'REVOKED',
+              isRevoked: true,
+            },
           };
         }
         return {
-          kind: 'PROJECT_DOCUMENT',
-          id: String(parentDoc._id),
-          version: versionNo,
-          ...(text(matchedVersion.title) || text(parentDoc.title)
-            ? { title: text(matchedVersion.title) || text(parentDoc.title) }
-            : {}),
-          ...(docStatus ? { status: docStatus } : {}),
-          isRevoked: false,
+          outcome: 'AUTHORIZED',
+          source: {
+            kind: 'PROJECT_DOCUMENT',
+            id: String(parentDoc._id),
+            version: versionNo,
+            ...(text(matchedVersion.title) || text(parentDoc.title)
+              ? { title: text(matchedVersion.title) || text(parentDoc.title) }
+              : {}),
+            ...(docStatus ? { status: docStatus } : {}),
+            isRevoked: false,
+          },
         };
       }
     }
@@ -13157,20 +13172,26 @@ export class WorkNotesService {
         isKnowledgeSyncRevoked(matchedDoc.knowledgeSync);
       if (isRevoked) {
         return {
-          kind: 'PROJECT_DOCUMENT',
-          id: String(matchedDoc._id),
-          version: versionNo,
-          status: docStatus === 'ARCHIVED' ? 'ARCHIVED' : 'REVOKED',
-          isRevoked: true,
+          outcome: 'AUTHORIZED',
+          source: {
+            kind: 'PROJECT_DOCUMENT',
+            id: String(matchedDoc._id),
+            version: versionNo,
+            status: docStatus === 'ARCHIVED' ? 'ARCHIVED' : 'REVOKED',
+            isRevoked: true,
+          },
         };
       }
       return {
-        kind: 'PROJECT_DOCUMENT',
-        id: String(matchedDoc._id),
-        version: versionNo,
-        ...(text(matchedDoc.title) ? { title: text(matchedDoc.title) } : {}),
-        ...(docStatus ? { status: docStatus } : {}),
-        isRevoked: false,
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: String(matchedDoc._id),
+          version: versionNo,
+          ...(text(matchedDoc.title) ? { title: text(matchedDoc.title) } : {}),
+          ...(docStatus ? { status: docStatus } : {}),
+          isRevoked: false,
+        },
       };
     }
 
@@ -13202,26 +13223,34 @@ export class WorkNotesService {
         isKnowledgeSyncRevoked(rawProv.knowledgeSync);
       if (isRevoked) {
         return {
-          kind: 'WORK_NOTE',
-          id: String(matchedNote._id),
-          version: versionNo,
-          ...(idText(matchedNote.taskId)
-            ? { taskId: idText(matchedNote.taskId) }
-            : {}),
-          status: 'REVOKED',
-          isRevoked: true,
+          outcome: 'AUTHORIZED',
+          source: {
+            kind: 'WORK_NOTE',
+            id: String(matchedNote._id),
+            version: versionNo,
+            ...(idText(matchedNote.taskId)
+              ? { taskId: idText(matchedNote.taskId) }
+              : {}),
+            status: 'REVOKED',
+            isRevoked: true,
+          },
         };
       }
       return {
-        kind: 'WORK_NOTE',
-        id: String(matchedNote._id),
-        version: versionNo,
-        ...(text(matchedNote.title) ? { title: text(matchedNote.title) } : {}),
-        ...(idText(matchedNote.taskId)
-          ? { taskId: idText(matchedNote.taskId) }
-          : {}),
-        status: reviewStatus || 'APPROVED',
-        isRevoked: false,
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_NOTE',
+          id: String(matchedNote._id),
+          version: versionNo,
+          ...(text(matchedNote.title)
+            ? { title: text(matchedNote.title) }
+            : {}),
+          ...(idText(matchedNote.taskId)
+            ? { taskId: idText(matchedNote.taskId) }
+            : {}),
+          status: reviewStatus || 'APPROVED',
+          isRevoked: false,
+        },
       };
     }
 
@@ -13245,7 +13274,7 @@ export class WorkNotesService {
         isProjectMember: params.viewer.isProjectMember,
       };
       if (!this.canViewWorkReportRow(viewerActor, matchedReport)) {
-        return null;
+        return { outcome: 'DENIED' };
       }
       const rawProv =
         matchedReport.provenance &&
@@ -13263,25 +13292,31 @@ export class WorkNotesService {
         isKnowledgeSyncRevoked(rawProv.knowledgeSync);
       if (isRevoked) {
         return {
-          kind: 'WORK_REPORT',
-          id: String(matchedReport._id),
-          version: versionNo,
-          status: 'REVOKED',
-          isRevoked: true,
+          outcome: 'AUTHORIZED',
+          source: {
+            kind: 'WORK_REPORT',
+            id: String(matchedReport._id),
+            version: versionNo,
+            status: 'REVOKED',
+            isRevoked: true,
+          },
         };
       }
       return {
-        kind: 'WORK_REPORT',
-        id: String(matchedReport._id),
-        version: versionNo,
-        ...(text(matchedReport.title)
-          ? { title: text(matchedReport.title) }
-          : {}),
-        status: reportStatus,
-        isRevoked: false,
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_REPORT',
+          id: String(matchedReport._id),
+          version: versionNo,
+          ...(text(matchedReport.title)
+            ? { title: text(matchedReport.title) }
+            : {}),
+          status: reportStatus,
+          isRevoked: false,
+        },
       };
     }
 
-    return null;
+    return { outcome: 'NOT_CONTINUUM_SOURCE' };
   }
 }

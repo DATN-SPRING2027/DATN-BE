@@ -7758,7 +7758,33 @@ export class HandoverWorkflowService {
       }
     }
 
-    // 4. Evaluate recipient readability (assigned successor B or least-privilege project member)
+    // 4. Always validate assigned successor active project membership independent of source count,
+    //    then evaluate recipient readability (assigned successor B or least-privilege project member)
+    let successorScope: {
+      isProjectMember: boolean;
+      isProjectLeader: boolean;
+    } | null = null;
+    let successorNotActiveMember = false;
+    if (
+      successorUserId &&
+      typeof this.iamScope?.resolveActiveProjectMemberScope === 'function'
+    ) {
+      successorScope = await this.iamScope.resolveActiveProjectMemberScope(
+        actor.organizationId,
+        actor.projectId,
+        successorUserId,
+      );
+      if (!successorScope?.isProjectMember) {
+        successorNotActiveMember = true;
+        hardBlockers.push({
+          code: 'SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER',
+          severity: 'HARD_BLOCKER',
+          message:
+            'The assigned successor is no longer an active member of this project and cannot accept the handover package.',
+        });
+      }
+    }
+
     let bundleRecipientSourceMap = new Map<string, EvaluatedHandoverSource>();
     if (normalizedSelectedSources.length > 0) {
       const hasSourceEvaluator =
@@ -7767,20 +7793,16 @@ export class HandoverWorkflowService {
         typeof this.sourcesService?.evaluateSourceRefsMap === 'function';
       if (hasSourceEvaluator) {
         if (successorUserId) {
-          const successorScope =
-            typeof this.iamScope?.resolveActiveProjectMemberScope === 'function'
-              ? await this.iamScope.resolveActiveProjectMemberScope(
-                  actor.organizationId,
-                  actor.projectId,
-                  successorUserId,
-                )
-              : { isProjectMember: false, isProjectLeader: false };
-          if (successorScope.isProjectMember) {
+          const resolvedSuccessorScope = successorScope ?? {
+            isProjectMember: false,
+            isProjectLeader: false,
+          };
+          if (resolvedSuccessorScope.isProjectMember) {
             const [succMap] = await this.evaluateSourceRefsForViewers(
               [
                 {
                   ...viewer,
-                  ...successorScope,
+                  ...resolvedSuccessorScope,
                   userId: successorUserId,
                 },
               ],
@@ -7994,6 +8016,7 @@ export class HandoverWorkflowService {
       canonicalizeJson({
         departingUserId: departingLower,
         successorUserId: successorUserId?.toLowerCase() ?? null,
+        successorNotActiveMember,
         selectedTasks: [...validTaskMeta]
           .map((t) => ({
             taskId: t.taskId,

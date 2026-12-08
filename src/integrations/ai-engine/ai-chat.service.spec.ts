@@ -5,6 +5,7 @@ import {
   BadRequestException,
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { AiChatService } from './ai-chat.service';
@@ -2011,12 +2012,15 @@ describe('AiChatService', () => {
 
     // 1. Authorized document source -> continuumSource attached
     resolveContinuumSourceBySagDocumentId.mockResolvedValueOnce({
-      kind: 'PROJECT_DOCUMENT',
-      id: '507f1f77bcf86cd799439099',
-      version: 2,
-      title: 'Architecture Spec',
-      status: 'APPROVED',
-      isRevoked: false,
+      outcome: 'AUTHORIZED',
+      source: {
+        kind: 'PROJECT_DOCUMENT',
+        id: '507f1f77bcf86cd799439099',
+        version: 2,
+        title: 'Architecture Spec',
+        status: 'APPROVED',
+        isRevoked: false,
+      },
     });
     const enriched = (await service.getKnowledgeUniverseUnit(
       { authorization: 'Bearer tok' },
@@ -2034,23 +2038,55 @@ describe('AiChatService', () => {
     });
     expect(enriched.content).toBe('Authoritative architecture section.');
 
-    // 2. Unauthorized/missing/cross-project -> continuumSource omitted cleanly
-    resolveContinuumSourceBySagDocumentId.mockResolvedValueOnce(null);
-    const hidden = (await service.getKnowledgeUniverseUnit(
+    // 2a. External / non-Continuum SAG source -> continuumSource omitted cleanly and SAG body preserved
+    resolveContinuumSourceBySagDocumentId.mockResolvedValueOnce({
+      outcome: 'NOT_CONTINUUM_SOURCE',
+    });
+    const externalUnit = (await service.getKnowledgeUniverseUnit(
       { authorization: 'Bearer tok' },
       projectId,
       'ku_1',
       'v1',
     )) as Record<string, unknown>;
-    expect(hidden).not.toHaveProperty('continuumSource');
+    expect(externalUnit).not.toHaveProperty('continuumSource');
+    expect(externalUnit.content).toBe('Authoritative architecture section.');
+
+    // 2b. Denied Continuum source (e.g. peer private Work Report) -> fail closed with 403, NEVER leak SAG body
+    resolveContinuumSourceBySagDocumentId.mockResolvedValueOnce({
+      outcome: 'DENIED',
+    });
+    await expect(
+      service.getKnowledgeUniverseUnit(
+        { authorization: 'Bearer tok' },
+        projectId,
+        'ku_1',
+        'v1',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 2c. Resolver lookup error (DB unavailable / timeout) -> fail closed with 503, NEVER fall back to returning SAG body
+    resolveContinuumSourceBySagDocumentId.mockRejectedValueOnce(
+      new Error('Mongo topology closed'),
+    );
+    await expect(
+      service.getKnowledgeUniverseUnit(
+        { authorization: 'Bearer tok' },
+        projectId,
+        'ku_1',
+        'v1',
+      ),
+    ).rejects.toThrow(ServiceUnavailableException);
 
     // 3. Revoked source -> ALL content/metadata redacted (label, heading, document_name, source_name, entities, synapses, evidence), isRevoked: true, zero leaks
     resolveContinuumSourceBySagDocumentId.mockResolvedValueOnce({
-      kind: 'PROJECT_DOCUMENT',
-      id: '507f1f77bcf86cd799439099',
-      version: 2,
-      status: 'REVOKED',
-      isRevoked: true,
+      outcome: 'AUTHORIZED',
+      source: {
+        kind: 'PROJECT_DOCUMENT',
+        id: '507f1f77bcf86cd799439099',
+        version: 2,
+        status: 'REVOKED',
+        isRevoked: true,
+      },
     });
     const revoked = (await service.getKnowledgeUniverseUnit(
       { authorization: 'Bearer tok' },

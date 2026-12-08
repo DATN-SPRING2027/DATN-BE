@@ -1671,15 +1671,27 @@ export class AiChatService {
     if (!sagDocumentId) {
       return body;
     }
-    const targetProjectId =
-      session.resolvedProjectId !== AI_CHAT_ALL_PROJECTS_ID
-        ? session.resolvedProjectId
-        : typeof bodyRecord.project_id === 'string' &&
-            session.allowedProjectIds.includes(bodyRecord.project_id)
-          ? bodyRecord.project_id
+    let targetProjectId: string;
+    if (session.resolvedProjectId !== AI_CHAT_ALL_PROJECTS_ID) {
+      targetProjectId = session.resolvedProjectId;
+    } else {
+      const bodyProjectId =
+        typeof bodyRecord.project_id === 'string'
+          ? bodyRecord.project_id.trim()
           : '';
-    if (!targetProjectId) {
-      return body;
+      if (!bodyProjectId) {
+        throw new ServiceUnavailableException({
+          code: 'KNOWLEDGE_SOURCE_AUTHORIZATION_UNAVAILABLE',
+          message: 'Unable to determine project scope for knowledge source.',
+        });
+      }
+      if (!session.allowedProjectIds.includes(bodyProjectId)) {
+        throw new ForbiddenException({
+          code: 'KNOWLEDGE_SOURCE_FORBIDDEN',
+          message: 'You do not have permission to view this knowledge source.',
+        });
+      }
+      targetProjectId = bodyProjectId;
     }
 
     const sagVersionNo =
@@ -1688,8 +1700,11 @@ export class AiChatService {
         ? bodyRecord.version_no
         : undefined;
 
-    const continuumSource = await this.workNotes
-      .resolveContinuumSourceBySagDocumentId({
+    let resolution: Awaited<
+      ReturnType<WorkNotesService['resolveContinuumSourceBySagDocumentId']>
+    >;
+    try {
+      resolution = await this.workNotes.resolveContinuumSourceBySagDocumentId({
         organizationId: session.organizationId,
         projectId: targetProjectId,
         sagDocumentId,
@@ -1700,12 +1715,26 @@ export class AiChatService {
           isManager: session.isManager,
           isProjectMember: true,
         },
-      })
-      .catch(() => null);
+      });
+    } catch {
+      throw new ServiceUnavailableException({
+        code: 'KNOWLEDGE_SOURCE_AUTHORIZATION_UNAVAILABLE',
+        message: 'Unable to verify knowledge source authorization.',
+      });
+    }
 
-    if (!continuumSource) {
+    if (resolution.outcome === 'DENIED') {
+      throw new ForbiddenException({
+        code: 'KNOWLEDGE_SOURCE_FORBIDDEN',
+        message: 'You do not have permission to view this knowledge source.',
+      });
+    }
+
+    if (resolution.outcome === 'NOT_CONTINUUM_SOURCE') {
       return body;
     }
+
+    const continuumSource = resolution.source;
     if (continuumSource.isRevoked) {
       // Do not leak revoked content or metadata even if SAG's universe snapshot cache is briefly stale.
       return {

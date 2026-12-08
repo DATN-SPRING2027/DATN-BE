@@ -17,6 +17,11 @@ export interface ContinuumKnowledgeSourceRef {
   isRevoked?: boolean;
 }
 
+export type ContinuumSourceResolutionResult =
+  | { outcome: 'AUTHORIZED'; source: ContinuumKnowledgeSourceRef }
+  | { outcome: 'DENIED' }
+  | { outcome: 'NOT_CONTINUUM_SOURCE' };
+
 export type DocumentType =
   | 'MVP'
   | 'DATABASE_DESIGN'

@@ -2263,5 +2263,175 @@ describe('Wave 2 Handover Backend — G01 Preflight, G02 Post-Acceptance Workspa
       );
       expect(revokedRes.body).toEqual({ data: [], nextCursor: null });
     });
+
+    it('blocks tasks-only preflight and auto-bundle publish with 422 SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER when assigned successor left the project', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const leaderId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const departedSuccessorId = oid().toHexString();
+      const taskId = oid().toHexString();
+
+      const actor = makeActor({
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      });
+      const handover: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: departedSuccessorId,
+        title: 'Tasks-Only Departed Successor Handover',
+        targetCompletionDate: new Date('2026-12-30T00:00:00.000Z'),
+        status: 'OPEN',
+        version: 1,
+        draftVersion: 0,
+        assignmentVersion: 1,
+        publishedRevisionId: null,
+        selectedSources: [],
+        selectedTasks: [
+          {
+            taskId: new Types.ObjectId(taskId),
+            expectedVersion: 1,
+            expectedAssigneeId: departingId,
+          },
+        ],
+        createdBy: leaderId,
+        createdAt: new Date('2026-12-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-12-01T00:00:00.000Z'),
+      };
+
+      const repo = {
+        findExistingOperation: jest.fn().mockResolvedValue(null),
+        assertIdempotencyMatchOrReplay: jest.fn().mockReturnValue('NEW'),
+        assertRevisionSnapshotWithinLimit: jest.fn(),
+        createOrClaimCommandOperation: jest.fn().mockResolvedValue(undefined),
+        appendAuditAndOutbox: jest.fn().mockResolvedValue(undefined),
+        withTransaction: async <T>(fn: (s: null) => Promise<T>) => fn(null),
+        handovers: {
+          findOne: jest.fn(() => makeQuery(handover)),
+          updateOne: jest.fn().mockResolvedValue({ matchedCount: 1 }),
+        },
+        operations: { find: jest.fn(() => makeQuery([])) },
+        revisions: {
+          findOne: jest.fn(() => makeQuery(null)),
+          create: jest.fn().mockResolvedValue([]),
+        },
+        draftItems: {
+          deleteMany: jest.fn().mockResolvedValue({}),
+          create: jest.fn().mockResolvedValue([]),
+        },
+        followUps: { countDocuments: jest.fn().mockResolvedValue(0) },
+      };
+
+      const iamScope = {
+        assertValidCsrf: jest.fn(),
+        authenticateActor: jest.fn().mockResolvedValue({ id: leaderId }),
+        resolveProjectActorContext: jest.fn().mockResolvedValue(actor),
+        assertEligibleActiveProjectMember: jest
+          .fn()
+          .mockResolvedValue(undefined),
+        resolveActiveProjectMemberScope: jest.fn().mockResolvedValue({
+          isProjectMember: false,
+          isProjectLeader: false,
+        }),
+      };
+
+      const taskAssignment = {
+        inspectTasksCurrentState: jest.fn().mockResolvedValue(
+          new Map([
+            [
+              taskId,
+              {
+                exists: true,
+                version: 1,
+                assigneeId: departingId,
+                status: 'IN_PROGRESS',
+                key: 'OPS-99',
+                title: 'Rotate webhook secret',
+                priority: 'MEDIUM',
+              },
+            ],
+          ]),
+        ),
+      };
+
+      const sourcesService = {
+        countConfirmedNotesByTaskIds: jest
+          .fn()
+          .mockResolvedValue(new Map([[taskId, 1]])),
+        evaluateSourceRefsMapForViewers: jest.fn(),
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        sourcesService as never,
+        taskAssignment as never,
+        {} as never,
+        {
+          verifiedTaskDispositions: jest.fn().mockResolvedValue(new Map()),
+        } as never,
+      );
+
+      // 1. Live preflight on tasks-only bundle (selectedSources: []) MUST block with SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER
+      const pre = await workflow.preflightAutoBundle(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        { taskIds: [taskId], selectedSources: [] },
+        {},
+      );
+      expect(iamScope.resolveActiveProjectMemberScope).toHaveBeenCalledWith(
+        orgObj.toHexString(),
+        projObj.toHexString(),
+        departedSuccessorId,
+      );
+      expect(pre.body.readyToPublish).toBe(false);
+      expect(pre.body.hardBlockers).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER',
+            severity: 'HARD_BLOCKER',
+          }),
+        ]),
+      );
+
+      // 2. Auto-bundle publish cannot bypass the hard blocker even with acknowledgeWarnings + matching preflightHash
+      let publishErr: unknown;
+      try {
+        await workflow.autoBundleAndPublish(
+          projObj.toHexString(),
+          handoverObj.toHexString(),
+          {
+            taskIds: [taskId],
+            selectedSources: [],
+            expectedPreflightHash: pre.body.preflightHash,
+            acknowledgeWarnings: true,
+          },
+          {
+            idempotencyKey: randomUUID(),
+            ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+          },
+        );
+      } catch (err) {
+        publishErr = err;
+      }
+      expect(publishErr).toBeInstanceOf(UnprocessableEntityException);
+      expect(
+        (publishErr as UnprocessableEntityException).getResponse() as {
+          code: string;
+        },
+      ).toMatchObject({
+        code: 'SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER',
+      });
+      expect(repo.revisions.create).not.toHaveBeenCalled();
+    });
   });
 });

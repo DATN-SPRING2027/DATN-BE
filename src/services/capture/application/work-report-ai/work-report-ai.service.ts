@@ -21,6 +21,7 @@ import {
   QUEUE_NAMES,
   type CaptureQueuePublisher,
 } from '../../infrastructure/queues/queue.names';
+import { buildKnowledgeIngestionJobId } from '../../infrastructure/queues/queue.policy';
 import { SensitiveDataBlockedException } from '../work-note-agent/security/llm-security-gateway';
 import { WorkNotesAuthorizationService } from '../work-notes-authorization.service';
 import {
@@ -1062,7 +1063,12 @@ export class WorkReportAiService {
             },
           },
           {
-            jobId: `knowledge:${params.reportId}:KNOWLEDGE_SOURCE_REPLACED:v${params.reportVersion}:links:${verifiedTaskLinksHash}`,
+            jobId: buildKnowledgeIngestionJobId({
+              documentId: params.reportId,
+              event: 'KNOWLEDGE_SOURCE_REPLACED',
+              version: params.reportVersion,
+              extraSegment: `links-${verifiedTaskLinksHash}`,
+            }),
           },
         )
         .catch(() => undefined);

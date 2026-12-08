@@ -2,7 +2,7 @@ import {
   ForbiddenException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import type { Job } from 'bullmq';
+import { Job as BullMqJob } from 'bullmq';
 import type { Request } from 'express';
 import { Types, type Connection } from 'mongoose';
 import type { AuditService } from '../infrastructure/audit/audit.service';
@@ -17,6 +17,7 @@ import type {
   QueueRuntime,
 } from '../infrastructure/queues/queue-runtime';
 import { QUEUE_NAMES } from '../infrastructure/queues/queue.names';
+import { buildKnowledgeIngestionJobId } from '../infrastructure/queues/queue.policy';
 import { WorkNotesController } from '../controllers/work-notes.controller';
 import type { WorkNotesAuthorizationService } from './work-notes-authorization.service';
 import { WorkNotesService } from './work-notes.service';
@@ -886,8 +887,9 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
       expect(queueCall[0]).toBe(QUEUE_NAMES.ingestion);
       expect(queueCall[1]).toBe('knowledge-outbox-sync');
       expect(queueCall[3].jobId).toBe(
-        `knowledge:${docId}:KNOWLEDGE_SOURCE_REVOKED:v2`,
+        `knowledge-${docId}-KNOWLEDGE_SOURCE_REVOKED-v2`,
       );
+      expect(queueCall[3].jobId).not.toContain(':');
     });
   });
 
@@ -918,13 +920,13 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
 
       const processor = new KnowledgeIngestionProcessor(consumer, queueRuntime);
       const result = await processor.process({
-        id: `knowledge:${docId}:KNOWLEDGE_SOURCE_APPROVED:v3`,
+        id: `knowledge-${docId}-KNOWLEDGE_SOURCE_APPROVED-v3`,
         data: {
           event: 'KNOWLEDGE_SOURCE_APPROVED',
           payload: { projectId, documentId: docId, version: 3 },
           requestId: 'req-123',
         },
-      } as unknown as Job<QueueJobData>);
+      } as unknown as BullMqJob<QueueJobData>);
 
       expect(result).toEqual({ documentId: docId, outcomes: ['RETRY'] });
       expect(queueAdd).toHaveBeenCalledTimes(1);
@@ -939,10 +941,86 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
         retryAttempt: 2,
       });
       expect(jobOpts.jobId).toBe(
-        `knowledge:${docId}:KNOWLEDGE_SOURCE_APPROVED:v3:${outboxId}:retry:2`,
+        `knowledge-${docId}-KNOWLEDGE_SOURCE_APPROVED-v3-${outboxId}-retry-2`,
       );
+      expect(jobOpts.jobId).not.toContain(':');
       expect(jobOpts.delay).toBeGreaterThanOrEqual(17_000);
       expect(jobOpts.attempts).toBe(1);
+    });
+
+    it('generates custom BullMQ jobIds accepted by the real installed bullmq Job validator (zero colons)', () => {
+      const mockQueue = {
+        opts: {},
+        prefix: 'bull',
+        name: QUEUE_NAMES.ingestion,
+        keys: {
+          wait: `bull:${QUEUE_NAMES.ingestion}:wait`,
+          delayed: `bull:${QUEUE_NAMES.ingestion}:delayed`,
+          active: `bull:${QUEUE_NAMES.ingestion}:active`,
+        },
+        toKey: (key: string) => `bull:${QUEUE_NAMES.ingestion}:${key}`,
+      };
+      const outboxId = '700000000000000000000099';
+      const validIds = [
+        buildKnowledgeIngestionJobId({
+          documentId: docId,
+          event: 'KNOWLEDGE_SOURCE_APPROVED',
+          version: 1,
+        }),
+        buildKnowledgeIngestionJobId({
+          documentId: docId,
+          event: 'KNOWLEDGE_SOURCE_REVOKED',
+          version: 2,
+          outboxId,
+        }),
+        buildKnowledgeIngestionJobId({
+          documentId: docId,
+          event: 'KNOWLEDGE_SOURCE_APPROVED',
+          version: 3,
+          outboxId,
+          retryAttempt: 2,
+        }),
+        buildKnowledgeIngestionJobId({
+          documentId: reportId,
+          event: 'KNOWLEDGE_SOURCE_REPLACED',
+          version: 4,
+          extraSegment: 'report-123',
+        }),
+      ];
+
+      for (const jobId of validIds) {
+        expect(jobId).not.toContain(':');
+        const job = new BullMqJob(
+          mockQueue as never,
+          'knowledge-outbox-sync',
+          { event: 'KNOWLEDGE_SOURCE_APPROVED' },
+          { jobId },
+        );
+        expect(() =>
+          (
+            job as unknown as {
+              validateOptions: (jobData: unknown) => void;
+            }
+          ).validateOptions(job.asJSON()),
+        ).not.toThrow();
+      }
+
+      // Contrast check: confirm the real bullmq validator rejects the legacy colon-delimited retry jobId.
+      const legacyRetryJob = new BullMqJob(
+        mockQueue as never,
+        'knowledge-outbox-sync',
+        { event: 'KNOWLEDGE_SOURCE_APPROVED' },
+        {
+          jobId: `knowledge:${docId}:KNOWLEDGE_SOURCE_APPROVED:v3:${outboxId}:retry:2`,
+        },
+      );
+      expect(() =>
+        (
+          legacyRetryJob as unknown as {
+            validateOptions: (jobData: unknown) => void;
+          }
+        ).validateOptions(legacyRetryJob.asJSON()),
+      ).toThrow('Custom Id cannot contain :');
     });
 
     it('attaches outbox failure telemetry on listTaskNotes & listProjectTaskNotes so FAILED approved notes show canRetry for reviewers', async () => {
@@ -1267,12 +1345,15 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
         },
       });
       expect(resolvedDoc).toEqual({
-        kind: 'PROJECT_DOCUMENT',
-        id: docId,
-        version: 2,
-        title: 'Architecture Spec v2',
-        status: 'APPROVED',
-        isRevoked: false,
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: docId,
+          version: 2,
+          title: 'Architecture Spec v2',
+          status: 'APPROVED',
+          isRevoked: false,
+        },
       });
 
       const resolvedNote = await service.resolveContinuumSourceBySagDocumentId({
@@ -1287,16 +1368,19 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
         },
       });
       expect(resolvedNote).toEqual({
-        kind: 'WORK_NOTE',
-        id: noteId,
-        version: 1,
-        title: 'Redis Cache Note',
-        taskId,
-        status: 'APPROVED',
-        isRevoked: false,
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_NOTE',
+          id: noteId,
+          version: 1,
+          title: 'Redis Cache Note',
+          taskId,
+          status: 'APPROVED',
+          isRevoked: false,
+        },
       });
 
-      // Regular MEMBER cannot see another member's Work Report!
+      // Regular MEMBER cannot see another member's Work Report -> explicit DENIED outcome!
       const blockedPeerReport =
         await service.resolveContinuumSourceBySagDocumentId({
           organizationId: orgId,
@@ -1309,7 +1393,22 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
             isProjectMember: true,
           },
         });
-      expect(blockedPeerReport).toBeNull();
+      expect(blockedPeerReport).toEqual({ outcome: 'DENIED' });
+
+      // Unknown external SAG document -> explicit NOT_CONTINUUM_SOURCE outcome (distinct from DENIED!)
+      const externalSource =
+        await service.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-external-unmapped-doc',
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(externalSource).toEqual({ outcome: 'NOT_CONTINUUM_SOURCE' });
 
       // Leader CAN see Member's Work Report!
       const leaderVisibleReport =
@@ -1325,12 +1424,15 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
           },
         });
       expect(leaderVisibleReport).toEqual({
-        kind: 'WORK_REPORT',
-        id: peerReportId,
-        version: 1,
-        title: 'Peer Secret Report',
-        status: 'APPROVED',
-        isRevoked: false,
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_REPORT',
+          id: peerReportId,
+          version: 1,
+          title: 'Peer Secret Report',
+          status: 'APPROVED',
+          isRevoked: false,
+        },
       });
     });
   });
