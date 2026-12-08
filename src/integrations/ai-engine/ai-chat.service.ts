@@ -25,6 +25,7 @@ import {
   type IamProjectSummary,
 } from '../../services/iam/application/projects/iam-actor-context.service';
 import { ProjectService } from '../../services/iam/application/projects/project.service';
+import { WorkNotesService } from '../../services/capture/application/work-notes.service';
 import { AI_ENGINE_CLIENT } from './ai-engine.port';
 import type { AiEngineClient } from './ai-engine.port';
 import { transformSagSseStream } from './ai-chat-sse.parser';
@@ -102,6 +103,8 @@ export class AiChatService {
         id: string;
         organizationId: string;
         status: 'ACTIVE' | 'ARCHIVED';
+        isLeader: boolean;
+        isManager: boolean;
       };
     }>
   >();
@@ -118,6 +121,7 @@ export class AiChatService {
     @Optional() private readonly actorContext?: IamActorContextService,
     @Optional() private readonly ragTraces?: PlatformRagTraceService,
     @Optional() private readonly runCapabilities?: RunCapabilityStore,
+    @Optional() private readonly workNotes?: WorkNotesService,
   ) {}
 
   invalidateActorSessions(userId: string): void {
@@ -161,6 +165,8 @@ export class AiChatService {
     id: string;
     organizationId: string;
     status: 'ACTIVE';
+    isLeader: boolean;
+    isManager: boolean;
   }> {
     if (!OBJECT_ID_PATTERN.test(projectId)) {
       throw new NotFoundException({
@@ -196,6 +202,8 @@ export class AiChatService {
         id: ctx.project.id,
         organizationId: ctx.project.organizationId,
         status: 'ACTIVE',
+        isLeader: Boolean(ctx.isLeader),
+        isManager: Boolean(ctx.isManager),
       };
     }
 
@@ -215,6 +223,8 @@ export class AiChatService {
         id: scope.projectId,
         organizationId: scope.organizationId,
         status: 'ACTIVE',
+        isLeader: Boolean(scope.isProjectLeader),
+        isManager: Array.isArray(actor.roles) && actor.roles.includes('ADMIN'),
       };
     }
 
@@ -334,6 +344,8 @@ export class AiChatService {
     organizationId: string;
     resolvedProjectId: string;
     allowedProjectIds: string[];
+    isLeader: boolean;
+    isManager: boolean;
   }> {
     void options;
     const isAllProjects = this.isAllProjectsScope(projectId);
@@ -343,6 +355,8 @@ export class AiChatService {
     let resolvedOrganizationId: string;
     let resolvedProjectId: string;
     let allowedProjectIds: string[] | undefined;
+    let isLeader = false;
+    let isManager = false;
 
     if (isAllProjects) {
       actor = await this.auth.getCurrentIdentity(
@@ -360,6 +374,7 @@ export class AiChatService {
       resolvedOrganizationId = actor.organizationId;
       resolvedProjectId = AI_CHAT_ALL_PROJECTS_ID;
       allowedProjectIds = activeProjects.map((project) => project.id).sort();
+      isManager = Array.isArray(actor.roles) && actor.roles.includes('ADMIN');
     } else {
       const scopeInflightKey = `${headers.authorization ?? ''}|${headers.cookie ?? ''}|${headers.organizationId ?? ''}|${projectId}`;
       let pendingScope = this.inflightActorScopes.get(scopeInflightKey);
@@ -391,6 +406,8 @@ export class AiChatService {
       }
       resolvedOrganizationId = project.organizationId;
       resolvedProjectId = project.id;
+      isLeader = Boolean(project.isLeader);
+      isManager = Boolean(project.isManager);
     }
 
     const sanitizedName = sanitizeContinuumActorHeaderName(actor.name);
@@ -414,6 +431,8 @@ export class AiChatService {
         organizationId: resolvedOrganizationId,
         resolvedProjectId,
         allowedProjectIds: scopedAllowedProjects,
+        isLeader,
+        isManager,
       };
     }
     this.sessionCache.delete(cacheKey);
@@ -485,6 +504,8 @@ export class AiChatService {
       organizationId: resolvedOrganizationId,
       resolvedProjectId,
       allowedProjectIds: scopedAllowedProjects,
+      isLeader,
+      isManager,
     };
   }
 
@@ -1612,25 +1633,111 @@ export class AiChatService {
     unitId: string,
     treeVersion: string,
   ): Promise<unknown> {
-    const { bearerHeaders, cacheKey } = await this.resolveSagSession(
-      headers,
-      projectId,
-    );
+    const session = await this.resolveSagSession(headers, projectId);
+    const { bearerHeaders, cacheKey } = session;
     const params = new URLSearchParams({
       project_id: projectId,
       tree_version: treeVersion,
     });
+    let body: unknown;
     try {
       const result = await this.aiEngine.request<unknown>({
         path: `/api/v1/universe/knowledge/units/${encodeURIComponent(unitId)}?${params.toString()}`,
         method: 'GET',
         headers: bearerHeaders,
       });
-      return result.body;
+      body = result.body;
     } catch (error) {
       this.evictSessionIfAuthOrTransportError(cacheKey, error);
       throw error;
     }
+
+    if (
+      !this.workNotes ||
+      typeof this.workNotes.resolveContinuumSourceBySagDocumentId !==
+        'function' ||
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body)
+    ) {
+      return body;
+    }
+
+    const bodyRecord = body as Record<string, unknown>;
+    const sagDocumentId =
+      typeof bodyRecord.document_id === 'string'
+        ? bodyRecord.document_id.trim()
+        : '';
+    if (!sagDocumentId) {
+      return body;
+    }
+    const targetProjectId =
+      session.resolvedProjectId !== AI_CHAT_ALL_PROJECTS_ID
+        ? session.resolvedProjectId
+        : typeof bodyRecord.project_id === 'string' &&
+            session.allowedProjectIds.includes(bodyRecord.project_id)
+          ? bodyRecord.project_id
+          : '';
+    if (!targetProjectId) {
+      return body;
+    }
+
+    const sagVersionNo =
+      typeof bodyRecord.version_no === 'number' &&
+      Number.isFinite(bodyRecord.version_no)
+        ? bodyRecord.version_no
+        : undefined;
+
+    const continuumSource = await this.workNotes
+      .resolveContinuumSourceBySagDocumentId({
+        organizationId: session.organizationId,
+        projectId: targetProjectId,
+        sagDocumentId,
+        sagVersionNo,
+        viewer: {
+          userId: session.actorId,
+          isLeader: session.isLeader,
+          isManager: session.isManager,
+          isProjectMember: true,
+        },
+      })
+      .catch(() => null);
+
+    if (!continuumSource) {
+      return body;
+    }
+    if (continuumSource.isRevoked) {
+      // Do not leak revoked content or metadata even if SAG's universe snapshot cache is briefly stale.
+      return {
+        ...bodyRecord,
+        label: '',
+        heading: '',
+        document_name: '',
+        source_name: '',
+        content: '',
+        preview: '',
+        entities: [],
+        evidence: [],
+        evidence_count: 0,
+        synapses: [],
+        cross_doc_synapse_count: 0,
+        continuumSource: {
+          kind: continuumSource.kind,
+          id: continuumSource.id,
+          ...(continuumSource.version !== undefined
+            ? { version: continuumSource.version }
+            : {}),
+          ...(continuumSource.taskId ? { taskId: continuumSource.taskId } : {}),
+          ...(continuumSource.status ? { status: continuumSource.status } : {}),
+          isRevoked: true,
+        },
+      };
+    }
+
+    return {
+      ...bodyRecord,
+      continuumSource,
+    };
   }
 
   async resolveKnowledgeUniverseReferences(

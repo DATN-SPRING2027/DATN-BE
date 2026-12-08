@@ -2049,4 +2049,192 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('G04: prevents stale KNOWLEDGE_SOURCE_APPROVED worker events from un-revoking a REVOKED document and persists REVOKED on KNOWLEDGE_SOURCE_REVOKED', async () => {
+    const docUpdateOne = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+    const verUpdateOne = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+    const liveDoc = {
+      _id: documentId,
+      organizationId,
+      projectId,
+      title: 'Revoked Runbook',
+      status: 'APPROVED',
+      currentVersionNumber: 1,
+      latestApprovedVersionNumber: 1,
+      createdByUserId: reviewerUserId,
+      knowledgeSync: {
+        documentId: documentId.toHexString(),
+        version: 1,
+        sagDocumentId: 'sag-doc-1',
+        status: 'REVOKED',
+        searchStatus: 'REVOKED',
+        searchReady: false,
+      },
+    };
+    const liveVer = {
+      _id: new Types.ObjectId(),
+      documentId,
+      versionNumber: 1,
+      title: 'Revoked Runbook',
+      content: '# Revoked content',
+      status: 'APPROVED',
+      knowledgeSync: liveDoc.knowledgeSync,
+    };
+
+    const harness = createHarness({
+      liveDocument: liveDoc,
+      liveVersions: [liveVer],
+      events: [
+        {
+          _id: new Types.ObjectId('700000000000000000000081'),
+          eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+          aggregateType: 'PROJECT_DOCUMENT',
+          aggregateId: documentId.toHexString(),
+          payload: {
+            organizationId: organizationId.toHexString(),
+            projectId: projectId.toHexString(),
+            version: 1,
+          },
+          status: 'PENDING',
+          occurredAt: new Date('2026-12-08T09:00:00.000Z'),
+        },
+      ],
+    });
+
+    const outcome = await harness.consumer.runOnce(documentId.toHexString());
+    expect(outcome).toBe('SKIPPED');
+    expect(harness.uploads).toHaveLength(0);
+    expect(harness.events[0]?.status).toBe('PUBLISHED');
+    expect(
+      (
+        harness.events[0]?.payload.delivery as
+          { skippedReason?: string } | undefined
+      )?.skippedReason,
+    ).toBe('DOCUMENT_REVOKED_OR_ARCHIVED');
+
+    // Now verify KNOWLEDGE_SOURCE_REVOKED writes REVOKED back to Mongo knowledgeSync!
+    const revokeHarnessEvents: MockOutboxEvent[] = [
+      {
+        _id: new Types.ObjectId('700000000000000000000082'),
+        eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+        aggregateType: 'PROJECT_DOCUMENT',
+        aggregateId: documentId.toHexString(),
+        payload: {
+          organizationId: organizationId.toHexString(),
+          projectId: projectId.toHexString(),
+          version: 1,
+          reason: 'ARCHIVED',
+        },
+        status: 'PENDING',
+        occurredAt: new Date('2026-12-08T09:05:00.000Z'),
+      },
+    ];
+    const revokeHarness = createHarness({
+      liveDocument: {
+        ...liveDoc,
+        status: 'ARCHIVED',
+        knowledgeSync: undefined,
+      },
+      liveVersions: [{ ...liveVer, knowledgeSync: undefined }],
+      events: revokeHarnessEvents,
+    });
+    const mockConn = (
+      revokeHarness.consumer as unknown as {
+        connection: { collection: jest.Mock };
+      }
+    ).connection;
+    const origCol = mockConn.collection.getMockImplementation();
+    mockConn.collection.mockImplementation((name: string) => {
+      const col = origCol?.(name) as Record<string, unknown>;
+      if (name === 'project_documents') {
+        return { ...col, updateOne: docUpdateOne };
+      }
+      if (name === 'project_document_versions') {
+        return { ...col, updateOne: verUpdateOne };
+      }
+      return col;
+    });
+
+    const revokeOutcome = await revokeHarness.consumer.runOnce(
+      documentId.toHexString(),
+    );
+    expect(revokeOutcome).toBe('PUBLISHED');
+    expect(revokeHarness.revokes).toHaveLength(1);
+    const verRevokeSet = (
+      verUpdateOne.mock.calls[0] as [
+        unknown,
+        { $set?: { knowledgeSync?: Record<string, unknown> } },
+      ]
+    )[1].$set;
+    expect(verRevokeSet?.knowledgeSync).toMatchObject({
+      status: 'REVOKED',
+      searchStatus: 'REVOKED',
+      searchReady: false,
+    });
+    const docRevokeSet = (
+      docUpdateOne.mock.calls[0] as [
+        unknown,
+        { $set?: { knowledgeSync?: Record<string, unknown> } },
+      ]
+    )[1].$set;
+    expect(docRevokeSet?.knowledgeSync).toMatchObject({
+      status: 'REVOKED',
+      searchStatus: 'REVOKED',
+      searchReady: false,
+    });
+  });
+
+  it('G04: exposes getPendingRetrySchedule after transient RETRY so BullMQ schedules delayed follow-up accurately', async () => {
+    const harness = createHarness({
+      liveDocument: {
+        _id: documentId,
+        organizationId,
+        projectId,
+        title: 'Retry Target',
+        status: 'APPROVED',
+        currentVersionNumber: 1,
+        latestApprovedVersionNumber: 1,
+        createdByUserId: reviewerUserId,
+      },
+      liveVersions: [
+        {
+          _id: new Types.ObjectId(),
+          documentId,
+          versionNumber: 1,
+          title: 'Retry Target',
+          content: '# Body',
+          status: 'APPROVED',
+        },
+      ],
+      events: [
+        {
+          _id: new Types.ObjectId('700000000000000000000083'),
+          eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+          aggregateType: 'PROJECT_DOCUMENT',
+          aggregateId: documentId.toHexString(),
+          payload: {
+            organizationId: organizationId.toHexString(),
+            projectId: projectId.toHexString(),
+            version: 1,
+          },
+          status: 'PENDING',
+          occurredAt: new Date('2026-12-08T09:00:00.000Z'),
+        },
+      ],
+      uploadImpl: () =>
+        Promise.reject(new Error('SAG_UPLOAD_FAILED_503: down')),
+    });
+
+    const outcome = await harness.consumer.runOnce(documentId.toHexString());
+    expect(outcome).toBe('RETRY');
+    const schedule = await harness.consumer.getPendingRetrySchedule(
+      documentId.toHexString(),
+    );
+    expect(schedule).not.toBeNull();
+    expect(schedule?.outboxId).toBe('700000000000000000000083');
+    expect(schedule?.attemptCount).toBe(1);
+    expect(schedule?.eventName).toBe('KNOWLEDGE_SOURCE_APPROVED');
+    expect(schedule?.version).toBe(1);
+    expect(schedule?.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+  });
 });

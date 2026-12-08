@@ -1918,4 +1918,170 @@ describe('AiChatService', () => {
     expect(mapped?.projectId).toBe('507f1f77bcf86cd799439033');
     expect(mapped?.documentId).toBe('507f1f77bcf86cd799439011');
   });
+
+  it('G07: enriches getKnowledgeUniverseUnit with continuumSource under live viewer ACL and redacts revoked content', async () => {
+    const projectId = '507f1f77bcf86cd799439033';
+    const organizationId = '507f1f77bcf86cd799439022';
+    const userId = '507f1f77bcf86cd799439011';
+    const jwt = 'header.payload.signature';
+
+    const auth = {
+      getCurrentIdentity: jest.fn().mockResolvedValue({
+        id: userId,
+        email: 'member@acme.io',
+        name: 'Mina Member',
+        organizationId,
+        roles: ['MEMBER'],
+      }),
+    };
+    const actorContext = {
+      resolveProjectActorContext: jest.fn().mockResolvedValue({
+        actor: {
+          id: userId,
+          email: 'member@acme.io',
+          name: 'Mina Member',
+          organizationId,
+          roles: ['MEMBER'],
+        },
+        project: {
+          id: projectId,
+          organizationId,
+          name: 'Alpha',
+          code: 'ALP',
+          status: 'ACTIVE',
+          visibility: 'PRIVATE',
+        },
+        isProjectMember: true,
+        isLeader: false,
+        isManager: false,
+        joinedAt: '2026-10-01T00:00:00.000Z',
+        canReview: false,
+      }),
+    };
+
+    const sagUnitBody = {
+      id: 'ku_1',
+      label: 'Secret Unit Label',
+      heading: 'Confidential Architecture Heading',
+      document_id: 'sag-doc-uuid-1',
+      document_name: 'secret-architecture.pdf',
+      source_name: 'Secret Source Partition',
+      version_no: 2,
+      project_id: projectId,
+      content: 'Authoritative architecture section.',
+      preview: 'Authoritative architecture',
+      entities: ['SecretEntityA', 'SecretEntityB'],
+      evidence: [{ block_id: 'blk_1', text: 'Evidence snippet' }],
+      evidence_count: 3,
+      synapses: [
+        {
+          target_unit_id: 'ku_2',
+          target_label: 'Linked Secret',
+          shared_entities: ['SecretEntityA'],
+        },
+      ],
+      cross_doc_synapse_count: 2,
+    };
+
+    const aiEngine = {
+      request: jest.fn((req: { path: string }) => {
+        if (req.path === '/api/v1/auth/continuum-login') {
+          return Promise.resolve({ status: 200, body: { access_token: jwt } });
+        }
+        if (req.path === '/api/v1/agents/default') {
+          return Promise.resolve({ status: 200, body: { id: 'agent_1' } });
+        }
+        return Promise.resolve({ status: 200, body: sagUnitBody });
+      }),
+    };
+
+    const resolveContinuumSourceBySagDocumentId = jest.fn();
+    const service = new AiChatService(
+      auth as never,
+      {} as never,
+      aiEngine as never,
+      undefined,
+      undefined,
+      undefined,
+      actorContext as never,
+      undefined,
+      undefined,
+      { resolveContinuumSourceBySagDocumentId } as never,
+    );
+
+    // 1. Authorized document source -> continuumSource attached
+    resolveContinuumSourceBySagDocumentId.mockResolvedValueOnce({
+      kind: 'PROJECT_DOCUMENT',
+      id: '507f1f77bcf86cd799439099',
+      version: 2,
+      title: 'Architecture Spec',
+      status: 'APPROVED',
+      isRevoked: false,
+    });
+    const enriched = (await service.getKnowledgeUniverseUnit(
+      { authorization: 'Bearer tok' },
+      projectId,
+      'ku_1',
+      'v1',
+    )) as Record<string, unknown>;
+    expect(enriched.continuumSource).toEqual({
+      kind: 'PROJECT_DOCUMENT',
+      id: '507f1f77bcf86cd799439099',
+      version: 2,
+      title: 'Architecture Spec',
+      status: 'APPROVED',
+      isRevoked: false,
+    });
+    expect(enriched.content).toBe('Authoritative architecture section.');
+
+    // 2. Unauthorized/missing/cross-project -> continuumSource omitted cleanly
+    resolveContinuumSourceBySagDocumentId.mockResolvedValueOnce(null);
+    const hidden = (await service.getKnowledgeUniverseUnit(
+      { authorization: 'Bearer tok' },
+      projectId,
+      'ku_1',
+      'v1',
+    )) as Record<string, unknown>;
+    expect(hidden).not.toHaveProperty('continuumSource');
+
+    // 3. Revoked source -> ALL content/metadata redacted (label, heading, document_name, source_name, entities, synapses, evidence), isRevoked: true, zero leaks
+    resolveContinuumSourceBySagDocumentId.mockResolvedValueOnce({
+      kind: 'PROJECT_DOCUMENT',
+      id: '507f1f77bcf86cd799439099',
+      version: 2,
+      status: 'REVOKED',
+      isRevoked: true,
+    });
+    const revoked = (await service.getKnowledgeUniverseUnit(
+      { authorization: 'Bearer tok' },
+      projectId,
+      'ku_1',
+      'v1',
+    )) as Record<string, unknown>;
+    expect(revoked.label).toBe('');
+    expect(revoked.heading).toBe('');
+    expect(revoked.document_name).toBe('');
+    expect(revoked.source_name).toBe('');
+    expect(revoked.content).toBe('');
+    expect(revoked.preview).toBe('');
+    expect(revoked.entities).toEqual([]);
+    expect(revoked.evidence).toEqual([]);
+    expect(revoked.evidence_count).toBe(0);
+    expect(revoked.synapses).toEqual([]);
+    expect(revoked.cross_doc_synapse_count).toBe(0);
+    const revokedJson = JSON.stringify(revoked);
+    expect(revokedJson).not.toContain('Secret Unit Label');
+    expect(revokedJson).not.toContain('Confidential Architecture Heading');
+    expect(revokedJson).not.toContain('secret-architecture.pdf');
+    expect(revokedJson).not.toContain('Secret Source Partition');
+    expect(revokedJson).not.toContain('SecretEntityA');
+    expect(revokedJson).not.toContain('Linked Secret');
+    expect(revoked.continuumSource).toEqual({
+      kind: 'PROJECT_DOCUMENT',
+      id: '507f1f77bcf86cd799439099',
+      version: 2,
+      status: 'REVOKED',
+      isRevoked: true,
+    });
+  });
 });
