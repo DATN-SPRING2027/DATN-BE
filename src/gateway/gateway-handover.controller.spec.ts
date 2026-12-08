@@ -257,4 +257,81 @@ describe('GatewayHandoverController forwarding', () => {
       'x-expected-organization-id': '444444444444444444444444',
     });
   });
+
+  it('forwards GET /api/v1/handover/organizations/:organizationId/members/:userId/offboarding-summary with auth/org headers and no-store cache control (G03)', async () => {
+    const controller = new GatewayHandoverController(config as never);
+    const payload = {
+      organizationId: '444444444444444444444444',
+      targetUserId: '555555555555555555555555',
+      checkedAt: '2026-12-08T10:00:00.000Z',
+      counts: {
+        openAsDepartingCount: 1,
+        pendingSuccessorCount: 1,
+        openAsCoordinatorCount: 0,
+        openAsSuccessorCount: 0,
+        activeProjectCount: 2,
+        activeProjectsWithoutOpenHandoverCount: 1,
+        hiddenPrivateProjectCount: 1,
+      },
+      visibleProjects: [],
+      coordinatorRecoveryRefs: [],
+    };
+    const fetchMock = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new globalThis.Response(JSON.stringify(payload), {
+        status: 200,
+        headers: {
+          'cache-control': 'no-store',
+          'content-type': 'application/json',
+          'x-request-id': 'req-g03-1',
+        },
+      }),
+    );
+    const responseState = createResponse();
+
+    await controller.getMemberOffboardingSummary(
+      {
+        method: 'GET',
+        originalUrl:
+          '/api/v1/handover/organizations/444444444444444444444444/members/555555555555555555555555/offboarding-summary',
+        headers: {
+          authorization: 'Bearer admin-jwt',
+          cookie: 'continuum_access=jwt',
+          'x-expected-organization-id': '444444444444444444444444',
+          'x-organization-id': '444444444444444444444444',
+          'x-request-id': 'req-g03-1',
+        },
+      } as unknown as Request,
+      responseState.response,
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toEqual(
+      new URL(
+        'http://127.0.0.1:3106/internal/handover/organizations/444444444444444444444444/members/555555555555555555555555/offboarding-summary',
+      ),
+    );
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        authorization: 'Bearer admin-jwt',
+        cookie: 'continuum_access=jwt',
+        'x-expected-organization-id': '444444444444444444444444',
+        'x-organization-id': '444444444444444444444444',
+        'x-request-id': 'req-g03-1',
+      },
+    });
+    expect(responseState.setHeader).toHaveBeenCalledWith(
+      'cache-control',
+      'no-store',
+    );
+    expect(responseState.setHeader).toHaveBeenCalledWith(
+      'x-request-id',
+      'req-g03-1',
+    );
+    expect(responseState.status).toHaveBeenCalledWith(200);
+    expect(responseState.send).toHaveBeenCalledWith(
+      Buffer.from(JSON.stringify(payload)),
+    );
+  });
 });
