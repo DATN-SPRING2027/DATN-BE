@@ -23,9 +23,35 @@ contain these keys:
 | `application-uri` | Authenticated replica-set URI injected into each backend service. Its credentials must match the application username and password above, URL-encode special characters, use `authSource=admin`, and name `replicaSet=rs0`. |
 
 The initialization job grants the application account `readWrite` only on the
-database names in `services.*.database`. It refuses to use the root identity as
-the application identity. Keep the root credential out of backend service
-containers.
+database names in `services.*.database` plus the co-hosted domain databases
+`continuum_audit`, `continuum_task`, and `continuum_meeting`. It refuses to use
+the root identity as the application identity. Keep the root credential out of
+backend service containers.
+
+## Embedded Meet & LiveKit prerequisites
+
+In microservices mode, the API Gateway forwards public `/api/v1/meetings/*`
+requests to `MEETING_SERVICE_URL` (`<release>-handover:3006`), where
+`MeetingModule` is co-hosted. Meet remains disabled by default
+(`meeting.enabled=false`). Before setting `meeting.enabled=true`:
+
+1. **Apply Meet MongoDB migrations in order** (with `MONGODB_AUTO_INDEX=false`,
+   `MeetingModule` never creates validators or indexes at startup):
+   - First: `scripts/migrations/20261130-meeting-schema.mjs` (creates the
+     `continuum_meeting.meetings` collection, strict validator, and 4 indexes).
+   - Second: `scripts/migrations/20261201-meeting-capacity.mjs` (upgrades
+     capacity policy to 50 humans plus Javis).
+2. **Pre-create the LiveKit Secret** referenced by
+   `meeting.livekit.existingSecretName` with keys `api-key` and `api-secret`
+   (at least 32 characters), set HTTPS/WSS URLs in `meeting.livekit.url` and
+   `meeting.livekit.apiUrl`, and set `meeting.livekit.autoCreateDisabled=true`
+   only when the LiveKit server enforces `room.auto_create=false`.
+3. **Optional Javis voice sidecar:** If enabling Javis, pre-create
+   `meeting.javis.existingSecretName` with `worker-secret` (at least 32
+   characters) and run the Javis worker on loopback inside the `handover` pod
+   network namespace with `JAVIS_BE_INTERNAL_URL=http://127.0.0.1:3006`
+   (targeting the unified loopback callback
+   `POST /internal/meetings/:meetingId/javis/ask`).
 
 When using an external MongoDB deployment, set `application-uri` to that
 deployment's authenticated URI and set `mongodb.enabled=false` to omit the

@@ -137,7 +137,13 @@ export function configureApplication(
     expressApp.set('trust proxy', trustedProxyCidrs);
   }
   app.setGlobalPrefix('api/v1', {
-    exclude: [{ path: 'internal/mcp', method: RequestMethod.ALL }],
+    exclude: [
+      { path: 'internal/mcp', method: RequestMethod.ALL },
+      {
+        path: 'internal/meetings/:meetingId/javis/ask',
+        method: RequestMethod.POST,
+      },
+    ],
   });
   app.use(requestIdMiddleware);
   app.use(httpAccessLogMiddleware);

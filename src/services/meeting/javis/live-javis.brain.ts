@@ -23,6 +23,39 @@ import {
 } from './tts/speak-pipeline';
 import { projectTurnUiPayload } from './ui-projector';
 
+const LOOPBACK_BACKEND_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
+
+/**
+ * Unifies the Javis voice callback URL across Monolith (`src/bootstrap.ts`)
+ * and Standalone Handover (`src/services/service-bootstrap.ts`), both of which
+ * mount `POST /internal/meetings/:meetingId/javis/ask` outside their global
+ * prefixes while keeping the endpoint strictly loopback-only.
+ */
+export function resolveLoopbackJavisAskUrl(
+  baseUrl: string,
+  meetingId: string,
+): URL {
+  const parsedBase = new URL(baseUrl);
+  if (
+    parsedBase.protocol !== 'http:' ||
+    !LOOPBACK_BACKEND_HOSTS.has(parsedBase.hostname.toLowerCase()) ||
+    parsedBase.username ||
+    parsedBase.password
+  ) {
+    throw new Error(
+      'JAVIS_BE_INTERNAL_URL must be an unauthenticated loopback HTTP URL.',
+    );
+  }
+  const encodedMeetingId = encodeURIComponent(meetingId.trim());
+  if (!encodedMeetingId) {
+    throw new Error('Meeting ID is required for Javis internal callback.');
+  }
+  return new URL(
+    `/internal/meetings/${encodedMeetingId}/javis/ask`,
+    parsedBase.origin,
+  );
+}
+
 export interface VoicePriorTurnDto {
   scope: 'ROOM' | 'PRIVATE';
   speakerName: string;
@@ -994,27 +1027,25 @@ export class LiveJavisBrain implements JavisBrainPort {
       return this.options.askBackendStream(req, signal);
     }
     const baseUrl =
-      this.options.backendBaseUrl ??
-      process.env.JAVIS_BE_INTERNAL_URL ??
+      this.options.backendBaseUrl?.trim() ||
+      process.env.JAVIS_BE_INTERNAL_URL?.trim() ||
       'http://127.0.0.1:3001';
+    const callbackUrl = resolveLoopbackJavisAskUrl(
+      baseUrl,
+      this.options.meetingId,
+    );
     const secret =
       this.options.workerSecret ?? process.env.JAVIS_WORKER_SECRET ?? '';
-    const res = await fetch(
-      new URL(
-        `/api/v1/internal/meetings/${this.options.meetingId}/javis/ask`,
-        baseUrl,
-      ),
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secret}`,
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-        },
-        body: JSON.stringify(req),
-        signal,
+    const res = await fetch(callbackUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
       },
-    );
+      body: JSON.stringify(req),
+      signal,
+    });
     if (!res.ok || !res.body) {
       throw new Error(`Internal BE voice ask failed with HTTP ${res.status}`);
     }

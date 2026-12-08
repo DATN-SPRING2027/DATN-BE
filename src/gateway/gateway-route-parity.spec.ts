@@ -264,6 +264,24 @@ describe('Monolith (AppModule) vs Standalone Gateway (GatewayModule) route parit
       'utf8',
     );
     expect(composeYaml).toContain('MEETING_SERVICE_URL: http://handover:3006');
+    const handoverComposeBlock = composeYaml.slice(
+      composeYaml.indexOf('  handover:'),
+      composeYaml.indexOf('  ingestion:'),
+    );
+    for (const requiredEnv of [
+      'JWT_SECRET:',
+      'MEETING_ENABLED:',
+      'LIVEKIT_URL:',
+      'LIVEKIT_API_URL:',
+      'LIVEKIT_API_KEY:',
+      'LIVEKIT_API_SECRET:',
+      'LIVEKIT_AUTO_CREATE_DISABLED:',
+      'JAVIS_WORKER_URL:',
+      'JAVIS_WORKER_SECRET:',
+      'JAVIS_BRAIN_ENABLED:',
+    ]) {
+      expect(handoverComposeBlock).toContain(requiredEnv);
+    }
 
     const helmGateway = readFileSync(
       resolve(
@@ -274,5 +292,41 @@ describe('Monolith (AppModule) vs Standalone Gateway (GatewayModule) route parit
     );
     expect(helmGateway).toContain('name: MEETING_SERVICE_URL');
     expect(helmGateway).toContain('-handover:3006');
+
+    const helmValues = readFileSync(
+      resolve(process.cwd(), 'charts/continuum-ai/values.yaml'),
+      'utf8',
+    );
+    expect(helmValues).toContain('meeting:');
+    expect(helmValues).toContain('existingSecretName:');
+
+    const helmDomainServices = readFileSync(
+      resolve(
+        process.cwd(),
+        'charts/continuum-ai/templates/domain-services.yaml',
+      ),
+      'utf8',
+    );
+    expect(helmDomainServices).toContain('{{- if eq $name "handover" }}');
+    for (const requiredEnv of [
+      'name: JWT_SECRET',
+      'name: MEETING_ENABLED',
+      'name: LIVEKIT_URL',
+      'name: LIVEKIT_API_URL',
+      'name: LIVEKIT_AUTO_CREATE_DISABLED',
+      'name: LIVEKIT_API_KEY',
+      'name: LIVEKIT_API_SECRET',
+      'name: JAVIS_WORKER_URL',
+      'name: JAVIS_BRAIN_ENABLED',
+      'name: JAVIS_WORKER_SECRET',
+    ]) {
+      expect(helmDomainServices).toContain(requiredEnv);
+    }
+
+    const helmHelpers = readFileSync(
+      resolve(process.cwd(), 'charts/continuum-ai/templates/_helpers.tpl'),
+      'utf8',
+    );
+    expect(helmHelpers).toContain('"continuum_meeting"');
   });
 });

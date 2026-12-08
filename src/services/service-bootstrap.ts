@@ -1,5 +1,10 @@
 import 'dotenv/config';
-import { type INestApplication, Type, ValidationPipe } from '@nestjs/common';
+import {
+  type INestApplication,
+  RequestMethod,
+  Type,
+  ValidationPipe,
+} from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { WsAdapter } from '@nestjs/platform-ws';
 import { ConfigService } from '@nestjs/config';
@@ -57,7 +62,14 @@ export function assertStandaloneServiceDatabase(
 }
 
 export function configureServiceApplication(app: INestApplication): void {
-  app.setGlobalPrefix('internal');
+  app.setGlobalPrefix('internal', {
+    exclude: [
+      {
+        path: 'internal/meetings/:meetingId/javis/ask',
+        method: RequestMethod.POST,
+      },
+    ],
+  });
   // SEC-BE-008: Apply security headers, request IDs, strict DTO validation, and structured error logging.
   app.use(requestIdMiddleware);
   app.use(meetingWebhookBodyParser);

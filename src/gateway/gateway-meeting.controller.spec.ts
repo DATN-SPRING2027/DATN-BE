@@ -12,7 +12,10 @@ import type { AddressInfo } from 'node:net';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { configureApplication } from '../bootstrap';
+import { MeetingConfig } from '../services/meeting/meeting.config';
 import { MeetingController } from '../services/meeting/meeting.controller';
+import { MeetingJavisInternalController } from '../services/meeting/meeting-javis-internal.controller';
+import { MeetingJavisVoiceService } from '../services/meeting/meeting-javis-voice.service';
 import { MeetingService } from '../services/meeting/meeting.service';
 import { configureServiceApplication } from '../services/service-bootstrap';
 import { GatewayMeetingController } from './gateway-meeting.controller';
@@ -270,6 +273,59 @@ describe('GatewayMeetingController unit forwarding', () => {
       ),
     ).rejects.toThrow(ServiceUnavailableException);
   });
+
+  it('maps mid-body upstream disconnects and timeouts during arrayBuffer() to 503/504 without writing response headers', async () => {
+    const controller = new GatewayMeetingController(
+      makeConfig({ MEETING_SERVICE_URL: 'http://127.0.0.1:3106' }) as never,
+    );
+    const res = createResponse();
+
+    const dropResponse = {
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      arrayBuffer: jest
+        .fn()
+        .mockRejectedValue(new TypeError('terminated: upstream socket closed')),
+    } as unknown as globalThis.Response;
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(dropResponse);
+
+    await expect(
+      controller.listMeetings(
+        {
+          method: 'GET',
+          originalUrl: '/api/v1/meetings/projects/507f1f77bcf86cd799439011',
+          headers: {},
+        } as Request,
+        res.response,
+      ),
+    ).rejects.toThrow(ServiceUnavailableException);
+    expect(res.status).not.toHaveBeenCalled();
+    expect(res.send).not.toHaveBeenCalled();
+
+    const timeoutError = new Error('body read timed out');
+    timeoutError.name = 'TimeoutError';
+    const timeoutResponse = {
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      arrayBuffer: jest.fn().mockRejectedValue(timeoutError),
+    } as unknown as globalThis.Response;
+    fetchMock.mockResolvedValueOnce(timeoutResponse);
+
+    await expect(
+      controller.listMeetings(
+        {
+          method: 'GET',
+          originalUrl: '/api/v1/meetings/projects/507f1f77bcf86cd799439011',
+          headers: {},
+        } as Request,
+        res.response,
+      ),
+    ).rejects.toThrow(GatewayTimeoutException);
+    expect(res.status).not.toHaveBeenCalled();
+    expect(res.send).not.toHaveBeenCalled();
+  });
 });
 
 describe('GatewayModule Meet HTTP boundary & raw webhook preservation', () => {
@@ -346,7 +402,7 @@ describe('GatewayModule Meet HTTP boundary & raw webhook preservation', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('returns 404 for loopback-only internal Javis route and never proxies it through GatewayModule', async () => {
+  it('returns 404 for loopback-only internal Javis route under both /api/v1 and /internal and never proxies it through GatewayModule', async () => {
     const fetchMock = jest.spyOn(globalThis, 'fetch');
 
     await request(app.getHttpServer() as App)
@@ -355,7 +411,165 @@ describe('GatewayModule Meet HTTP boundary & raw webhook preservation', () => {
       .send({ transcript: 'hello' })
       .expect(404);
 
+    await request(app.getHttpServer() as App)
+      .post('/internal/meetings/507f1f77bcf86cd799439022/javis/ask')
+      .set('Authorization', 'Bearer leaked-secret')
+      .send({ transcript: 'hello' })
+      .expect(404);
+
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('mounts MeetingJavisInternalController at unified /internal/meetings/:meetingId/javis/ask in both Monolith and Standalone Handover', async () => {
+    const workerSecret = 'w'.repeat(40);
+    const prevSecret = process.env.JAVIS_WORKER_SECRET;
+    process.env.JAVIS_WORKER_SECRET = workerSecret;
+
+    const createSseResponse = () =>
+      new globalThis.Response(
+        'event: run.completed\ndata: {"payload":{"output":"ok"}}\n\n',
+        {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        },
+      );
+
+    const openSagVoiceStream = jest.fn().mockImplementation(() =>
+      Promise.resolve({
+        response: createSseResponse(),
+        cleanup: jest.fn().mockResolvedValue(undefined),
+      }),
+    );
+
+    const buildApp = async (mode: 'monolith' | 'standalone') => {
+      const mod = await Test.createTestingModule({
+        controllers: [MeetingJavisInternalController],
+        providers: [
+          MeetingConfig,
+          {
+            provide: MeetingJavisVoiceService,
+            useValue: { openSagVoiceStream },
+          },
+        ],
+      }).compile();
+      const instance = mod.createNestApplication();
+      if (mode === 'monolith') {
+        configureApplication(instance);
+      } else {
+        configureServiceApplication(instance);
+      }
+      await instance.init();
+      return instance;
+    };
+
+    const monolithApp = await buildApp('monolith');
+    const standaloneApp = await buildApp('standalone');
+
+    try {
+      const payload = {
+        sessionId: '550e8400-e29b-41d4-a716-446655440000',
+        actorId: '507f1f77bcf86cd799439011',
+        scope: 'ROOM',
+        query: 'Status update',
+      };
+
+      for (const instance of [monolithApp, standaloneApp]) {
+        await request(instance.getHttpServer() as App)
+          .post('/internal/meetings/507f1f77bcf86cd799439022/javis/ask')
+          .set('Authorization', `Bearer ${workerSecret}`)
+          .send(payload)
+          .expect(200);
+
+        await request(instance.getHttpServer() as App)
+          .post('/internal/meetings/507f1f77bcf86cd799439022/javis/ask')
+          .set('Authorization', 'Bearer wrong-secret')
+          .send(payload)
+          .expect(401);
+      }
+
+      // Old double-prefixed standalone path must not exist
+      await request(standaloneApp.getHttpServer() as App)
+        .post('/internal/internal/meetings/507f1f77bcf86cd799439022/javis/ask')
+        .set('Authorization', `Bearer ${workerSecret}`)
+        .send(payload)
+        .expect(404);
+    } finally {
+      await monolithApp.close();
+      await standaloneApp.close();
+      if (prevSecret === undefined) {
+        delete process.env.JAVIS_WORKER_SECRET;
+      } else {
+        process.env.JAVIS_WORKER_SECRET = prevSecret;
+      }
+    }
+  });
+
+  it('serves Meet list endpoint through GatewayModule -> standalone Handover MeetingController when Meet env is enabled and returns 503 MEETING_DISABLED when disabled', async () => {
+    const savedEnv = { ...process.env };
+    let internalApp: INestApplication | undefined;
+    let gatewayApp: INestApplication | undefined;
+    try {
+      process.env.NODE_ENV = 'test';
+      process.env.MEETING_ENABLED = 'true';
+      process.env.LIVEKIT_URL = 'ws://127.0.0.1:7880';
+      process.env.LIVEKIT_API_URL = '';
+      process.env.LIVEKIT_API_KEY = 'lk-test-key';
+      process.env.LIVEKIT_API_SECRET = 'k'.repeat(32);
+      process.env.LIVEKIT_AUTO_CREATE_DISABLED = 'true';
+
+      const enabledConfig = new MeetingConfig();
+      const internalModule = await Test.createTestingModule({
+        controllers: [MeetingController],
+        providers: [
+          {
+            provide: MeetingService,
+            useValue: {
+              list: jest.fn().mockImplementation(() => {
+                enabledConfig.assertEnabled();
+                return Promise.resolve({ items: [], nextCursor: null });
+              }),
+            },
+          },
+        ],
+      }).compile();
+      internalApp = internalModule.createNestApplication();
+      configureServiceApplication(internalApp);
+      await internalApp.listen(0, '127.0.0.1');
+
+      const { port } = (
+        internalApp.getHttpServer() as Server
+      ).address() as AddressInfo;
+      const internalBaseUrl = `http://127.0.0.1:${port}`;
+
+      const gatewayModule = await Test.createTestingModule({
+        imports: [GatewayModule],
+      })
+        .overrideProvider(ConfigService)
+        .useValue({
+          get: (name: string) =>
+            name === 'MEETING_SERVICE_URL' ? internalBaseUrl : undefined,
+          getOrThrow: (name: string) =>
+            name === 'IAM_SERVICE_URL'
+              ? internalBaseUrl
+              : name === 'IAM_GATEWAY_SECRET'
+                ? 'test-gateway-secret-at-least-32-characters'
+                : 5000,
+        })
+        .compile();
+      gatewayApp = gatewayModule.createNestApplication();
+      configureApplication(gatewayApp);
+      await gatewayApp.init();
+
+      const res = await request(gatewayApp.getHttpServer() as App)
+        .get('/api/v1/meetings/projects/507f1f77bcf86cd799439011')
+        .set('Authorization', 'Bearer test-user-token')
+        .expect(200);
+      expect(res.body).toEqual({ items: [], nextCursor: null });
+    } finally {
+      await gatewayApp?.close();
+      await internalApp?.close();
+      process.env = savedEnv;
+    }
   });
 
   it('delivers exact raw webhook bytes end-to-end from GatewayModule to a real service-bootstrap internal MeetingController over HTTP', async () => {

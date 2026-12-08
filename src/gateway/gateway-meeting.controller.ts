@@ -150,17 +150,25 @@ export class GatewayMeetingController {
         ? undefined
         : JSON.stringify(request.body);
 
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     let upstream: globalThis.Response;
+    let payload: Buffer;
     try {
       upstream = await fetch(targetUrl, {
         method: request.method,
         headers,
         redirect: 'manual',
         ...(body === undefined ? {} : { body }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: timeoutSignal,
       });
+      payload = Buffer.from(await upstream.arrayBuffer());
     } catch (error) {
-      if (error instanceof Error && error.name === 'TimeoutError') {
+      const isTimeout =
+        (error instanceof Error && error.name === 'TimeoutError') ||
+        (timeoutSignal.aborted &&
+          timeoutSignal.reason instanceof Error &&
+          timeoutSignal.reason.name === 'TimeoutError');
+      if (isTimeout) {
         throw new GatewayTimeoutException('Meeting service timed out');
       }
       throw new ServiceUnavailableException('Meeting service unavailable');
@@ -172,8 +180,6 @@ export class GatewayMeetingController {
         response.setHeader(name, value);
       }
     }
-    response
-      .status(upstream.status)
-      .send(Buffer.from(await upstream.arrayBuffer()));
+    response.status(upstream.status).send(payload);
   }
 }
