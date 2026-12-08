@@ -42,4 +42,11 @@ describe('Meet configuration fail-closed defaults', () => {
     expect(() => config.assertEnabled()).not.toThrow();
     expect(() => config.assertWorker()).not.toThrow();
   });
+  it('derives apiUrl from LIVEKIT_URL when LIVEKIT_API_URL is blank', () => {
+    configure();
+    process.env.LIVEKIT_API_URL = '   ';
+    const config = new MeetingConfig();
+    expect(config.apiUrl).toBe('http://127.0.0.1:7880');
+    expect(() => config.assertEnabled()).not.toThrow();
+  });
 });

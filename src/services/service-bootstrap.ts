@@ -1,5 +1,10 @@
 import 'dotenv/config';
-import { Type, ValidationPipe } from '@nestjs/common';
+import {
+  type INestApplication,
+  RequestMethod,
+  Type,
+  ValidationPipe,
+} from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { WsAdapter } from '@nestjs/platform-ws';
 import { ConfigService } from '@nestjs/config';
@@ -10,6 +15,7 @@ import helmet from 'helmet';
 import mongoose, { type Connection } from 'mongoose';
 import { requestIdMiddleware } from '../common/http/request-id.middleware';
 import { StructuredExceptionFilter } from '../common/http/structured-exception.filter';
+import { meetingWebhookBodyParser } from './meeting/meeting-webhook.middleware';
 import {
   closeSharedHttpRedisConnections,
   getSharedHttpRedisConnection,
@@ -55,6 +61,33 @@ export function assertStandaloneServiceDatabase(
   }
 }
 
+export function configureServiceApplication(app: INestApplication): void {
+  app.setGlobalPrefix('internal', {
+    exclude: [
+      {
+        path: 'internal/meetings/:meetingId/javis/ask',
+        method: RequestMethod.POST,
+      },
+    ],
+  });
+  // SEC-BE-008: Apply security headers, request IDs, strict DTO validation, and structured error logging.
+  app.use(requestIdMiddleware);
+  app.use(meetingWebhookBodyParser);
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'same-site' },
+    }),
+  );
+  app.useGlobalPipes(
+    new ValidationPipe({
+      forbidNonWhitelisted: true,
+      transform: true,
+      whitelist: true,
+    }),
+  );
+  app.useGlobalFilters(new StructuredExceptionFilter());
+}
+
 export async function bootstrapService(
   serviceModule: Type<unknown>,
   serviceDatabase: ServiceDatabaseOwner,
@@ -70,22 +103,7 @@ export async function bootstrapService(
   app.enableShutdownHooks();
   if (enableWebSockets) app.useWebSocketAdapter(new WsAdapter(app));
   const config = app.get(ConfigService);
-  app.setGlobalPrefix('internal');
-  // SEC-BE-008: Apply security headers, request IDs, strict DTO validation, and structured error logging.
-  app.use(requestIdMiddleware);
-  app.use(
-    helmet({
-      crossOriginResourcePolicy: { policy: 'same-site' },
-    }),
-  );
-  app.useGlobalPipes(
-    new ValidationPipe({
-      forbidNonWhitelisted: true,
-      transform: true,
-      whitelist: true,
-    }),
-  );
-  app.useGlobalFilters(new StructuredExceptionFilter());
+  configureServiceApplication(app);
   const databaseName =
     process.env.INFRA_ENABLED === 'true'
       ? resolveServiceDatabaseName(

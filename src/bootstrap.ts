@@ -52,6 +52,28 @@ function httpAccessLogMiddleware(
 
 const mcpPermissiveJsonParser = express.json({ strict: false, limit: '28mb' });
 
+// Rolling-upgrade compatibility window (PR #174): older Monolith Javis workers
+// still call POST /api/v1/internal/meetings/:meetingId/javis/ask while newer
+// workers and standalone Handover call POST /internal/meetings/:meetingId/javis/ask.
+// GatewayModule never mounts MeetingJavisInternalController, so both paths still
+// return 404 on Gateway; Monolith enforces strict loopback + worker secret auth.
+const DEPRECATED_MONOLITH_JAVIS_ASK_RE =
+  /^\/api\/v1(\/internal\/meetings\/[^/?#]+\/javis\/ask)\/?(\?.*)?$/;
+
+function legacyMonolithJavisCallbackAliasMiddleware(
+  req: Request,
+  _res: Response,
+  next: NextFunction,
+): void {
+  if (req.method === 'POST') {
+    const match = DEPRECATED_MONOLITH_JAVIS_ASK_RE.exec(req.url ?? '');
+    if (match) {
+      req.url = `${match[1]}${match[2] ?? ''}`;
+    }
+  }
+  next();
+}
+
 function trimTrailingSlashes(value: string): string {
   let end = value.length;
   while (end > 0 && value.charCodeAt(end - 1) === 47) {
@@ -137,10 +159,17 @@ export function configureApplication(
     expressApp.set('trust proxy', trustedProxyCidrs);
   }
   app.setGlobalPrefix('api/v1', {
-    exclude: [{ path: 'internal/mcp', method: RequestMethod.ALL }],
+    exclude: [
+      { path: 'internal/mcp', method: RequestMethod.ALL },
+      {
+        path: 'internal/meetings/:meetingId/javis/ask',
+        method: RequestMethod.POST,
+      },
+    ],
   });
   app.use(requestIdMiddleware);
   app.use(httpAccessLogMiddleware);
+  app.use(legacyMonolithJavisCallbackAliasMiddleware);
   app.use(mcpKeyRestMutationGuardMiddleware);
   app.use(meetingWebhookBodyParser);
   app.use(mcpBodyParserMiddleware);

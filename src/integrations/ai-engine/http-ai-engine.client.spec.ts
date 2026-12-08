@@ -708,4 +708,140 @@ describe('HttpAiEngineClient', () => {
       }),
     ).rejects.toBeInstanceOf(BadGatewayException);
   });
+
+  it('allowlists POST conflict resolve/reopen with BFF service token, rejects malformed/traversal/wrong-method paths, and maps 400/404/409/422/401/403/5xx safely (G28-7)', async () => {
+    const client = makeClient();
+    const projectId = '507f1f77bcf86cd799439022';
+
+    // 1. Valid resolve & reopen POST routes succeed with server-enforced BFF token
+    for (const action of ['resolve', 'reopen'] as const) {
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          id: 'res_123-abc',
+          status: action === 'resolve' ? 'ACTIVE' : 'PENDING_REVIEW',
+        }),
+      );
+      const res = await client.request({
+        path: `/api/v1/projects/${projectId}/conflicts/res_123-abc/${action}`,
+        method: 'POST',
+        headers: {
+          'X-Continuum-User-Id': '507f1f77bcf86cd799439033',
+          'X-Continuum-Role': 'LEADER',
+          'X-Continuum-Capabilities': 'conflict.resolve,knowledge.verify',
+          'X-SAG-BFF-Service-Token': 'forged-client-token',
+        },
+        body:
+          action === 'resolve'
+            ? { action: 'WINNER_A', reason: 'Verified source' }
+            : { reason: 'New evidence arrived' },
+      });
+      expect(res.status).toBe(200);
+      const sentHeaders = new Headers(
+        fetchMock.mock.calls.at(-1)?.[1]?.headers,
+      );
+      expect(sentHeaders.get('X-SAG-BFF-Service-Token')).toBe('s'.repeat(40));
+      expect(sentHeaders.get('X-Continuum-Role')).toBe('LEADER');
+      expect(sentHeaders.get('X-Continuum-Capabilities')).toBe(
+        'conflict.resolve,knowledge.verify',
+      );
+    }
+
+    // 2. Wrong methods, unknown actions, oversized/invalid IDs, and path traversals must fail closed 502 before fetch
+    fetchMock.mockClear();
+    const invalidCalls: Array<{
+      method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+      path: string;
+    }> = [
+      {
+        method: 'PUT',
+        path: `/api/v1/projects/${projectId}/conflicts/res-1/resolve`,
+      },
+      {
+        method: 'DELETE',
+        path: `/api/v1/projects/${projectId}/conflicts/res-1/reopen`,
+      },
+      {
+        method: 'PATCH',
+        path: `/api/v1/projects/${projectId}/conflicts/res-1/resolve`,
+      },
+      {
+        method: 'POST',
+        path: `/api/v1/projects/${projectId}/conflicts/res-1/delete`,
+      },
+      {
+        method: 'POST',
+        path: `/api/v1/projects/${projectId}/conflicts/res-1/resolve/extra`,
+      },
+      {
+        method: 'POST',
+        path: `/api/v1/projects/${projectId}/conflicts/${'a'.repeat(65)}/resolve`,
+      },
+      {
+        method: 'POST',
+        path: `/api/v1/projects/${'p'.repeat(65)}/conflicts/res-1/resolve`,
+      },
+      {
+        method: 'POST',
+        path: `/api/v1/projects/${projectId}/conflicts/bad:id/resolve`,
+      },
+      {
+        method: 'POST',
+        path: `/api/v1/projects/${projectId}/conflicts/../other/resolve`,
+      },
+      {
+        method: 'POST',
+        path: `/api/v1/projects/${projectId}/conflicts/%2e%2e/reopen`,
+      },
+      {
+        method: 'POST',
+        path: `/api/v1/projects/${projectId}/conflicts/a%2fb/resolve`,
+      },
+    ];
+    for (const invalid of invalidCalls) {
+      await expect(
+        client.request({
+          path: invalid.path,
+          method: invalid.method,
+          headers: {},
+          body: {},
+        }),
+      ).rejects.toBeInstanceOf(BadGatewayException);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 3. Safe upstream HTTP error mapping on conflict routes (400/422/404/409/401/403/500)
+    const statusExpectations: Array<[number, number, string]> = [
+      [400, 400, 'VALIDATION_FAILED'],
+      [422, 422, 'VALIDATION_FAILED'],
+      [404, 404, 'CONFLICT_NOT_FOUND'],
+      [409, 409, 'CONFLICT_STATE_ERROR'],
+      [401, 502, 'AI_ENGINE_AUTH_FAILED'],
+      [403, 502, 'AI_ENGINE_AUTH_FAILED'],
+      [429, 429, 'AI_ENGINE_RATE_LIMITED'],
+      [500, 502, 'AI_ENGINE_UPSTREAM_ERROR'],
+    ];
+    for (const [
+      upstreamStatus,
+      expectedStatus,
+      expectedCode,
+    ] of statusExpectations) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'internal sag detail' }), {
+          status: upstreamStatus,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await expect(
+        client.request({
+          path: `/api/v1/projects/${projectId}/conflicts/res-1/resolve`,
+          method: 'POST',
+          headers: {},
+          body: { action: 'WINNER_A' },
+        }),
+      ).rejects.toMatchObject({
+        status: expectedStatus,
+        response: { code: expectedCode },
+      });
+    }
+  });
 });

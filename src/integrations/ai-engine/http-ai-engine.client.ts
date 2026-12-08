@@ -1,10 +1,12 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ConflictException,
   GatewayTimeoutException,
   HttpException,
   Injectable,
   ServiceUnavailableException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -24,6 +26,7 @@ const AGENT_ID_SEGMENT = '[A-Za-z0-9_-]{1,64}';
 const THREAD_ID_SEGMENT = '[A-Za-z0-9_-]{1,64}';
 const MESSAGE_ID_SEGMENT = '[A-Za-z0-9_-]{1,64}';
 const PROJECT_ID_SEGMENT = '[A-Za-z0-9_-]{1,64}';
+const RESOLUTION_ID_SEGMENT = '[A-Za-z0-9_-]{1,64}';
 const SHARE_ID_SEGMENT = '[A-Za-z0-9_-]{1,64}';
 
 const AGENT_THREADS_COLLECTION_PATTERN = new RegExp(
@@ -56,6 +59,12 @@ const PROJECT_SHARE_ITEM_PATTERN = new RegExp(
 const PROJECT_MIND_MAP_PATTERN = new RegExp(
   `^/api/v1/projects/${PROJECT_ID_SEGMENT}/mind-map$`,
 );
+const PROJECT_CONFLICTS_COLLECTION_PATTERN = new RegExp(
+  `^/api/v1/projects/${PROJECT_ID_SEGMENT}/conflicts$`,
+);
+const PROJECT_CONFLICT_ACTION_PATTERN = new RegExp(
+  `^/api/v1/projects/${PROJECT_ID_SEGMENT}/conflicts/${RESOLUTION_ID_SEGMENT}/(?:resolve|reopen)$`,
+);
 const PLATFORM_AI_FEEDBACK_PATH = '/api/v1/platform/ai/feedback';
 const UNIVERSE_KNOWLEDGE_OVERVIEW_PATH = '/api/v1/universe/knowledge/overview';
 const UNIVERSE_KNOWLEDGE_CLUSTER_PATH = '/api/v1/universe/knowledge/cluster';
@@ -73,6 +82,13 @@ function isAnswerActionClientValidatedRoute(pathname: string): boolean {
     PROJECT_SHARE_ITEM_PATTERN.test(pathname) ||
     PROJECT_MIND_MAP_PATTERN.test(pathname) ||
     pathname === PLATFORM_AI_FEEDBACK_PATH
+  );
+}
+
+function isProjectConflictRoute(pathname: string): boolean {
+  return (
+    PROJECT_CONFLICTS_COLLECTION_PATTERN.test(pathname) ||
+    PROJECT_CONFLICT_ACTION_PATTERN.test(pathname)
   );
 }
 
@@ -138,6 +154,9 @@ function isAllowedJsonRoute(
     return true;
   }
   if (method === 'POST' && PROJECT_MIND_MAP_PATTERN.test(pathname)) {
+    return true;
+  }
+  if (method === 'POST' && PROJECT_CONFLICT_ACTION_PATTERN.test(pathname)) {
     return true;
   }
   if (method === 'GET' && pathname === PLATFORM_AI_FEEDBACK_PATH) {
@@ -435,6 +454,35 @@ export class HttpAiEngineClient implements AiEngineClient {
   }
 
   private throwSafeHttpError(status: number, routePathname: string): never {
+    if (isProjectConflictRoute(routePathname)) {
+      if (status === 404) {
+        throw new HttpException(
+          {
+            code: 'CONFLICT_NOT_FOUND',
+            message: 'Requested knowledge conflict was not found.',
+          },
+          404,
+        );
+      }
+      if (status === 409) {
+        throw new ConflictException({
+          code: 'CONFLICT_STATE_ERROR',
+          message: 'Knowledge conflict cannot be updated in its current state.',
+        });
+      }
+      if (status === 400) {
+        throw new BadRequestException({
+          code: 'VALIDATION_FAILED',
+          message: 'Conflict request validation failed.',
+        });
+      }
+      if (status === 422) {
+        throw new UnprocessableEntityException({
+          code: 'VALIDATION_FAILED',
+          message: 'Conflict request validation failed.',
+        });
+      }
+    }
     if (status === 404) {
       throw new HttpException(
         {

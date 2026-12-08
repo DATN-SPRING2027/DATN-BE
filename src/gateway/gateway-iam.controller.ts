@@ -228,6 +228,14 @@ export class GatewayIamController {
     return this.forward(request, response);
   }
 
+  @Get('iam/projects/member-candidates')
+  listProjectCreateMemberCandidates(
+    @Req() request: Request,
+    @Res() response: Response,
+  ): Promise<void> {
+    return this.forward(request, response);
+  }
+
   @Post('iam/organizations')
   createOwnOrganization(
     @Req() request: Request,

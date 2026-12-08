@@ -77,6 +77,30 @@ chat:
     bucket: ""
     existingSecretName: ""
 
+meeting:
+  # Embedded Meet is hosted inside the handover service (MEETING_SERVICE_URL -> handover:3006).
+  # Enable only after applying scripts/migrations/20261130-meeting-schema.mjs and
+  # scripts/migrations/20261201-meeting-capacity.mjs against continuum_meeting.
+  enabled: false
+  livekit:
+    # Public WSS URL returned to browsers (e.g. wss://livekit.continuum.example).
+    url: ""
+    # HTTPS RoomService API URL (optional; defaults to url with wss->https).
+    apiUrl: ""
+    # Set true only when LiveKit server enforces room.auto_create=false.
+    autoCreateDisabled: false
+    # Pre-create this Secret with api-key and api-secret (>= 32 chars) keys when meeting.enabled=true.
+    existingSecretName: ""
+    apiKeyKey: "api-key"
+    apiSecretKey: "api-secret"
+  javis:
+    # Loopback control URL for a Javis sidecar sharing the handover pod network namespace.
+    workerUrl: "http://127.0.0.1:7890"
+    brainEnabled: false
+    # Optional Secret with worker-secret (>= 32 chars) when Javis is enabled.
+    existingSecretName: ""
+    workerSecretKey: "worker-secret"
+
 services:
   iam: { port: 3001, database: continuum_iam, replicas: 1 }
   capture: { port: 3002, database: continuum_capture, replicas: 1 }

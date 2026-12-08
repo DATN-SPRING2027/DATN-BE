@@ -151,7 +151,7 @@ describe('GatewayCaptureController Work Note forwarding', () => {
     );
     expect(timeout).toHaveBeenLastCalledWith(185_000);
 
-    await controller.updateTaskAssessment(
+    await controller.replyTaskAssessment(
       {
         method: 'POST',
         originalUrl:

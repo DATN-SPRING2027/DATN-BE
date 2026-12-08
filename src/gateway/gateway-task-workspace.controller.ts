@@ -142,6 +142,16 @@ export class GatewayTaskWorkspaceController {
     return this.forward(request, response);
   }
 
+  @Get('notifications/health')
+  getNotificationHealth(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Get('notifications/account-events')
+  listAccountEvents(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
   @Patch('notifications/read-all')
   markAllNotificationsRead(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);

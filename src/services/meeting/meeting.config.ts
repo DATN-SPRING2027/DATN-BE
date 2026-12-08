@@ -3,13 +3,15 @@ import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 @Injectable()
 export class MeetingConfig {
   readonly enabled = process.env.MEETING_ENABLED === 'true';
-  readonly serverUrl = process.env.LIVEKIT_URL ?? '';
+  readonly serverUrl = (process.env.LIVEKIT_URL ?? '').trim();
   readonly apiUrl =
-    process.env.LIVEKIT_API_URL ?? this.serverUrl.replace(/^ws/, 'http');
-  readonly apiKey = process.env.LIVEKIT_API_KEY ?? '';
-  readonly apiSecret = process.env.LIVEKIT_API_SECRET ?? '';
-  readonly workerUrl = process.env.JAVIS_WORKER_URL ?? 'http://127.0.0.1:7890';
-  readonly workerSecret = process.env.JAVIS_WORKER_SECRET ?? '';
+    process.env.LIVEKIT_API_URL?.trim() ||
+    this.serverUrl.replace(/^ws/, 'http');
+  readonly apiKey = (process.env.LIVEKIT_API_KEY ?? '').trim();
+  readonly apiSecret = (process.env.LIVEKIT_API_SECRET ?? '').trim();
+  readonly workerUrl =
+    process.env.JAVIS_WORKER_URL?.trim() || 'http://127.0.0.1:7890';
+  readonly workerSecret = (process.env.JAVIS_WORKER_SECRET ?? '').trim();
   readonly brainEnabled = process.env.JAVIS_BRAIN_ENABLED === 'true';
 
   assertEnabled(): void {

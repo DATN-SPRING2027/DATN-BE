@@ -29,7 +29,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- $roles = append $roles (dict "role" "readWrite" "db" $service.database) -}}
 {{- $_ := set $seen $service.database true -}}
 {{- end -}}
-{{- range $extraDb := list "continuum_audit" "continuum_task" -}}
+{{- range $extraDb := list "continuum_audit" "continuum_task" "continuum_meeting" -}}
 {{- if not (hasKey $seen $extraDb) -}}
 {{- $roles = append $roles (dict "role" "readWrite" "db" $extraDb) -}}
 {{- end -}}

@@ -7,7 +7,7 @@ import {
 } from '../../../integrations/ai-engine/run-capability.store';
 import { ROOM_VOICE_PERSONAL_TOOL_DENYLIST } from '../../../integrations/ai-engine/ipc/operational-catalog.helpers';
 import { MeetingJavisVoiceService } from '../meeting-javis-voice.service';
-import { LiveJavisBrain } from './live-javis.brain';
+import { LiveJavisBrain, resolveLoopbackJavisAskUrl } from './live-javis.brain';
 
 class MemoryCapKv implements CapabilityKvBackend {
   private readonly map = new Map<string, string>();
@@ -639,5 +639,27 @@ describe('Phase V4 Voice ACL Gate, RunCapability voiceScope & LiveJavisBrain (O4
     expect(seenBackendReqs[1]?.priorTurns).toHaveLength(1);
 
     await brain.close();
+  });
+
+  it('resolves unified loopback /internal/meetings/:meetingId/javis/ask URL for both monolith and standalone handover and rejects non-loopback hosts', () => {
+    expect(
+      resolveLoopbackJavisAskUrl('http://127.0.0.1:3001', MEETING_ID).href,
+    ).toBe(`http://127.0.0.1:3001/internal/meetings/${MEETING_ID}/javis/ask`);
+    expect(
+      resolveLoopbackJavisAskUrl('http://127.0.0.1:3006', MEETING_ID).href,
+    ).toBe(`http://127.0.0.1:3006/internal/meetings/${MEETING_ID}/javis/ask`);
+    expect(
+      resolveLoopbackJavisAskUrl('http://[::1]:3006', MEETING_ID).href,
+    ).toBe(`http://[::1]:3006/internal/meetings/${MEETING_ID}/javis/ask`);
+
+    expect(() =>
+      resolveLoopbackJavisAskUrl('http://handover:3006', MEETING_ID),
+    ).toThrow(/loopback/i);
+    expect(() =>
+      resolveLoopbackJavisAskUrl('https://127.0.0.1:3006', MEETING_ID),
+    ).toThrow(/loopback/i);
+    expect(() =>
+      resolveLoopbackJavisAskUrl('http://user:pass@127.0.0.1:3006', MEETING_ID),
+    ).toThrow(/loopback/i);
   });
 });

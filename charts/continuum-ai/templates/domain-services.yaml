@@ -119,6 +119,64 @@ spec:
                   key: secret-access-key
             {{- end }}
             {{- end }}
+            {{- if eq $name "handover" }}
+            - name: IAM_SERVICE_URL
+              value: http://{{ include "continuum-ai.fullname" $ }}-iam:3001
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.auth.existingSecretName }}
+                  key: jwt-secret
+            - name: SAG_API_BASE_URL
+              value: {{ default "" $.Values.sag.apiBaseUrl | quote }}
+            {{- if $.Values.sag.existingSecretName }}
+            - name: SAG_BFF_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.sag.existingSecretName }}
+                  key: {{ default "sag-bff-service-token" $.Values.sag.bffServiceTokenKey }}
+                  optional: true
+            {{- end }}
+            {{- $meeting := default (dict) $.Values.meeting }}
+            {{- $meetingEnabled := default false $meeting.enabled }}
+            {{- $livekit := default (dict) $meeting.livekit }}
+            {{- $javis := default (dict) $meeting.javis }}
+            {{- $livekitSecret := default "" $livekit.existingSecretName }}
+            {{- if and $meetingEnabled (not $livekitSecret) }}
+            {{- fail "meeting.livekit.existingSecretName is required when meeting.enabled=true" }}
+            {{- end }}
+            - name: MEETING_ENABLED
+              value: {{ $meetingEnabled | quote }}
+            - name: LIVEKIT_URL
+              value: {{ default "" $livekit.url | quote }}
+            - name: LIVEKIT_API_URL
+              value: {{ default "" $livekit.apiUrl | quote }}
+            - name: LIVEKIT_AUTO_CREATE_DISABLED
+              value: {{ default false $livekit.autoCreateDisabled | quote }}
+            {{- if $livekitSecret }}
+            - name: LIVEKIT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $livekitSecret }}
+                  key: {{ default "api-key" $livekit.apiKeyKey }}
+            - name: LIVEKIT_API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $livekitSecret }}
+                  key: {{ default "api-secret" $livekit.apiSecretKey }}
+            {{- end }}
+            - name: JAVIS_WORKER_URL
+              value: {{ default "http://127.0.0.1:7890" $javis.workerUrl | quote }}
+            - name: JAVIS_BRAIN_ENABLED
+              value: {{ default false $javis.brainEnabled | quote }}
+            {{- if $javis.existingSecretName }}
+            - name: JAVIS_WORKER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $javis.existingSecretName }}
+                  key: {{ default "worker-secret" $javis.workerSecretKey }}
+            {{- end }}
+            {{- end }}
             {{- if eq $name "iam" }}
             - name: ORGANIZATION_INVITATION_A7_NOTIFICATION_EVIDENCE_SHA256
               valueFrom:

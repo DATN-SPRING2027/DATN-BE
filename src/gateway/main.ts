@@ -9,6 +9,16 @@ import {
 } from '../bootstrap';
 import { closeSharedHttpRedisConnections } from '../common/redis/redis-connection';
 
+/**
+ * Standalone HTTP API Gateway entrypoint.
+ *
+ * WebSocket routing invariant (G28-6): Chat realtime WebSocket traffic on
+ * `/internal/chat/ws` is intentionally terminated directly by the Chat service
+ * (`CHAT_SERVICE_URL`) via edge Nginx (`nginx/nginx.conf`) or Kubernetes Ingress
+ * (`charts/continuum-ai/templates/gateway-deployment.yaml`) rather than proxied
+ * frame-by-frame through NestJS Gateway. See `docs/openapi/chat-v1.openapi.json`
+ * (`x-websocket.path`) and `Document/architecture/10_HUMAN_CHAT_RUNTIME_ARCHITECTURE.md`.
+ */
 async function bootstrap() {
   const app = await NestFactory.create(GatewayModule);
   app.enableShutdownHooks();

@@ -10,6 +10,7 @@ import { GatewayCaptureController } from './gateway-capture.controller';
 import { GatewayHandoverController } from './gateway-handover.controller';
 import { GatewayAiController } from './gateway-ai.controller';
 import { GatewayMcpController } from './gateway-mcp.controller';
+import { GatewayMeetingController } from './gateway-meeting.controller';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { GatewayMcpController } from './gateway-mcp.controller';
     GatewayHandoverController,
     GatewayAiController,
     GatewayMcpController,
+    GatewayMeetingController,
   ],
 })
 export class GatewayModule {}

@@ -25,6 +25,7 @@ export interface EnvironmentVariables {
   SERVICE_PORT: number;
   IAM_SERVICE_URL: string;
   MCP_SERVICE_URL?: string;
+  MEETING_SERVICE_URL?: string;
   CAPTURE_SERVICE_URL: string;
   JIRA_SERVICE_URL: string;
   LIFECYCLE_SERVICE_URL: string;
@@ -207,6 +208,11 @@ const environmentSchema = Joi.object<EnvironmentVariables>({
   SERVICE_PORT: Joi.number().integer().min(1).max(65535).default(3001),
   IAM_SERVICE_URL: Joi.string().uri().default('http://127.0.0.1:3001'),
   MCP_SERVICE_URL: Joi.string()
+    .trim()
+    .uri({ scheme: ['http', 'https'] })
+    .empty('')
+    .optional(),
+  MEETING_SERVICE_URL: Joi.string()
     .trim()
     .uri({ scheme: ['http', 'https'] })
     .empty('')
@@ -565,6 +571,7 @@ const environmentSchema = Joi.object<EnvironmentVariables>({
 const INTERNAL_SERVICE_URL_KEYS = [
   'IAM_SERVICE_URL',
   'MCP_SERVICE_URL',
+  'MEETING_SERVICE_URL',
   'CAPTURE_SERVICE_URL',
   'JIRA_SERVICE_URL',
   'LIFECYCLE_SERVICE_URL',
