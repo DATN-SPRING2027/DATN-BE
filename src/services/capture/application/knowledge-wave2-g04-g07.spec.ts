@@ -1435,5 +1435,1387 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
         },
       });
     });
+
+    it('Round 2 P1 #1: resolveContinuumSourcesBySagDocumentIds resolves a batch in bounded $in queries without N+1 and enforces Work Report ACL', async () => {
+      const docVerFind = jest.fn(() => ({
+        toArray: jest.fn().mockResolvedValue([
+          {
+            documentId: new Types.ObjectId(docId),
+            versionNumber: 2,
+            status: 'APPROVED',
+            title: 'Architecture Spec v2',
+            knowledgeSync: {
+              sagDocumentId: 'sag-doc-ok',
+              sagVersionNo: 2,
+              status: 'SEARCH_READY',
+            },
+          },
+        ]),
+      }));
+      const docFind = jest.fn(() => ({
+        toArray: jest.fn().mockResolvedValue([
+          {
+            _id: new Types.ObjectId(docId),
+            title: 'Architecture Spec',
+            status: 'APPROVED',
+          },
+        ]),
+      }));
+      const noteFind = jest.fn(() => ({
+        toArray: jest.fn().mockResolvedValue([
+          {
+            _id: new Types.ObjectId(noteId),
+            organizationId: new Types.ObjectId(orgId),
+            projectId: new Types.ObjectId(projectId),
+            taskId: new Types.ObjectId(taskId),
+            title: 'Edited Pending Note',
+            status: 'CONFIRMED',
+            currentVersionNumber: 2,
+            provenance: {
+              review: { status: 'PENDING_REVIEW' },
+              previousSagDocumentIds: ['sag-note-edited-pending'],
+            },
+          },
+        ]),
+      }));
+      const reportFind = jest.fn(() => ({
+        toArray: jest.fn().mockResolvedValue([
+          {
+            _id: new Types.ObjectId(reportId),
+            memberUserId: new Types.ObjectId(memberId),
+            reportScope: 'MEMBER',
+            title: 'Own Report',
+            status: 'APPROVED',
+            currentVersionNumber: 1,
+            provenance: {
+              knowledgeSync: {
+                sagDocumentId: 'sag-report-own',
+                status: 'SEARCH_READY',
+              },
+            },
+          },
+          {
+            _id: new Types.ObjectId(peerReportId),
+            memberUserId: new Types.ObjectId(peerMemberId),
+            reportScope: 'MEMBER',
+            title: 'Peer Secret Report',
+            status: 'APPROVED',
+            currentVersionNumber: 1,
+            provenance: {
+              knowledgeSync: {
+                sagDocumentId: 'sag-report-peer',
+                status: 'SEARCH_READY',
+              },
+            },
+          },
+        ]),
+      }));
+
+      const service = new WorkNotesService(
+        {} as unknown as WorkNotesAuthorizationService,
+        makeConnection({
+          project_document_versions: { find: docVerFind },
+          project_documents: { find: docFind },
+          work_notes: { find: noteFind },
+          work_reports: { find: reportFind },
+        }),
+      );
+
+      const batch = await service.resolveContinuumSourcesBySagDocumentIds({
+        organizationId: orgId,
+        projectId,
+        sagDocumentIds: [
+          'sag-doc-ok',
+          'sag-note-edited-pending',
+          'sag-report-own',
+          'sag-report-peer',
+          'sag-external-unmapped',
+        ],
+        viewer: {
+          userId: memberId,
+          isLeader: false,
+          isManager: false,
+          isProjectMember: true,
+        },
+      });
+
+      // Bounded batched $in queries (NEVER per-unit N+1)
+      expect(docVerFind).toHaveBeenCalledTimes(1);
+      expect(docFind).toHaveBeenCalledTimes(1);
+      expect(noteFind).toHaveBeenCalledTimes(1);
+      expect(reportFind).toHaveBeenCalledTimes(1);
+
+      expect(batch.get('sag-doc-ok')).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: docId,
+          version: 2,
+          title: 'Architecture Spec v2',
+          status: 'APPROVED',
+          isRevoked: false,
+        },
+      });
+      expect(batch.get('sag-note-edited-pending')).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_NOTE',
+          id: noteId,
+          version: 2,
+          taskId,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      });
+      expect(batch.get('sag-report-own')).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_REPORT',
+          id: reportId,
+          version: 1,
+          title: 'Own Report',
+          status: 'APPROVED',
+          isRevoked: false,
+        },
+      });
+      expect(batch.get('sag-report-peer')).toEqual({ outcome: 'DENIED' });
+      expect(batch.get('sag-external-unmapped')).toEqual({
+        outcome: 'NOT_CONTINUUM_SOURCE',
+      });
+    });
+
+    it('Round 2 P1 #2: updateTaskNote preserves previousSagDocumentIds & outbox sagDocumentId so pending-reapproval notes resolve as isRevoked: true (NEVER NOT_CONTINUUM_SOURCE), plus work_note_versions / work_report_versions / outbox fallbacks', async () => {
+      const updatedAt = new Date('2026-12-08T10:00:00.000Z');
+      let storedNote: Record<string, unknown> = {
+        _id: new Types.ObjectId(noteId),
+        organizationId: new Types.ObjectId(orgId),
+        projectId: new Types.ObjectId(projectId),
+        taskId: new Types.ObjectId(taskId),
+        authorUserId: new Types.ObjectId(memberId),
+        authorName: 'Mina Member',
+        type: 'TASK_NOTE',
+        status: 'CONFIRMED',
+        title: 'Original Approved Note',
+        whatDone: 'Done v1',
+        howSolved: 'Solved v1',
+        whyThisWay: 'Reason v1',
+        currentVersionNumber: 1,
+        provenance: {
+          review: { status: 'APPROVED', history: [] },
+          knowledgeSync: {
+            documentId: noteId,
+            version: 1,
+            sagDocumentId: 'sag-note-v1-live',
+            sagVersionNo: 1,
+            status: 'SEARCH_READY',
+            searchStatus: 'SEARCH_READY',
+            searchReady: true,
+          },
+        },
+        createdAt: updatedAt,
+        updatedAt,
+      };
+      const outboxEvents: Array<Record<string, unknown>> = [];
+      const versionUpdates: Array<unknown[]> = [];
+
+      const service = new WorkNotesService(
+        {
+          resolveTask: jest.fn().mockResolvedValue(memberActor),
+        } as unknown as WorkNotesAuthorizationService,
+        makeConnection({
+          work_notes: {
+            findOne: jest.fn((filter: Record<string, unknown>) => {
+              const prov = storedNote.provenance as Record<string, unknown>;
+              const sync = prov?.knowledgeSync as
+                { sagDocumentId?: string } | undefined;
+              const prevIds = (prov?.previousSagDocumentIds ?? []) as string[];
+              if (
+                filter._id instanceof Types.ObjectId &&
+                filter._id.toHexString() === noteId
+              ) {
+                return Promise.resolve(storedNote);
+              }
+              if (
+                filter['provenance.knowledgeSync.sagDocumentId'] &&
+                sync?.sagDocumentId ===
+                  filter['provenance.knowledgeSync.sagDocumentId']
+              ) {
+                return Promise.resolve(storedNote);
+              }
+              if (
+                typeof filter['provenance.previousSagDocumentIds'] ===
+                  'string' &&
+                prevIds.includes(filter['provenance.previousSagDocumentIds'])
+              ) {
+                return Promise.resolve(storedNote);
+              }
+              return Promise.resolve(null);
+            }),
+            findOneAndUpdate: jest.fn(
+              (_filter: unknown, update: { $set: Record<string, unknown> }) => {
+                storedNote = { ...storedNote, ...update.$set };
+                return Promise.resolve(storedNote);
+              },
+            ),
+            find: jest.fn(() => ({
+              toArray: jest.fn().mockImplementation(() => {
+                return Promise.resolve([storedNote]);
+              }),
+            })),
+          },
+          work_note_versions: {
+            updateOne: jest.fn((...args: unknown[]) => {
+              versionUpdates.push(args);
+              return Promise.resolve({ modifiedCount: 1 });
+            }),
+            findOne: jest.fn((filter: Record<string, unknown>) => {
+              if (
+                filter['provenance.knowledgeSync.sagDocumentId'] ===
+                'sag-legacy-version-only'
+              ) {
+                return Promise.resolve({
+                  workNoteId: new Types.ObjectId(noteId),
+                  versionNumber: 1,
+                  provenance: {
+                    knowledgeSync: {
+                      sagDocumentId: 'sag-legacy-version-only',
+                      status: 'SEARCH_READY',
+                    },
+                  },
+                });
+              }
+              return Promise.resolve(null);
+            }),
+            find: jest.fn(() => ({
+              toArray: jest.fn().mockResolvedValue([]),
+            })),
+          },
+          work_report_versions: {
+            findOne: jest.fn((filter: Record<string, unknown>) => {
+              if (
+                filter['provenance.knowledgeSync.sagDocumentId'] ===
+                'sag-peer-report-v1-reopened'
+              ) {
+                return Promise.resolve({
+                  reportId: new Types.ObjectId(peerReportId),
+                  versionNumber: 1,
+                  provenance: {
+                    knowledgeSync: {
+                      sagDocumentId: 'sag-peer-report-v1-reopened',
+                      status: 'REVOKED',
+                    },
+                  },
+                });
+              }
+              return Promise.resolve(null);
+            }),
+            find: jest.fn(() => ({
+              toArray: jest.fn().mockResolvedValue([]),
+            })),
+          },
+          work_reports: {
+            findOne: jest.fn((filter: Record<string, unknown>) => {
+              if (
+                filter._id instanceof Types.ObjectId &&
+                filter._id.toHexString() === peerReportId
+              ) {
+                return Promise.resolve({
+                  _id: new Types.ObjectId(peerReportId),
+                  organizationId: new Types.ObjectId(orgId),
+                  projectId: new Types.ObjectId(projectId),
+                  memberUserId: new Types.ObjectId(peerMemberId),
+                  reportScope: 'MEMBER',
+                  status: 'CHANGES_REQUESTED',
+                  currentVersionNumber: 1,
+                  provenance: {},
+                });
+              }
+              return Promise.resolve(null);
+            }),
+            find: jest.fn(() => ({
+              toArray: jest.fn().mockResolvedValue([]),
+            })),
+          },
+          outbox_events: {
+            findOne: jest.fn((filter: Record<string, unknown>) => {
+              const orClauses = (filter.$or ?? []) as Array<
+                Record<string, unknown>
+              >;
+              if (
+                orClauses.some(
+                  (c) => c['payload.sagDocumentId'] === 'sag-deleted-doc-v1',
+                )
+              ) {
+                return Promise.resolve({
+                  eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+                  aggregateType: 'PROJECT_DOCUMENT',
+                  aggregateId: docId,
+                  payload: {
+                    organizationId: orgId,
+                    projectId,
+                    version: 1,
+                    sagDocumentId: 'sag-deleted-doc-v1',
+                  },
+                });
+              }
+              return Promise.resolve(null);
+            }),
+            find: jest.fn(() => ({
+              toArray: jest.fn().mockResolvedValue([]),
+            })),
+          },
+        }),
+        {
+          append: jest.fn((ev: Record<string, unknown>) => {
+            outboxEvents.push(ev);
+            return Promise.resolve(undefined);
+          }),
+        } as unknown as OutboxService,
+      );
+
+      // 1. Edit approved Task Note back to PENDING_REVIEW
+      await service.updateTaskNote(
+        { ifMatch: `"${updatedAt.toISOString()}"` },
+        projectId,
+        taskId,
+        noteId,
+        {
+          title: 'Edited Pending Title',
+          accomplishments: 'Done v2',
+          approach: 'Solved v2',
+          reason: 'Reason v2',
+        },
+      );
+
+      // Verify previousSagDocumentIds preserved on work_notes AND sagDocumentId recorded on outbox
+      const nextProv = storedNote.provenance as Record<string, unknown>;
+      expect(nextProv.knowledgeSync).toBeUndefined();
+      expect(nextProv.previousSagDocumentIds).toEqual(['sag-note-v1-live']);
+      const revokeEvent = outboxEvents.find(
+        (ev) => ev.eventName === 'KNOWLEDGE_SOURCE_REVOKED',
+      );
+      expect(revokeEvent?.payload).toMatchObject({
+        sagDocumentId: 'sag-note-v1-live',
+        version: 1,
+        reason: 'UPDATED_PENDING_REAPPROVAL',
+      });
+      expect(versionUpdates.length).toBeGreaterThanOrEqual(1);
+
+      // 2. Single-ID resolver sees the edited pending-review note as isRevoked: true (NEVER NOT_CONTINUUM_SOURCE!)
+      const resolvedPending =
+        await service.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-note-v1-live',
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(resolvedPending).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_NOTE',
+          id: noteId,
+          version: 2,
+          taskId,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      });
+
+      // 3. Batch resolver also sees it as isRevoked: true
+      const resolvedBatch =
+        await service.resolveContinuumSourcesBySagDocumentIds({
+          organizationId: orgId,
+          projectId,
+          sagDocumentIds: ['sag-note-v1-live'],
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(resolvedBatch.get('sag-note-v1-live')).toEqual(resolvedPending);
+
+      // 4. Historical work_note_versions fallback also resolves as isRevoked: true
+      const resolvedLegacyVersion =
+        await service.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-legacy-version-only',
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(resolvedLegacyVersion).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_NOTE',
+          id: noteId,
+          version: 1,
+          taskId,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      });
+
+      // 5. Reopened peer Work Report in work_report_versions returns DENIED for non-owner Member and isRevoked: true for Leader!
+      const peerMemberRes = await service.resolveContinuumSourceBySagDocumentId(
+        {
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-peer-report-v1-reopened',
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        },
+      );
+      expect(peerMemberRes).toEqual({ outcome: 'DENIED' });
+
+      const leaderReportRes =
+        await service.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-peer-report-v1-reopened',
+          viewer: {
+            userId: leaderId,
+            isLeader: true,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(leaderReportRes).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_REPORT',
+          id: peerReportId,
+          version: 1,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      });
+
+      // 6. Pending KNOWLEDGE_SOURCE_REVOKED outbox fallback for hard-deleted Project Document resolves as isRevoked: true
+      const deletedDocOutboxRes =
+        await service.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-deleted-doc-v1',
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(deletedDocOutboxRes).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: docId,
+          version: 1,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      });
+    });
+
+    it('Round 2 P1 #3: manual REVOKE of v1 on Document, Task Note, and Work Report guards parent update atomically by version so concurrent v2 approval is NEVER overwritten', async () => {
+      // Minimal MongoDB predicate evaluator for atomic $and/$or/$lte/$exists/$ne guards
+      const getByPath = (doc: Record<string, unknown>, path: string): unknown =>
+        path.split('.').reduce<unknown>((acc, key) => {
+          if (acc && typeof acc === 'object' && !Array.isArray(acc)) {
+            return (acc as Record<string, unknown>)[key];
+          }
+          return undefined;
+        }, doc);
+
+      const matchesFilter = (
+        doc: Record<string, unknown>,
+        filter: Record<string, unknown>,
+      ): boolean => {
+        for (const [key, cond] of Object.entries(filter)) {
+          if (key === '$and') {
+            if (
+              !(cond as Array<Record<string, unknown>>).every((c) =>
+                matchesFilter(doc, c),
+              )
+            ) {
+              return false;
+            }
+            continue;
+          }
+          if (key === '$or') {
+            if (
+              !(cond as Array<Record<string, unknown>>).some((c) =>
+                matchesFilter(doc, c),
+              )
+            ) {
+              return false;
+            }
+            continue;
+          }
+          const actual = getByPath(doc, key);
+          if (
+            cond &&
+            typeof cond === 'object' &&
+            !Array.isArray(cond) &&
+            !(cond instanceof Types.ObjectId)
+          ) {
+            const ops = cond as Record<string, unknown>;
+            if ('$exists' in ops && (actual !== undefined) !== ops.$exists) {
+              return false;
+            }
+            if (
+              '$lte' in ops &&
+              (typeof actual !== 'number' || actual > Number(ops.$lte))
+            ) {
+              return false;
+            }
+            if ('$ne' in ops && actual === ops.$ne) {
+              return false;
+            }
+          } else if (cond instanceof Types.ObjectId) {
+            if (String(actual) !== String(cond)) return false;
+          } else if (actual !== cond) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const v1DocSync = {
+        documentId: docId,
+        version: 1,
+        sagDocumentId: 'sag-doc-v1',
+        status: 'SEARCH_READY',
+        searchStatus: 'SEARCH_READY',
+        searchReady: true,
+      };
+      const v2DocSync = {
+        documentId: docId,
+        version: 2,
+        sagDocumentId: 'sag-doc-v2',
+        status: 'SEARCH_READY',
+        searchStatus: 'SEARCH_READY',
+        searchReady: true,
+      };
+
+      const liveParentDoc: Record<string, unknown> = {
+        _id: new Types.ObjectId(docId),
+        organizationId: new Types.ObjectId(orgId),
+        projectId: new Types.ObjectId(projectId),
+        status: 'APPROVED',
+        currentVersionNumber: 1,
+        latestApprovedVersionNumber: 1,
+        createdByUserId: new Types.ObjectId(memberId),
+        knowledgeSync: v1DocSync,
+      };
+      const v1DocVerRow: Record<string, unknown> = {
+        _id: new Types.ObjectId(),
+        documentId: new Types.ObjectId(docId),
+        organizationId: new Types.ObjectId(orgId),
+        projectId: new Types.ObjectId(projectId),
+        versionNumber: 1,
+        status: 'APPROVED',
+        knowledgeSync: v1DocSync,
+      };
+
+      const liveParentNote: Record<string, unknown> = {
+        _id: new Types.ObjectId(noteId),
+        organizationId: new Types.ObjectId(orgId),
+        projectId: new Types.ObjectId(projectId),
+        taskId: new Types.ObjectId(taskId),
+        authorUserId: new Types.ObjectId(memberId),
+        type: 'TASK_NOTE',
+        status: 'CONFIRMED',
+        currentVersionNumber: 1,
+        provenance: {
+          review: { status: 'APPROVED' },
+          knowledgeSync: { ...v1DocSync, documentId: noteId },
+        },
+      };
+      const v1NoteVerRow: Record<string, unknown> = {
+        workNoteId: new Types.ObjectId(noteId),
+        versionNumber: 1,
+        provenance: {
+          knowledgeSync: { ...v1DocSync, documentId: noteId },
+        },
+      };
+
+      const liveParentReport: Record<string, unknown> = {
+        _id: new Types.ObjectId(reportId),
+        organizationId: new Types.ObjectId(orgId),
+        projectId: new Types.ObjectId(projectId),
+        memberUserId: new Types.ObjectId(memberId),
+        reportScope: 'MEMBER',
+        status: 'APPROVED',
+        currentVersionNumber: 1,
+        provenance: {
+          knowledgeSync: { ...v1DocSync, documentId: reportId },
+        },
+      };
+      const v1ReportVerRow: Record<string, unknown> = {
+        reportId: new Types.ObjectId(reportId),
+        versionNumber: 1,
+        provenance: {
+          knowledgeSync: { ...v1DocSync, documentId: reportId },
+        },
+      };
+
+      const sagTransport: SagKnowledgeSyncTransport = {
+        uploadProjectDocument: jest.fn(),
+        revokeProjectDocument: jest.fn((input) => {
+          // Simulate concurrent v2 approval landing in MongoDB WHILE v1 revoke awaits SAG!
+          if (input.documentId === docId) {
+            liveParentDoc.currentVersionNumber = 2;
+            liveParentDoc.latestApprovedVersionNumber = 2;
+            liveParentDoc.knowledgeSync = v2DocSync;
+          } else if (input.documentId === noteId) {
+            liveParentNote.currentVersionNumber = 2;
+            liveParentNote.provenance = {
+              review: { status: 'APPROVED' },
+              knowledgeSync: { ...v2DocSync, documentId: noteId },
+            };
+          } else if (input.documentId === reportId) {
+            liveParentReport.currentVersionNumber = 2;
+            liveParentReport.provenance = {
+              knowledgeSync: { ...v2DocSync, documentId: reportId },
+            };
+          }
+          return Promise.resolve({
+            status: 'REVOKED' as const,
+            documentId: 'sag-revoked-v1',
+          });
+        }),
+      };
+
+      const service = new WorkNotesService(
+        {
+          resolveProject: jest.fn().mockResolvedValue(makeActor()),
+          resolveTask: jest.fn().mockResolvedValue(makeActor()),
+        } as unknown as WorkNotesAuthorizationService,
+        makeConnection({
+          project_documents: {
+            findOne: jest.fn().mockResolvedValue({ ...liveParentDoc }),
+            updateOne: jest.fn(
+              (
+                filter: Record<string, unknown>,
+                update: { $set?: Record<string, unknown> },
+              ) => {
+                if (!matchesFilter(liveParentDoc, filter)) {
+                  return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+                }
+                Object.assign(liveParentDoc, update.$set ?? {});
+                return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+              },
+            ),
+          },
+          project_document_versions: {
+            findOne: jest.fn().mockResolvedValue(v1DocVerRow),
+            updateOne: jest.fn(
+              (
+                _filter: Record<string, unknown>,
+                update: { $set?: Record<string, unknown> },
+              ) => {
+                Object.assign(v1DocVerRow, update.$set ?? {});
+                return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+              },
+            ),
+          },
+          work_notes: {
+            findOne: jest.fn().mockResolvedValue({ ...liveParentNote }),
+            updateOne: jest.fn(
+              (
+                filter: Record<string, unknown>,
+                update: { $set?: Record<string, unknown> },
+              ) => {
+                if (!matchesFilter(liveParentNote, filter)) {
+                  return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+                }
+                if (update.$set?.['provenance.knowledgeSync']) {
+                  (
+                    liveParentNote.provenance as Record<string, unknown>
+                  ).knowledgeSync = update.$set['provenance.knowledgeSync'];
+                }
+                return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+              },
+            ),
+          },
+          work_note_versions: {
+            updateOne: jest.fn(
+              (
+                _filter: Record<string, unknown>,
+                update: { $set?: Record<string, unknown> },
+              ) => {
+                if (update.$set?.['provenance.knowledgeSync']) {
+                  (
+                    v1NoteVerRow.provenance as Record<string, unknown>
+                  ).knowledgeSync = update.$set['provenance.knowledgeSync'];
+                }
+                return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+              },
+            ),
+          },
+          work_reports: {
+            findOne: jest.fn().mockResolvedValue({ ...liveParentReport }),
+            updateOne: jest.fn(
+              (
+                filter: Record<string, unknown>,
+                update: { $set?: Record<string, unknown> },
+              ) => {
+                if (!matchesFilter(liveParentReport, filter)) {
+                  return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+                }
+                if (update.$set?.['provenance.knowledgeSync']) {
+                  (
+                    liveParentReport.provenance as Record<string, unknown>
+                  ).knowledgeSync = update.$set['provenance.knowledgeSync'];
+                }
+                return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+              },
+            ),
+          },
+          work_report_versions: {
+            updateOne: jest.fn(
+              (
+                _filter: Record<string, unknown>,
+                update: { $set?: Record<string, unknown> },
+              ) => {
+                if (update.$set?.['provenance.knowledgeSync']) {
+                  (
+                    v1ReportVerRow.provenance as Record<string, unknown>
+                  ).knowledgeSync = update.$set['provenance.knowledgeSync'];
+                }
+                return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+              },
+            ),
+          },
+        }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        sagTransport,
+      );
+
+      // 1. Project Document manual revoke v1 vs concurrent v2 approval
+      await service.controlDocumentKnowledge({}, projectId, docId, 'REVOKE');
+      expect((v1DocVerRow.knowledgeSync as { status: string }).status).toBe(
+        'REVOKED',
+      );
+      expect(liveParentDoc.knowledgeSync).toEqual(v2DocSync);
+
+      // 2. Task Note manual revoke v1 vs concurrent v2 approval
+      await service.controlTaskNoteKnowledge({}, projectId, noteId, 'REVOKE');
+      expect(
+        (
+          (v1NoteVerRow.provenance as Record<string, unknown>)
+            .knowledgeSync as {
+            status: string;
+          }
+        ).status,
+      ).toBe('REVOKED');
+      expect(
+        (liveParentNote.provenance as Record<string, unknown>).knowledgeSync,
+      ).toEqual({ ...v2DocSync, documentId: noteId });
+
+      // 3. Work Report manual revoke v1 vs concurrent v2 approval
+      await service.controlWorkReportKnowledge(
+        {},
+        projectId,
+        reportId,
+        'REVOKE',
+      );
+      expect(
+        (
+          (v1ReportVerRow.provenance as Record<string, unknown>)
+            .knowledgeSync as { status: string }
+        ).status,
+      ).toBe('REVOKED');
+      expect(
+        (liveParentReport.provenance as Record<string, unknown>).knowledgeSync,
+      ).toEqual({ ...v2DocSync, documentId: reportId });
+    });
+
+    it('Round 2 Review Findings #2, #3, #4, #5b: version DESC precedence, revoked v2 blocking stale v1, live-status atomic guards on non-revoke writes, deleteDocument PUBLISHED tombstone, and orphaned work_note_versions DENIED', async () => {
+      // 2a: v1 REVOKED + v2 APPROVED under SAME sagDocumentId -> single resolver sorts DESC and returns v2 isRevoked: false
+      const v1RevokedRow = {
+        documentId: new Types.ObjectId(docId),
+        versionNumber: 1,
+        status: 'APPROVED',
+        title: 'Spec v1',
+        knowledgeSync: {
+          sagDocumentId: 'sag-shared-doc',
+          sagVersionNo: 1,
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+        },
+      };
+      const v2ActiveRow = {
+        documentId: new Types.ObjectId(docId),
+        versionNumber: 2,
+        status: 'APPROVED',
+        title: 'Spec v2',
+        knowledgeSync: {
+          sagDocumentId: 'sag-shared-doc',
+          sagVersionNo: 2,
+          status: 'SEARCH_READY',
+          searchStatus: 'SEARCH_READY',
+        },
+      };
+      const v1ActiveBeforeV2Revoke = {
+        documentId: new Types.ObjectId(docId),
+        versionNumber: 1,
+        status: 'APPROVED',
+        title: 'Revoked Doc v1',
+        knowledgeSync: {
+          sagDocumentId: 'sag-revoked-v2-doc',
+          sagVersionNo: 1,
+          status: 'SEARCH_READY',
+          searchStatus: 'SEARCH_READY',
+        },
+      };
+
+      const makeDocVerCursor = (rows: Array<Record<string, unknown>>) => ({
+        sort: jest.fn((sortSpec: { versionNumber?: number }) => {
+          const sorted = [...rows].sort((a, b) =>
+            sortSpec.versionNumber === -1
+              ? Number(b.versionNumber) - Number(a.versionNumber)
+              : Number(a.versionNumber) - Number(b.versionNumber),
+          );
+          return {
+            limit: jest.fn((n: number) => ({
+              toArray: jest.fn().mockResolvedValue(sorted.slice(0, n)),
+            })),
+            toArray: jest.fn().mockResolvedValue(sorted),
+          };
+        }),
+        toArray: jest.fn().mockResolvedValue(rows),
+      });
+
+      let currentParentDocFor2: Record<string, unknown> = {
+        _id: new Types.ObjectId(docId),
+        status: 'APPROVED',
+        title: 'Spec v2',
+        knowledgeSync: {
+          version: 2,
+          sagDocumentId: 'sag-shared-doc',
+          status: 'SEARCH_READY',
+        },
+      };
+
+      const resolverService = new WorkNotesService(
+        {} as unknown as WorkNotesAuthorizationService,
+        makeConnection({
+          project_document_versions: {
+            find: jest.fn((filter: Record<string, unknown>) => {
+              const sagFilter = filter['knowledgeSync.sagDocumentId'];
+              const matchesShared =
+                sagFilter === 'sag-shared-doc' ||
+                (typeof sagFilter === 'object' &&
+                  sagFilter !== null &&
+                  ((sagFilter as { $in?: string[] }).$in ?? []).includes(
+                    'sag-shared-doc',
+                  ));
+              const matchesRevokedV2 =
+                sagFilter === 'sag-revoked-v2-doc' ||
+                (typeof sagFilter === 'object' &&
+                  sagFilter !== null &&
+                  ((sagFilter as { $in?: string[] }).$in ?? []).includes(
+                    'sag-revoked-v2-doc',
+                  ));
+              const out: Array<Record<string, unknown>> = [];
+              if (matchesShared) out.push(v1RevokedRow, v2ActiveRow);
+              if (matchesRevokedV2) out.push(v1ActiveBeforeV2Revoke);
+              return makeDocVerCursor(out);
+            }),
+          },
+          project_documents: {
+            findOne: jest.fn((filter: Record<string, unknown>) => {
+              if (
+                filter._id instanceof Types.ObjectId &&
+                filter._id.toHexString() === docId
+              ) {
+                return Promise.resolve(currentParentDocFor2);
+              }
+              const syncSagId = (
+                currentParentDocFor2.knowledgeSync as
+                  { sagDocumentId?: string } | undefined
+              )?.sagDocumentId;
+              if (
+                filter['knowledgeSync.sagDocumentId'] &&
+                filter['knowledgeSync.sagDocumentId'] === syncSagId
+              ) {
+                return Promise.resolve(currentParentDocFor2);
+              }
+              return Promise.resolve(null);
+            }),
+            find: jest.fn((filter: Record<string, unknown>) => {
+              const syncSagId = (
+                currentParentDocFor2.knowledgeSync as
+                  { sagDocumentId?: string } | undefined
+              )?.sagDocumentId;
+              const inIds =
+                (
+                  filter['knowledgeSync.sagDocumentId'] as
+                    { $in?: string[] } | undefined
+                )?.$in ?? [];
+              const inObjIds =
+                (filter._id as { $in?: Types.ObjectId[] } | undefined)?.$in ??
+                [];
+              const matched =
+                (syncSagId && inIds.includes(syncSagId)) ||
+                inObjIds.some((oidVal) => oidVal.toHexString() === docId);
+              return {
+                toArray: jest
+                  .fn()
+                  .mockResolvedValue(matched ? [currentParentDocFor2] : []),
+              };
+            }),
+          },
+          work_note_versions: {
+            findOne: jest.fn((filter: Record<string, unknown>) => {
+              if (
+                filter['provenance.knowledgeSync.sagDocumentId'] ===
+                'sag-orphaned-note-ver'
+              ) {
+                return Promise.resolve({
+                  workNoteId: new Types.ObjectId(noteId),
+                  versionNumber: 1,
+                  provenance: {
+                    knowledgeSync: {
+                      sagDocumentId: 'sag-orphaned-note-ver',
+                      status: 'SEARCH_READY',
+                    },
+                  },
+                });
+              }
+              return Promise.resolve(null);
+            }),
+            find: jest.fn((filter: Record<string, unknown>) => {
+              const inList =
+                (
+                  filter['provenance.knowledgeSync.sagDocumentId'] as
+                    { $in?: string[] } | undefined
+                )?.$in ?? [];
+              if (inList.includes('sag-orphaned-note-ver')) {
+                return {
+                  toArray: jest.fn().mockResolvedValue([
+                    {
+                      workNoteId: new Types.ObjectId(noteId),
+                      versionNumber: 1,
+                      provenance: {
+                        knowledgeSync: {
+                          sagDocumentId: 'sag-orphaned-note-ver',
+                          status: 'SEARCH_READY',
+                        },
+                      },
+                    },
+                  ]),
+                };
+              }
+              return { toArray: jest.fn().mockResolvedValue([]) };
+            }),
+          },
+          work_notes: {
+            findOne: jest.fn().mockResolvedValue(null),
+            find: jest.fn(() => ({ toArray: jest.fn().mockResolvedValue([]) })),
+          },
+        }),
+      );
+
+      const activeV2Single =
+        await resolverService.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-shared-doc',
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(activeV2Single).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: docId,
+          version: 2,
+          title: 'Spec v2',
+          status: 'APPROVED',
+          isRevoked: false,
+        },
+      });
+
+      // 2b: Parent v2 REVOKED -> stale SAG v1 citation MUST resolve as isRevoked: true in BOTH single and batch resolvers
+      currentParentDocFor2 = {
+        _id: new Types.ObjectId(docId),
+        status: 'APPROVED',
+        title: 'Revoked Doc v2',
+        knowledgeSync: {
+          version: 2,
+          sagDocumentId: 'sag-revoked-v2-doc',
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+        },
+      };
+      const staleV1Single =
+        await resolverService.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-revoked-v2-doc',
+          sagVersionNo: 1,
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(staleV1Single).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: docId,
+          version: 1,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      });
+      const staleV1Batch =
+        await resolverService.resolveContinuumSourcesBySagDocumentIds({
+          organizationId: orgId,
+          projectId,
+          sagDocumentIds: ['sag-revoked-v2-doc', 'sag-orphaned-note-ver'],
+          sagVersionNosByDocumentId: new Map([['sag-revoked-v2-doc', 1]]),
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(staleV1Batch.get('sag-revoked-v2-doc')).toEqual(staleV1Single);
+
+      // 5b: Orphaned work_note_versions without verified parentNote -> DENIED in BOTH single and batch resolvers
+      const orphanSingle =
+        await resolverService.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-orphaned-note-ver',
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(orphanSingle).toEqual({ outcome: 'DENIED' });
+      expect(staleV1Batch.get('sag-orphaned-note-ver')).toEqual({
+        outcome: 'DENIED',
+      });
+
+      // 4: deleteDocument with sagRevoked: true persists a PUBLISHED tombstone so resolver returns isRevoked: true
+      const insertedOutboxRows: Array<Record<string, unknown>> = [];
+      let hardDeleted = false;
+      const deleteService = new WorkNotesService(
+        {
+          resolveProject: jest.fn().mockResolvedValue(makeActor()),
+        } as unknown as WorkNotesAuthorizationService,
+        makeConnection({
+          project_documents: {
+            findOne: jest.fn(() =>
+              Promise.resolve(
+                hardDeleted
+                  ? null
+                  : {
+                      _id: new Types.ObjectId(docId),
+                      organizationId: new Types.ObjectId(orgId),
+                      projectId: new Types.ObjectId(projectId),
+                      status: 'APPROVED',
+                      currentVersionNumber: 1,
+                      createdByUserId: new Types.ObjectId(memberId),
+                      knowledgeSync: { sagDocumentId: 'sag-deleted-happy-v1' },
+                    },
+              ),
+            ),
+            deleteOne: jest.fn(() => {
+              hardDeleted = true;
+              return Promise.resolve({ deletedCount: 1 });
+            }),
+            find: jest.fn(() => ({ toArray: jest.fn().mockResolvedValue([]) })),
+          },
+          project_document_versions: {
+            findOne: jest.fn().mockResolvedValue(null),
+            find: jest.fn(() => ({
+              sort: jest.fn(() => ({
+                limit: jest.fn(() => ({
+                  toArray: jest.fn().mockResolvedValue([]),
+                })),
+                toArray: jest.fn().mockResolvedValue([]),
+              })),
+              toArray: jest.fn().mockImplementation(() =>
+                Promise.resolve(
+                  hardDeleted
+                    ? []
+                    : [
+                        {
+                          documentId: new Types.ObjectId(docId),
+                          versionNumber: 1,
+                          knowledgeSync: {
+                            sagDocumentId: 'sag-deleted-happy-v1',
+                          },
+                        },
+                      ],
+                ),
+              ),
+            })),
+            deleteMany: jest.fn().mockResolvedValue({ deletedCount: 1 }),
+          },
+          outbox_events: {
+            deleteMany: jest.fn().mockResolvedValue({ deletedCount: 0 }),
+            insertOne: jest.fn((row: Record<string, unknown>) => {
+              insertedOutboxRows.push(row);
+              return Promise.resolve({ insertedId: new Types.ObjectId() });
+            }),
+            findOne: jest.fn(() =>
+              Promise.resolve(insertedOutboxRows[0] ?? null),
+            ),
+            find: jest.fn(() => ({
+              toArray: jest.fn().mockResolvedValue(insertedOutboxRows),
+            })),
+          },
+        }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          uploadProjectDocument: jest.fn(),
+          revokeProjectDocument: jest.fn().mockResolvedValue({
+            status: 'REVOKED',
+            documentId: 'sag-deleted-happy-v1',
+          }),
+        },
+      );
+
+      const delResult = await deleteService.deleteDocument(
+        {},
+        projectId,
+        docId,
+      );
+      expect(delResult.sagRevoked).toBe(true);
+      expect(insertedOutboxRows).toHaveLength(1);
+      expect(insertedOutboxRows[0]).toMatchObject({
+        eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+        aggregateType: 'PROJECT_DOCUMENT',
+        aggregateId: docId,
+        status: 'PUBLISHED',
+        payload: expect.objectContaining({
+          sagDocumentId: 'sag-deleted-happy-v1',
+          sagDocumentIds: ['sag-deleted-happy-v1'],
+          reason: 'DOCUMENT_DELETED',
+        }) as unknown,
+      });
+
+      // Resolve after hard delete -> must find PUBLISHED tombstone and return isRevoked: true (both single & batch!)
+      const postDeleteSingle =
+        await deleteService.resolveContinuumSourceBySagDocumentId({
+          organizationId: orgId,
+          projectId,
+          sagDocumentId: 'sag-deleted-happy-v1',
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(postDeleteSingle).toEqual({
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: docId,
+          version: 1,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      });
+      const postDeleteBatch =
+        await deleteService.resolveContinuumSourcesBySagDocumentIds({
+          organizationId: orgId,
+          projectId,
+          sagDocumentIds: ['sag-deleted-happy-v1'],
+          viewer: {
+            userId: memberId,
+            isLeader: false,
+            isManager: false,
+            isProjectMember: true,
+          },
+        });
+      expect(postDeleteBatch.get('sag-deleted-happy-v1')).toEqual(
+        postDeleteSingle,
+      );
+
+      // 3: Non-revoke sync/REPROCESS atomic live-status guards prevent overwriting reopened/archived entities
+      const noteUpdateFilters: Array<Record<string, unknown>> = [];
+      const reportUpdateFilters: Array<Record<string, unknown>> = [];
+      const docUpdateFilters: Array<Record<string, unknown>> = [];
+      const guardService = new WorkNotesService(
+        {
+          resolveProject: jest.fn().mockResolvedValue(makeActor()),
+          resolveTask: jest.fn().mockResolvedValue(makeActor()),
+        } as unknown as WorkNotesAuthorizationService,
+        makeConnection({
+          work_notes: {
+            findOne: jest.fn().mockResolvedValue({
+              _id: new Types.ObjectId(noteId),
+              organizationId: new Types.ObjectId(orgId),
+              projectId: new Types.ObjectId(projectId),
+              taskId: new Types.ObjectId(taskId),
+              authorUserId: new Types.ObjectId(memberId),
+              type: 'TASK_NOTE',
+              status: 'CONFIRMED',
+              title: 'Note v1',
+              whatDone: 'x',
+              howSolved: 'y',
+              whyThisWay: 'z',
+              currentVersionNumber: 1,
+              provenance: {
+                review: { status: 'APPROVED' },
+                knowledgeSync: {
+                  version: 1,
+                  sagDocumentId: 'sag-n1',
+                  status: 'SEARCH_READY',
+                },
+              },
+            }),
+            updateOne: jest.fn((filter: Record<string, unknown>) => {
+              noteUpdateFilters.push(filter);
+              return Promise.resolve({ modifiedCount: 0 });
+            }),
+          },
+          work_reports: {
+            findOne: jest.fn().mockResolvedValue({
+              _id: new Types.ObjectId(reportId),
+              organizationId: new Types.ObjectId(orgId),
+              projectId: new Types.ObjectId(projectId),
+              memberUserId: new Types.ObjectId(memberId),
+              reportScope: 'MEMBER',
+              status: 'APPROVED',
+              title: 'Report v1',
+              accomplishments: 'a',
+              approach: 'b',
+              reason: 'c',
+              currentVersionNumber: 1,
+              provenance: {
+                knowledgeSync: {
+                  version: 1,
+                  sagDocumentId: 'sag-r1',
+                  status: 'SEARCH_READY',
+                },
+              },
+            }),
+            updateOne: jest.fn((filter: Record<string, unknown>) => {
+              reportUpdateFilters.push(filter);
+              return Promise.resolve({ modifiedCount: 0 });
+            }),
+          },
+          project_documents: {
+            findOne: jest.fn().mockResolvedValue({
+              _id: new Types.ObjectId(docId),
+              organizationId: new Types.ObjectId(orgId),
+              projectId: new Types.ObjectId(projectId),
+              status: 'DRAFT',
+              currentVersionNumber: 2,
+              latestApprovedVersionNumber: 1,
+              createdByUserId: new Types.ObjectId(memberId),
+              knowledgeSync: {
+                version: 1,
+                sagDocumentId: 'sag-d1',
+                status: 'SEARCH_READY',
+              },
+            }),
+            updateOne: jest.fn((filter: Record<string, unknown>) => {
+              docUpdateFilters.push(filter);
+              return Promise.resolve({ modifiedCount: 1 });
+            }),
+          },
+          project_document_versions: {
+            findOne: jest.fn().mockResolvedValue({
+              _id: new Types.ObjectId(),
+              documentId: new Types.ObjectId(docId),
+              versionNumber: 1,
+              status: 'APPROVED',
+              knowledgeSync: {
+                version: 1,
+                sagDocumentId: 'sag-d1',
+                status: 'SEARCH_READY',
+              },
+            }),
+            updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+          },
+        }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          uploadProjectDocument: jest.fn(),
+          revokeProjectDocument: jest.fn(),
+          controlProjectDocument: jest.fn().mockResolvedValue({
+            jobId: 'job-1',
+            status: 'queued',
+            type: 'reprocess',
+          }),
+        },
+      );
+
+      await guardService.controlTaskNoteKnowledge(
+        {},
+        projectId,
+        noteId,
+        'REPROCESS',
+      );
+      expect(noteUpdateFilters[0]).toMatchObject({
+        status: 'CONFIRMED',
+        'provenance.review.status': 'APPROVED',
+      });
+      expect(JSON.stringify(noteUpdateFilters[0])).toContain('deletedAt');
+
+      await guardService.controlWorkReportKnowledge(
+        {},
+        projectId,
+        reportId,
+        'REPROCESS',
+      );
+      expect(reportUpdateFilters[0]).toMatchObject({
+        status: 'APPROVED',
+      });
+
+      // REPROCESS approved v1 while v2 is DRAFT MUST update project_documents with status !== ARCHIVED guard
+      await guardService.controlDocumentKnowledge(
+        {},
+        projectId,
+        docId,
+        'REPROCESS',
+      );
+      expect(docUpdateFilters).toHaveLength(1);
+      expect(docUpdateFilters[0]).toMatchObject({
+        status: { $ne: 'ARCHIVED' },
+      });
+    });
   });
 });

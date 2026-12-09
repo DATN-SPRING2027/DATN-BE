@@ -8,7 +8,7 @@ paths:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/ExpectedOrganizationId'
     get:
-      description: Active departing member or project leader previews scope. Related project names require read access and source counts describe bounded, authorized preview results.
+      description: Active departing member or project leader previews scope. Related project names require read access and source counts describe bounded, authorized preview results. When `handoverId` is omitted, an active Organization Member chosen as prospective `successorUserId` is evaluated as an active non-leader project member so pre-draft preflight matches post-auto-add publish.
       parameters:
         - in: query
           name: departingUserId
@@ -36,6 +36,47 @@ paths:
           description: Handover is outside the caller's scope or does not match the departing member.
         '409':
           description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
+  /api/v1/handover/projects/{projectId}/handovers/departing-preview/preflight:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
+    post:
+      description: Active Project Leader computes an authoritative pre-draft custom-scope preflight report and deterministic `preflightHash` for the selected departing member, optional successor (allowing active Organization Members not yet added to the project to be evaluated as prospective non-leader project members so `preflightHash` matches post-auto-add `auto-bundle` byte-for-byte), and custom `taskIds` / `selectedSources` before creating the handover draft.
+      parameters:
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [departingUserId]
+              properties:
+                departingUserId: { $ref: '#/components/schemas/Id' }
+                successorUserId:
+                  oneOf:
+                    - $ref: '#/components/schemas/Id'
+                    - type: 'null'
+                taskIds: { $ref: '#/components/schemas/TaskIds' }
+                selectedSources:
+                  type: array
+                  maxItems: 100
+                  items: { $ref: '#/components/schemas/SourceRef' }
+      responses:
+        '200':
+          description: Authoritative pre-draft auto-bundle preflight report with `preflightHash` matching `auto-bundle`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutoBundlePreflight'
+        '400':
+          description: Invalid request body or identifiers.
+        '403':
+          description: Active Project Leader authority or CSRF check failed.
+        '409':
+          description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
+        '422':
+          description: Departing member is not a historical or active member of this project.
   /api/v1/handover/projects/{projectId}/handovers:
     parameters:
       - $ref: '#/components/parameters/Project'
@@ -232,7 +273,7 @@ paths:
       - $ref: '#/components/parameters/Handover'
       - $ref: '#/components/parameters/ExpectedOrganizationId'
     post:
-      description: Project Leader publishes a snapshot. Re-runs live preflight server-side before committing. Hard blockers (`HANDOVER_EMPTY_SCOPE`, `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, `SOURCE_VERSION_NOT_CURRENT`, `SOURCE_REVOKED`, `SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER`) return `422` and cannot be bypassed. Mismatched `expectedPreflightHash` returns `409 PREFLIGHT_STALE`; unacknowledged warnings return `409 PREFLIGHT_WARNINGS_UNACKNOWLEDGED` unless `acknowledgeWarnings: true`.
+      description: Project Leader publishes a snapshot. Re-runs live preflight server-side before committing. Hard blockers (`HANDOVER_EMPTY_SCOPE`, `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, `SOURCE_VERSION_NOT_CURRENT`, `SOURCE_REVOKED`, `SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER`) return `422` and cannot be bypassed. Mismatched `expectedPreflightHash` returns `409 PREFLIGHT_STALE`; unacknowledged warnings return `409 PREFLIGHT_WARNINGS_UNACKNOWLEDGED` unless `acknowledgeWarnings: true` AND a matching non-empty `expectedPreflightHash` are provided (missing `expectedPreflightHash` with `acknowledgeWarnings: true` when warnings exist returns `409 PREFLIGHT_STALE`).
       parameters: &command
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IdempotencyKey'

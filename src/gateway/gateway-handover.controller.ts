@@ -68,6 +68,14 @@ export class GatewayHandoverController {
     return this.forward(request, response);
   }
 
+  @Post('projects/:projectId/handovers/departing-preview/preflight')
+  preflightDepartingMemberPreview(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
   @Get('projects/:projectId/handovers/:handoverId')
   getHandover(@Req() request: Request, @Res() response: Response) {
     return this.forward(request, response);

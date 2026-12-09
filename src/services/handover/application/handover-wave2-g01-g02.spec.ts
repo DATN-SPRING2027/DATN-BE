@@ -2433,5 +2433,533 @@ describe('Wave 2 Handover Backend — G01 Preflight, G02 Post-Acceptance Workspa
       });
       expect(repo.revisions.create).not.toHaveBeenCalled();
     });
+
+    it('Round 2 P2 #4: preflightDepartingMemberPreview computes authoritative custom-scope preflightHash matching autoBundleAndPublish, and autoBundleAndPublish rejects acknowledgeWarnings without matching expectedPreflightHash (409 PREFLIGHT_STALE)', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const leaderId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const task1Id = oid().toHexString();
+      const task2Id = oid().toHexString();
+
+      const leaderActor = makeActor({
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      });
+      const memberActor = makeActor({
+        userId: departingId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        isProjectLeader: false,
+        canAdministerCoordinator: false,
+      });
+
+      const handoverDoc: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: null,
+        title: 'Custom Scope Preflight Handover',
+        targetCompletionDate: new Date('2027-03-01T00:00:00Z'),
+        status: 'OPEN',
+        version: 1,
+        draftVersion: 0,
+        assignmentVersion: 1,
+        publishedRevisionId: null,
+        selectedSources: [],
+        selectedTasks: [],
+        createdBy: leaderId,
+        createdAt: new Date('2026-12-01T00:00:00Z'),
+        updatedAt: new Date('2026-12-01T00:00:00Z'),
+      };
+
+      const createdRevisions: Array<Record<string, unknown>> = [];
+      const repo = {
+        findExistingOperation: jest.fn().mockResolvedValue(null),
+        assertIdempotencyMatchOrReplay: jest.fn().mockReturnValue('NEW'),
+        assertRevisionSnapshotWithinLimit: jest.fn(),
+        createOrClaimCommandOperation: jest.fn().mockResolvedValue(undefined),
+        appendAuditAndOutbox: jest.fn().mockResolvedValue(undefined),
+        withTransaction: async <T>(fn: (s: null) => Promise<T>) => fn(null),
+        handovers: {
+          findOne: jest.fn(() => makeQuery(handoverDoc)),
+          updateOne: jest
+            .fn()
+            .mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
+        },
+        operations: { find: jest.fn(() => makeQuery([])) },
+        revisions: {
+          findOne: jest.fn(() => makeQuery(null)),
+          create: jest.fn((docs: Array<Record<string, unknown>>) => {
+            createdRevisions.push(...docs);
+            return Promise.resolve(docs);
+          }),
+        },
+        draftItems: {
+          deleteMany: jest.fn().mockResolvedValue({ deletedCount: 0 }),
+          create: jest.fn().mockResolvedValue([]),
+        },
+        followUps: { countDocuments: jest.fn().mockResolvedValue(0) },
+      };
+
+      let activeActor: HandoverProjectActorContext = memberActor;
+      const iamScope = {
+        assertValidCsrf: jest.fn(),
+        authenticateActor: jest.fn(() =>
+          Promise.resolve({ id: activeActor.userId }),
+        ),
+        resolveProjectActorContext: jest.fn(() => Promise.resolve(activeActor)),
+        assertHistoricalDepartingMember: jest.fn().mockResolvedValue(undefined),
+        assertEligibleActiveProjectMember: jest
+          .fn()
+          .mockResolvedValue(undefined),
+        resolveActiveProjectMemberScope: jest.fn().mockResolvedValue({
+          isProjectMember: true,
+          isProjectLeader: false,
+        }),
+      };
+
+      const taskAssignment = {
+        inspectTasksCurrentState: jest.fn().mockResolvedValue(
+          new Map([
+            [
+              task1Id,
+              {
+                exists: true,
+                version: 1,
+                assigneeId: departingId,
+                status: 'IN_PROGRESS',
+                key: 'OPS-101',
+                title: 'Critical migration task',
+                priority: 'CRITICAL',
+              },
+            ],
+            [
+              task2Id,
+              {
+                exists: true,
+                version: 1,
+                assigneeId: departingId,
+                status: 'TODO',
+                key: 'OPS-102',
+                title: 'Secondary cleanup',
+                priority: 'LOW',
+              },
+            ],
+          ]),
+        ),
+      };
+
+      const sourcesService = {
+        countConfirmedNotesByTaskIds: jest
+          .fn()
+          .mockResolvedValue(new Map([[task1Id, 0]])),
+        evaluateSourceRefsMapForViewers: jest.fn().mockResolvedValue([]),
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        sourcesService as never,
+        taskAssignment as never,
+        {} as never,
+        {
+          verifiedTaskDispositions: jest.fn().mockResolvedValue(new Map()),
+        } as never,
+      );
+
+      // 1. Non-leader cannot call pre-draft custom-scope preflight -> 403
+      await expect(
+        workflow.preflightDepartingMemberPreview(
+          projObj.toHexString(),
+          {
+            departingUserId: departingId,
+            successorUserId: null,
+            taskIds: [task1Id],
+            selectedSources: [],
+          },
+          {},
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      // 2. Active Project Leader computes authoritative pre-draft custom-scope preflight
+      activeActor = leaderActor;
+      const preDraft = await workflow.preflightDepartingMemberPreview(
+        projObj.toHexString(),
+        {
+          departingUserId: departingId,
+          successorUserId: null,
+          taskIds: [task1Id],
+          selectedSources: [],
+        },
+        {},
+      );
+      expect(iamScope.assertHistoricalDepartingMember).toHaveBeenCalledWith(
+        orgObj.toHexString(),
+        projObj.toHexString(),
+        departingId,
+      );
+      expect(preDraft.body.preflightHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(preDraft.body.readyToPublish).toBe(false);
+      expect(preDraft.body.warnings.map((w) => w.code)).toEqual(
+        expect.arrayContaining([
+          'CRITICAL_TASKS_MISSING_NOTES',
+          'SUCCESSOR_UNASSIGNED',
+        ]),
+      );
+
+      // 3. Blind acknowledgeWarnings: true WITHOUT expectedPreflightHash MUST fail with 409 PREFLIGHT_STALE
+      let missingHashErr: unknown;
+      try {
+        await workflow.autoBundleAndPublish(
+          projObj.toHexString(),
+          handoverObj.toHexString(),
+          {
+            taskIds: [task1Id],
+            selectedSources: [],
+            acknowledgeWarnings: true,
+          },
+          {
+            idempotencyKey: randomUUID(),
+            ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+          },
+        );
+      } catch (err) {
+        missingHashErr = err;
+      }
+      expect(missingHashErr).toBeInstanceOf(ConflictException);
+      const missingHashPayload = (
+        missingHashErr as ConflictException
+      ).getResponse() as {
+        code: string;
+        details: { preflight: { preflightHash: string } };
+      };
+      expect(missingHashPayload.code).toBe('PREFLIGHT_STALE');
+      expect(missingHashPayload.details.preflight.preflightHash).toBe(
+        preDraft.body.preflightHash,
+      );
+      expect(createdRevisions).toHaveLength(0);
+
+      // 4. Publishing with exact server preflightHash from pre-draft custom-scope preflight + acknowledgeWarnings: true SUCCEEDS
+      jest.spyOn(workflow, 'getHandover').mockResolvedValueOnce({
+        body: {
+          handover: {} as never,
+          publishedRevision: null,
+          capabilities: ['READ', 'MANAGE'],
+          requiredPendingCount: 0,
+          canComplete: false,
+        },
+        etag: `"handover:${handoverObj.toHexString()}:2"`,
+      });
+
+      await workflow.autoBundleAndPublish(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        {
+          taskIds: [task1Id],
+          selectedSources: [],
+          expectedPreflightHash: preDraft.body.preflightHash,
+          acknowledgeWarnings: true,
+        },
+        {
+          idempotencyKey: randomUUID(),
+          ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+        },
+      );
+      expect(createdRevisions).toHaveLength(1);
+    });
+
+    it('Round 2 Review Finding #1: pre-draft departing-preview & departing-preview/preflight allow active Organization Candidate successor (matching post-auto-add autoBundleAndPublish preflightHash byte-for-byte), while blocking non-org/inactive users and non-member publish', async () => {
+      const orgObj = oid();
+      const projObj = oid();
+      const handoverObj = oid();
+      const leaderId = oid().toHexString();
+      const departingId = oid().toHexString();
+      const orgCandidateId = oid().toHexString();
+      const nonOrgUserId = oid().toHexString();
+      const task1Id = oid().toHexString();
+      const docId = oid().toHexString();
+
+      const leaderActor = makeActor({
+        userId: leaderId,
+        organizationId: orgObj.toHexString(),
+        projectId: projObj.toHexString(),
+        isProjectLeader: true,
+        canAdministerCoordinator: true,
+      });
+
+      const docRef = {
+        kind: 'PROJECT_DOCUMENT' as const,
+        id: docId,
+        version: '1',
+      };
+      const evalDoc = makeEvaluatedSource({
+        kind: 'PROJECT_DOCUMENT',
+        id: docId,
+        version: 1,
+        eligible: true,
+        readable: true,
+        isCurrent: true,
+        title: 'Onboarding Runbook',
+        excerpts: [
+          {
+            heading: 'Intro',
+            locatorKind: 'SECTION',
+            locatorValue: 'intro',
+            content: 'How to run deployments safely.',
+          },
+        ],
+      });
+
+      const handoverDoc: StoredHandoverDoc = {
+        _id: handoverObj,
+        schemaVersion: 2,
+        organizationId: orgObj,
+        projectId: projObj,
+        departingUserId: departingId,
+        assignedLeaderId: leaderId,
+        successorUserId: orgCandidateId,
+        title: 'Org Candidate Auto-Add Handover',
+        targetCompletionDate: new Date('2027-03-01T00:00:00Z'),
+        status: 'OPEN',
+        version: 1,
+        draftVersion: 0,
+        assignmentVersion: 1,
+        publishedRevisionId: null,
+        selectedSources: [],
+        selectedTasks: [],
+        createdBy: leaderId,
+        createdAt: new Date('2026-12-01T00:00:00Z'),
+        updatedAt: new Date('2026-12-01T00:00:00Z'),
+      };
+
+      let candidateAutoAdded = false;
+      const createdRevisions: Array<Record<string, unknown>> = [];
+      const repo = {
+        findExistingOperation: jest.fn().mockResolvedValue(null),
+        assertIdempotencyMatchOrReplay: jest.fn().mockReturnValue('NEW'),
+        assertRevisionSnapshotWithinLimit: jest.fn(),
+        createOrClaimCommandOperation: jest.fn().mockResolvedValue(undefined),
+        appendAuditAndOutbox: jest.fn().mockResolvedValue(undefined),
+        withTransaction: async <T>(fn: (s: null) => Promise<T>) => fn(null),
+        handovers: {
+          findOne: jest.fn(() => makeQuery(handoverDoc)),
+          updateOne: jest
+            .fn()
+            .mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
+        },
+        operations: { find: jest.fn(() => makeQuery([])) },
+        revisions: {
+          findOne: jest.fn(() => makeQuery(null)),
+          create: jest.fn((docs: Array<Record<string, unknown>>) => {
+            createdRevisions.push(...docs);
+            return Promise.resolve(docs);
+          }),
+        },
+        draftItems: {
+          deleteMany: jest.fn().mockResolvedValue({ deletedCount: 0 }),
+          create: jest.fn().mockResolvedValue([]),
+        },
+        followUps: { countDocuments: jest.fn().mockResolvedValue(0) },
+      };
+
+      const iamScope = {
+        assertValidCsrf: jest.fn(),
+        authenticateActor: jest.fn().mockResolvedValue({ id: leaderId }),
+        resolveProjectActorContext: jest.fn().mockResolvedValue(leaderActor),
+        assertHistoricalDepartingMember: jest.fn().mockResolvedValue(undefined),
+        listDepartingMemberProjects: jest.fn().mockResolvedValue([]),
+        resolveActiveProjectMemberScope: jest.fn(
+          (_orgId: string, _projId: string, uid: string) => {
+            if (uid === orgCandidateId) {
+              return Promise.resolve({
+                isProjectMember: candidateAutoAdded,
+                isProjectLeader: false,
+                isActiveOrgMember: true,
+              });
+            }
+            return Promise.resolve({
+              isProjectMember: false,
+              isProjectLeader: false,
+              isActiveOrgMember: false,
+            });
+          },
+        ),
+      };
+
+      const taskAssignment = {
+        inspectTasksCurrentState: jest.fn().mockResolvedValue(
+          new Map([
+            [
+              task1Id,
+              {
+                exists: true,
+                version: 1,
+                assigneeId: departingId,
+                status: 'IN_PROGRESS',
+                key: 'OPS-201',
+                title: 'Handover DB migration',
+                priority: 'HIGH',
+              },
+            ],
+          ]),
+        ),
+        listDepartingMemberTasksForHandover: jest.fn().mockResolvedValue([
+          {
+            id: task1Id,
+            key: 'OPS-201',
+            title: 'Handover DB migration',
+            status: 'IN_PROGRESS',
+            priority: 'HIGH',
+            type: 'TASK',
+            version: 1,
+            assigneeId: departingId,
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+        ]),
+        countDepartingMemberActiveTasksByProjects: jest
+          .fn()
+          .mockResolvedValue(new Map()),
+      };
+
+      const evalMap = new Map([[`PROJECT_DOCUMENT:${docId}:1`, evalDoc]]);
+      const sourcesService = {
+        countConfirmedNotesByTaskIds: jest
+          .fn()
+          .mockResolvedValue(new Map([[task1Id, 0]])),
+        discoverDepartingMemberFullScope: jest.fn().mockResolvedValue({
+          sources: [
+            {
+              kind: 'PROJECT_DOCUMENT',
+              id: docId,
+              version: '1',
+              title: 'Onboarding Runbook',
+              summary: 'How to run deployments safely.',
+              locator: { kind: 'SECTION', value: 'intro' },
+              isDepartingAuthor: true,
+            },
+          ],
+          evaluatedMap: evalMap,
+        }),
+        evaluateSourceRefsMapForViewers: jest.fn(
+          (viewers: Array<{ isProjectMember: boolean }>) =>
+            Promise.resolve(
+              viewers.map((v) => (v.isProjectMember ? evalMap : new Map())),
+            ),
+        ),
+      };
+
+      const workflow = new HandoverWorkflowService(
+        repo as never,
+        iamScope as never,
+        sourcesService as never,
+        taskAssignment as never,
+        {} as never,
+        {
+          verifiedTaskDispositions: jest.fn().mockResolvedValue(new Map()),
+        } as never,
+      );
+
+      // 1a. Pre-draft GET departing-preview (no handoverId) with active ORG_CANDIDATE -> NO hard blocker, source readable!
+      const defaultPreview = await workflow.previewDepartingMember(
+        projObj.toHexString(),
+        { departingUserId: departingId, successorUserId: orgCandidateId },
+        {},
+      );
+      expect(defaultPreview.body.preflight?.hardBlockers).toEqual([]);
+      expect(defaultPreview.body.sources[0]?.recipientReadable).toBe(true);
+
+      // 1b. Pre-draft POST departing-preview/preflight with active ORG_CANDIDATE -> NO hard blocker, matches defaultPreview hash!
+      const customPre = await workflow.preflightDepartingMemberPreview(
+        projObj.toHexString(),
+        {
+          departingUserId: departingId,
+          successorUserId: orgCandidateId,
+          taskIds: [task1Id],
+          selectedSources: [docRef],
+        },
+        {},
+      );
+      expect(customPre.body.hardBlockers).toEqual([]);
+      expect(customPre.body.excludedSources).toEqual([]);
+      expect(customPre.body.counts.recipientReadableSourceCount).toBe(1);
+      expect(customPre.body.preflightHash).toBe(
+        defaultPreview.body.preflight?.preflightHash,
+      );
+
+      // 2. Inactive / non-org user STILL gets SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER hard blocker in pre-draft preflight
+      const blockedPre = await workflow.preflightDepartingMemberPreview(
+        projObj.toHexString(),
+        {
+          departingUserId: departingId,
+          successorUserId: nonOrgUserId,
+          taskIds: [task1Id],
+          selectedSources: [docRef],
+        },
+        {},
+      );
+      expect(blockedPre.body.hardBlockers).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER',
+          }),
+        ]),
+      );
+
+      // 3. Before auto-add completes, post-draft autoBundleAndPublish STILL blocks non-member successor with 422!
+      await expect(
+        workflow.autoBundleAndPublish(
+          projObj.toHexString(),
+          handoverObj.toHexString(),
+          {
+            taskIds: [task1Id],
+            selectedSources: [docRef],
+            expectedPreflightHash: customPre.body.preflightHash,
+            acknowledgeWarnings: true,
+          },
+          {
+            idempotencyKey: randomUUID(),
+            ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+          },
+        ),
+      ).rejects.toThrow(UnprocessableEntityException);
+
+      // 4. Right after 1-click Auto-Add makes candidate an active non-leader project member,
+      //    autoBundleAndPublish succeeds using the EXACT pre-draft preflightHash (zero PREFLIGHT_STALE)!
+      candidateAutoAdded = true;
+      jest.spyOn(workflow, 'getHandover').mockResolvedValueOnce({
+        body: {
+          handover: {} as never,
+          publishedRevision: null,
+          capabilities: ['READ', 'MANAGE'],
+          requiredPendingCount: 0,
+          canComplete: false,
+        },
+        etag: `"handover:${handoverObj.toHexString()}:2"`,
+      });
+
+      await workflow.autoBundleAndPublish(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        {
+          taskIds: [task1Id],
+          selectedSources: [docRef],
+          expectedPreflightHash: customPre.body.preflightHash,
+          acknowledgeWarnings: true,
+        },
+        {
+          idempotencyKey: randomUUID(),
+          ifMatch: `"handover:${handoverObj.toHexString()}:1"`,
+        },
+      );
+      expect(createdRevisions).toHaveLength(1);
+    });
   });
 });

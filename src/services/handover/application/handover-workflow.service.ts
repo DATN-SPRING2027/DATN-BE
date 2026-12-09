@@ -111,6 +111,7 @@ import {
   validateCancelRequest,
   validateCompleteRequest,
   validateCreateHandover,
+  validateDepartingPreviewPreflightRequest,
   validateDraftRequest,
   validateGenerateRequest,
   validateIdempotencyKeyHeader,
@@ -7471,6 +7472,7 @@ export class HandoverWorkflowService {
       evaluatedMap: Map<string, EvaluatedHandoverSource>;
     };
     extraNoteCountTaskIds?: string[];
+    allowProspectiveOrgSuccessor?: boolean;
   }): Promise<EvaluatedAutoBundlePreflightResult> {
     const { actor, departingUserId, successorUserId } = input;
     const departingLower = departingUserId.toLowerCase();
@@ -7763,8 +7765,10 @@ export class HandoverWorkflowService {
     let successorScope: {
       isProjectMember: boolean;
       isProjectLeader: boolean;
+      isActiveOrgMember?: boolean;
     } | null = null;
     let successorNotActiveMember = false;
+    let isProspectiveOrgSuccessor = false;
     if (
       successorUserId &&
       typeof this.iamScope?.resolveActiveProjectMemberScope === 'function'
@@ -7774,7 +7778,12 @@ export class HandoverWorkflowService {
         actor.projectId,
         successorUserId,
       );
-      if (!successorScope?.isProjectMember) {
+      isProspectiveOrgSuccessor = Boolean(
+        !successorScope?.isProjectMember &&
+        input.allowProspectiveOrgSuccessor === true &&
+        successorScope?.isActiveOrgMember === true,
+      );
+      if (!successorScope?.isProjectMember && !isProspectiveOrgSuccessor) {
         successorNotActiveMember = true;
         hardBlockers.push({
           code: 'SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER',
@@ -7793,16 +7802,19 @@ export class HandoverWorkflowService {
         typeof this.sourcesService?.evaluateSourceRefsMap === 'function';
       if (hasSourceEvaluator) {
         if (successorUserId) {
-          const resolvedSuccessorScope = successorScope ?? {
-            isProjectMember: false,
-            isProjectLeader: false,
-          };
+          const resolvedSuccessorScope = isProspectiveOrgSuccessor
+            ? { isProjectMember: true, isProjectLeader: false }
+            : (successorScope ?? {
+                isProjectMember: false,
+                isProjectLeader: false,
+              });
           if (resolvedSuccessorScope.isProjectMember) {
             const [succMap] = await this.evaluateSourceRefsForViewers(
               [
                 {
                   ...viewer,
-                  ...resolvedSuccessorScope,
+                  isProjectMember: resolvedSuccessorScope.isProjectMember,
+                  isProjectLeader: resolvedSuccessorScope.isProjectLeader,
                   userId: successorUserId,
                 },
               ],
@@ -8267,6 +8279,7 @@ export class HandoverWorkflowService {
         preloadedDiscoveredTasks: tasks,
         preloadedDiscoveredSources: scopeResult,
         extraNoteCountTaskIds: tasks.map((t) => t.id),
+        allowProspectiveOrgSuccessor: query.handoverId === undefined,
       }),
     ]);
 
@@ -8315,6 +8328,34 @@ export class HandoverWorkflowService {
         preflight: preflightEval.preflight,
       },
     };
+  }
+
+  async preflightDepartingMemberPreview(
+    projectId: string,
+    rawBody: unknown,
+    headers: HandoverRequestHeaders,
+  ): Promise<HttpPayloadWithHeaders<AutoBundlePreflightDto>> {
+    const actor = await this.resolveActor(projectId, headers, true, 'preview');
+    const dto = validateDepartingPreviewPreflightRequest(rawBody);
+    this.assertLeaderAuthority(actor);
+
+    // SEC-AUTH-009: Verify departingUserId is/was a project member before reading scope.
+    await this.iamScope.assertHistoricalDepartingMember(
+      actor.organizationId,
+      actor.projectId,
+      dto.departingUserId,
+    );
+
+    const { preflight } = await this.evaluateAutoBundlePreflight({
+      actor,
+      departingUserId: dto.departingUserId,
+      successorUserId: dto.successorUserId ?? null,
+      explicitTaskIds: dto.taskIds,
+      explicitSelectedSources: dto.selectedSources,
+      allowProspectiveOrgSuccessor: true,
+    });
+
+    return { body: preflight };
   }
 
   async preflightAutoBundle(
@@ -8484,14 +8525,28 @@ export class HandoverWorkflowService {
       });
     }
 
-    // 3. Explicit warning acknowledgement required under G01-D1
-    if (preflight.warnings.length > 0 && dto.acknowledgeWarnings !== true) {
-      throw new ConflictException({
-        code: 'PREFLIGHT_WARNINGS_UNACKNOWLEDGED',
-        message:
-          'Handover preflight warnings require explicit acknowledgement before publishing.',
-        details: { preflight },
-      });
+    // 3. Explicit warning acknowledgement required under G01-D1, bound to an authoritative
+    //    server preflightHash so callers can never blindly acknowledge unseen warnings.
+    if (preflight.warnings.length > 0) {
+      if (dto.acknowledgeWarnings !== true) {
+        throw new ConflictException({
+          code: 'PREFLIGHT_WARNINGS_UNACKNOWLEDGED',
+          message:
+            'Handover preflight warnings require explicit acknowledgement before publishing.',
+          details: { preflight },
+        });
+      }
+      if (
+        !dto.expectedPreflightHash ||
+        dto.expectedPreflightHash !== preflight.preflightHash
+      ) {
+        throw new ConflictException({
+          code: 'PREFLIGHT_STALE',
+          message:
+            'Acknowledging handover preflight warnings requires a matching expectedPreflightHash from the latest server preflight.',
+          details: { preflight },
+        });
+      }
     }
 
     const bodySections: string[] = [

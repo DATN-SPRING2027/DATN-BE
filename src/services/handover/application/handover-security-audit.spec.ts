@@ -1295,12 +1295,23 @@ describe('Handover Security & Performance Audit Regressions', () => {
         etag: `"handover:${handoverObj.toHexString()}:2"`,
       });
 
+      const pre = await workflow.preflightAutoBundle(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        {
+          taskIds: [],
+          selectedSources: [docRef, reportRef],
+        },
+        {},
+      );
+
       await workflow.autoBundleAndPublish(
         projObj.toHexString(),
         handoverObj.toHexString(),
         {
           taskIds: [],
           selectedSources: [docRef, reportRef],
+          expectedPreflightHash: pre.body.preflightHash,
           acknowledgeWarnings: true,
         },
         {
@@ -1724,14 +1735,25 @@ describe('Handover Security & Performance Audit Regressions', () => {
       ).rejects.toThrow(UnprocessableEntityException);
 
       // 3. Explicit taskIds format [KEY] Title and authenticateActor/rate-limit run ONLY once per call
+      sourcesService.evaluateSourceRefsMap.mockResolvedValue(new Map());
+      const taskPre = await workflow.preflightAutoBundle(
+        projObj.toHexString(),
+        handoverObj.toHexString(),
+        { taskIds: [taskId], selectedSources: [] },
+        {},
+      );
       iamScope.authenticateActor.mockClear();
       redis.consumeRateLimit.mockClear();
-      sourcesService.evaluateSourceRefsMap.mockResolvedValue(new Map());
 
       await workflow.autoBundleAndPublish(
         projObj.toHexString(),
         handoverObj.toHexString(),
-        { taskIds: [taskId], selectedSources: [], acknowledgeWarnings: true },
+        {
+          taskIds: [taskId],
+          selectedSources: [],
+          expectedPreflightHash: taskPre.body.preflightHash,
+          acknowledgeWarnings: true,
+        },
         {
           idempotencyKey: randomUUID(),
           ifMatch: `"handover:${handoverObj.toHexString()}:1"`,

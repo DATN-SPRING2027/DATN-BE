@@ -358,9 +358,17 @@ export class HandoverIamScopeService {
     organizationId: string,
     projectId: string,
     userId: string,
-  ): Promise<{ isProjectMember: boolean; isProjectLeader: boolean }> {
+  ): Promise<{
+    isProjectMember: boolean;
+    isProjectLeader: boolean;
+    isActiveOrgMember?: boolean;
+  }> {
     if (!OBJECT_ID_RE.test(userId)) {
-      return { isProjectMember: false, isProjectLeader: false };
+      return {
+        isProjectMember: false,
+        isProjectLeader: false,
+        isActiveOrgMember: false,
+      };
     }
     const db = this.db();
     const orgObjId = new Types.ObjectId(organizationId.toLowerCase());
@@ -388,16 +396,17 @@ export class HandoverIamScopeService {
         }),
       ]);
 
-    const isProjectMember = Boolean(
+    const isActiveOrgMember = Boolean(
       user &&
       user.status === 'ACTIVE' &&
       orgMembership &&
-      orgMembership.status === 'ACTIVE' &&
-      projectMembership,
+      orgMembership.status === 'ACTIVE',
     );
+    const isProjectMember = Boolean(isActiveOrgMember && projectMembership);
     return {
       isProjectMember,
       isProjectLeader: isProjectMember && Boolean(leaderRole),
+      isActiveOrgMember,
     };
   }
 

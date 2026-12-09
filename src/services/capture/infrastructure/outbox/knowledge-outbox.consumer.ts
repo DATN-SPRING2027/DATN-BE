@@ -2496,11 +2496,25 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
                 ],
               }
             : {
+                status: 'APPROVED',
                 'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
                 'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
-                $or: [
-                  { currentVersionNumber: { $exists: false } },
-                  { currentVersionNumber: { $lte: version } },
+                $and: [
+                  {
+                    $or: [
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      {
+                        'provenance.knowledgeSync.version': { $exists: false },
+                      },
+                      { 'provenance.knowledgeSync.version': null },
+                      { 'provenance.knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
                 ],
               }),
         },
@@ -2983,11 +2997,32 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
                 ],
               }
             : {
+                status: 'CONFIRMED',
+                'provenance.review.status': 'APPROVED',
                 'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
                 'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
-                $or: [
-                  { currentVersionNumber: { $exists: false } },
-                  { currentVersionNumber: { $lte: version } },
+                $and: [
+                  {
+                    $or: [
+                      { deletedAt: { $exists: false } },
+                      { deletedAt: null },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      {
+                        'provenance.knowledgeSync.version': { $exists: false },
+                      },
+                      { 'provenance.knowledgeSync.version': null },
+                      { 'provenance.knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
                 ],
               }),
         },

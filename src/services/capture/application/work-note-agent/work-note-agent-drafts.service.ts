@@ -1462,6 +1462,8 @@ export class WorkNoteAgentDraftsService {
     review: Record<string, unknown>;
     knowledgeSync?: DocumentKnowledgeStatusRecord;
     previousApprovedVersion?: number;
+    previousSagDocumentId?: string;
+    previousSagDocumentIds: string[];
   } {
     const { actor, noteId, version, now, previous, autoApprove } = params;
     const prevProv =
@@ -1477,6 +1479,28 @@ export class WorkNoteAgentDraftsService {
             history?: DocumentVersionRecord['reviewHistory'];
           })
         : undefined;
+    const prevSync =
+      prevProv?.knowledgeSync &&
+      typeof prevProv.knowledgeSync === 'object' &&
+      !Array.isArray(prevProv.knowledgeSync)
+        ? (prevProv.knowledgeSync as {
+            sagDocumentId?: string;
+            status?: string;
+          })
+        : undefined;
+    const seenSagIds = new Set<string>();
+    const previousSagDocumentIds: string[] = [];
+    const pushSagId = (val: unknown) => {
+      if (typeof val !== 'string') return;
+      const trimmed = val.trim();
+      if (!trimmed || trimmed.length > 160 || seenSagIds.has(trimmed)) return;
+      seenSagIds.add(trimmed);
+      previousSagDocumentIds.push(trimmed);
+    };
+    if (Array.isArray(prevProv?.previousSagDocumentIds)) {
+      for (const entry of prevProv.previousSagDocumentIds) pushSagId(entry);
+    }
+    pushSagId(prevSync?.sagDocumentId);
     const prevHistory = Array.isArray(prevReview?.history)
       ? prevReview.history
       : [];
@@ -1488,8 +1512,15 @@ export class WorkNoteAgentDraftsService {
     void version;
     void autoApprove;
     const previousApprovedVersion =
-      prevReview?.status === 'APPROVED'
+      prevReview?.status === 'APPROVED' ||
+      Boolean(prevSync?.sagDocumentId) ||
+      (Boolean(prevSync?.status) && prevSync?.status !== 'REVOKED')
         ? Math.max(1, Number(previous?.currentVersionNumber ?? 1))
+        : undefined;
+    const previousSagDocumentId =
+      typeof prevSync?.sagDocumentId === 'string' &&
+      prevSync.sagDocumentId.trim()
+        ? prevSync.sagDocumentId.trim()
         : undefined;
 
     return {
@@ -1499,6 +1530,8 @@ export class WorkNoteAgentDraftsService {
         history: [...prevHistory],
       },
       ...(previousApprovedVersion ? { previousApprovedVersion } : {}),
+      ...(previousSagDocumentId ? { previousSagDocumentId } : {}),
+      previousSagDocumentIds: previousSagDocumentIds.slice(-20),
     };
   }
 
@@ -1510,6 +1543,7 @@ export class WorkNoteAgentDraftsService {
       projectId: string;
       noteId: string;
       version: number;
+      sagDocumentId?: string;
       reason: string;
       now: Date;
     },
@@ -1525,6 +1559,9 @@ export class WorkNoteAgentDraftsService {
           organizationId: params.organizationId,
           projectId: params.projectId,
           version: params.version,
+          ...(params.sagDocumentId
+            ? { sagDocumentId: params.sagDocumentId }
+            : {}),
           reason: params.reason,
         },
         status: 'PENDING',
@@ -1866,6 +1903,9 @@ export class WorkNoteAgentDraftsService {
         actorUserId: actor.userId,
         at: now.toISOString(),
         review: governance.review,
+        ...(governance.previousSagDocumentIds.length > 0
+          ? { previousSagDocumentIds: governance.previousSagDocumentIds }
+          : {}),
         ...(governance.knowledgeSync
           ? { knowledgeSync: governance.knowledgeSync }
           : {}),
@@ -1981,6 +2021,9 @@ export class WorkNoteAgentDraftsService {
           projectId,
           noteId: String(noteId),
           version: governance.previousApprovedVersion,
+          ...(governance.previousSagDocumentId
+            ? { sagDocumentId: governance.previousSagDocumentId }
+            : {}),
           reason: 'UPDATED_PENDING_REAPPROVAL',
           now,
         });
@@ -2145,6 +2188,9 @@ export class WorkNoteAgentDraftsService {
         actorUserId: actor.userId,
         at: now.toISOString(),
         review: governance.review,
+        ...(governance.previousSagDocumentIds.length > 0
+          ? { previousSagDocumentIds: governance.previousSagDocumentIds }
+          : {}),
         ...(governance.knowledgeSync
           ? { knowledgeSync: governance.knowledgeSync }
           : {}),
@@ -2195,6 +2241,9 @@ export class WorkNoteAgentDraftsService {
           projectId,
           noteId,
           version: governance.previousApprovedVersion,
+          ...(governance.previousSagDocumentId
+            ? { sagDocumentId: governance.previousSagDocumentId }
+            : {}),
           reason: 'RESTORED_PENDING_REAPPROVAL',
           now,
         });

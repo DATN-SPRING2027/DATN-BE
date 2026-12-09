@@ -14,6 +14,7 @@ import type {
   CitationDto,
   CompleteRequestDto,
   CreateHandoverDto,
+  DepartingPreviewPreflightRequestDto,
   DraftItemDto,
   DraftItemInputDto,
   DraftRequestDto,
@@ -1126,6 +1127,49 @@ export function validateAutoBundlePreflightRequest(
     'AutoBundlePreflight',
   );
   const out: AutoBundlePreflightRequestDto = {};
+  if (obj.taskIds !== undefined) {
+    out.taskIds = assertUniqueArray(
+      obj.taskIds,
+      'taskIds',
+      0,
+      100,
+      (entry, i) => assertHexId(entry, `taskIds[${i}]`),
+      (id) => id,
+    );
+  }
+  if (obj.selectedSources !== undefined) {
+    out.selectedSources = assertUniqueArray(
+      obj.selectedSources,
+      'selectedSources',
+      0,
+      100,
+      (entry, i) => validateSourceRef(entry, `selectedSources[${i}]`),
+      (s) => `${s.kind}:${s.id}:${s.version}`,
+    );
+  }
+  return out;
+}
+
+export function validateDepartingPreviewPreflightRequest(
+  value: unknown,
+): DepartingPreviewPreflightRequestDto {
+  const obj = assertObject(
+    value,
+    ['departingUserId', 'successorUserId', 'taskIds', 'selectedSources'],
+    'DepartingPreviewPreflight',
+  );
+  if (!('departingUserId' in obj)) {
+    badRequest("Missing required field 'departingUserId'.", 'departingUserId');
+  }
+  const out: DepartingPreviewPreflightRequestDto = {
+    departingUserId: assertHexId(obj.departingUserId, 'departingUserId'),
+  };
+  if (obj.successorUserId !== undefined) {
+    out.successorUserId = assertNullableHexId(
+      obj.successorUserId,
+      'successorUserId',
+    );
+  }
   if (obj.taskIds !== undefined) {
     out.taskIds = assertUniqueArray(
       obj.taskIds,

@@ -114,6 +114,23 @@ export class HandoverWorkflowController {
     );
   }
 
+  @Post('departing-preview/preflight')
+  @HttpCode(HttpStatus.OK)
+  preflightDepartingMemberPreview(
+    @Param('projectId') projectId: string,
+    @Body() body: unknown,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    return this.respond(response, () =>
+      this.workflowService.preflightDepartingMemberPreview(
+        projectId,
+        body,
+        this.extractHeaders(request),
+      ),
+    );
+  }
+
   @Get(':handoverId')
   getHandover(
     @Param('projectId') projectId: string,

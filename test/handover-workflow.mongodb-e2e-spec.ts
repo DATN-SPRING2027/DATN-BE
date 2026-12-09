@@ -3428,6 +3428,57 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       .send({ taskIds: [] })
       .expect(428);
 
+    const bundlePayload = {
+      taskIds: [task5StepId.toHexString(), alreadyAssignedTaskId.toHexString()],
+      selectedSources: [
+        ...previewBody.sources
+          .filter((source) => source.kind !== 'WORK_REPORT')
+          .map(({ kind, id, version }) => ({ kind, id, version })),
+        {
+          kind: 'WORK_REPORT' as const,
+          id: reportConfidentialId.toHexString(),
+          version: '1',
+        },
+      ],
+    };
+
+    const previewPreflightRes = await request(server)
+      .post(baseUrl('/departing-preview/preflight'))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .send({
+        departingUserId: departingAId.toHexString(),
+        successorUserId: successorB1Id.toHexString(),
+        ...bundlePayload,
+      })
+      .expect(200);
+    const previewPreflightHash = (
+      previewPreflightRes.body as { preflightHash: string }
+    ).preflightHash;
+    expect(previewPreflightHash).toBeTruthy();
+
+    const preflightRes = await request(server)
+      .post(baseUrl(`/${h5Id}/auto-bundle/preflight`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .send(bundlePayload)
+      .expect(200);
+    const h5PreflightHash = (preflightRes.body as { preflightHash: string })
+      .preflightHash;
+    expect(h5PreflightHash).toBe(previewPreflightHash);
+
+    await request(server)
+      .post(baseUrl(`/${h5Id}/auto-bundle`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('If-Match', etag)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        ...bundlePayload,
+        acknowledgeWarnings: true,
+      })
+      .expect(409);
+
     const bundleRes = await request(server)
       .post(baseUrl(`/${h5Id}/auto-bundle`))
       .set('Cookie', cookieFor('leaderD'))
@@ -3435,21 +3486,9 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       .set('If-Match', etag)
       .set('Idempotency-Key', randomUUID())
       .send({
-        taskIds: [
-          task5StepId.toHexString(),
-          alreadyAssignedTaskId.toHexString(),
-        ],
-        selectedSources: [
-          ...previewBody.sources
-            .filter((source) => source.kind !== 'WORK_REPORT')
-            .map(({ kind, id, version }) => ({ kind, id, version })),
-          {
-            kind: 'WORK_REPORT',
-            id: reportConfidentialId.toHexString(),
-            version: '1',
-          },
-        ],
+        ...bundlePayload,
         acknowledgeWarnings: true,
+        expectedPreflightHash: h5PreflightHash,
       })
       .expect(200);
 
@@ -3950,6 +3989,18 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
     );
 
     // E2E-BE-01: auto-bundle with explicit taskIds formats [KEY] Title in summary item body
+    const qaPreflightRes = await request(server)
+      .post(baseUrl(`/${hQaId}/auto-bundle/preflight`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .send({
+        taskIds: [taskQaId.toHexString()],
+        selectedSources: [],
+      })
+      .expect(200);
+    const qaPreflightHash = (qaPreflightRes.body as { preflightHash: string })
+      .preflightHash;
+
     const bundleRes = await request(server)
       .post(baseUrl(`/${hQaId}/auto-bundle`))
       .set('Cookie', cookieFor('leaderD'))
@@ -3960,6 +4011,7 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
         taskIds: [taskQaId.toHexString()],
         selectedSources: [],
         acknowledgeWarnings: true,
+        expectedPreflightHash: qaPreflightHash,
       })
       .expect(200);
     etag = bundleRes.headers['etag'];

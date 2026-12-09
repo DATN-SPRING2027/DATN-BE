@@ -2120,4 +2120,452 @@ describe('AiChatService', () => {
       isRevoked: true,
     });
   });
+
+  it('Round 2 P1: filters unauthorized peer Work Reports and revoked sources from getKnowledgeUniverseCluster, prunes dangling/blocked edges in one batch, filters unit synapses, and fails closed with 503 on resolver error', async () => {
+    const projectId = '507f1f77bcf86cd799439033';
+    const organizationId = '507f1f77bcf86cd799439022';
+    const userId = '507f1f77bcf86cd799439011';
+    const jwt = 'header.payload.signature';
+
+    const auth = {
+      getCurrentIdentity: jest.fn().mockResolvedValue({
+        id: userId,
+        email: 'member@acme.io',
+        name: 'Mina Member',
+        organizationId,
+        roles: ['MEMBER'],
+      }),
+    };
+    const actorContext = {
+      resolveProjectActorContext: jest.fn().mockResolvedValue({
+        actor: {
+          id: userId,
+          email: 'member@acme.io',
+          name: 'Mina Member',
+          organizationId,
+          roles: ['MEMBER'],
+        },
+        project: {
+          id: projectId,
+          organizationId,
+          name: 'Alpha',
+          code: 'ALP',
+          status: 'ACTIVE',
+          visibility: 'PRIVATE',
+        },
+        isProjectMember: true,
+        isLeader: false,
+        isManager: false,
+        joinedAt: '2026-10-01T00:00:00.000Z',
+        canReview: false,
+      }),
+    };
+
+    const sagClusterBody = {
+      project_id: projectId,
+      tree_version: 'v1',
+      node_id: 'node_1',
+      scope_key: `project:${projectId}`,
+      total: 4,
+      total_units: 4,
+      units: [
+        {
+          id: 'u_doc_ok',
+          label: 'Public Architecture Doc',
+          preview: 'Approved architecture preview',
+          document_id: 'sag-doc-ok',
+          version_no: 1,
+          document_name: 'architecture.pdf',
+          source_name: 'Architecture',
+        },
+        {
+          id: 'u_peer_report',
+          label: 'PEER PRIVATE REPORT TITLE',
+          preview: 'PEER PRIVATE REPORT PREVIEW SECRET',
+          document_id: 'sag-peer-report',
+          version_no: 1,
+          document_name: 'peer-weekly-report.md',
+          source_name: 'Peer Weekly Report',
+        },
+        {
+          id: 'u_revoked_note',
+          label: 'REVOKED TASK NOTE TITLE',
+          preview: 'REVOKED TASK NOTE PREVIEW SECRET',
+          document_id: 'sag-revoked-note',
+          version_no: 1,
+          document_name: 'revoked-note.md',
+          source_name: 'Revoked Note',
+        },
+        {
+          id: 'u_external',
+          label: 'External Knowledge Doc',
+          preview: 'External non-Continuum preview',
+          document_id: 'sag-external-doc',
+          version_no: 1,
+          document_name: 'external.md',
+          source_name: 'External',
+        },
+      ],
+      edges: [
+        {
+          source: 'u_doc_ok',
+          target: 'u_external',
+          weight: 0.9,
+          source_document_id: 'sag-doc-ok',
+          target_document_id: 'sag-external-doc',
+          source_document_name: 'architecture.pdf',
+          target_document_name: 'external.md',
+        },
+        {
+          source: 'u_doc_ok',
+          target: 'u_peer_report',
+          weight: 0.8,
+          source_document_id: 'sag-doc-ok',
+          target_document_id: 'sag-peer-report',
+          target_document_name: 'peer-weekly-report.md',
+        },
+        {
+          source: 'u_revoked_note',
+          target: 'u_external',
+          weight: 0.7,
+          source_document_id: 'sag-revoked-note',
+          target_document_id: 'sag-external-doc',
+        },
+        {
+          // Edge to an off-page peer private report unit (only detectable via target_document_id!)
+          source: 'u_doc_ok',
+          target: 'u_offpage_peer_report',
+          weight: 0.6,
+          source_document_id: 'sag-doc-ok',
+          target_document_id: 'sag-offpage-peer-report',
+          target_document_name: 'offpage-peer-secret.md',
+        },
+      ],
+    };
+
+    const sagUnitWithSynapses = {
+      id: 'u_doc_ok',
+      label: 'Public Architecture Doc',
+      heading: 'Architecture',
+      document_id: 'sag-doc-ok',
+      version_no: 1,
+      project_id: projectId,
+      content: 'Architecture body',
+      preview: 'Architecture body',
+      cross_doc_synapse_count: 2,
+      synapses: [
+        {
+          target_unit_id: 'u_external',
+          target_label: 'External Knowledge Doc',
+          target_document_id: 'sag-external-doc',
+          cross_document: true,
+        },
+        {
+          target_unit_id: 'u_peer_report',
+          target_label: 'PEER PRIVATE REPORT TITLE',
+          target_preview: 'PEER PRIVATE REPORT PREVIEW SECRET',
+          target_document_id: 'sag-peer-report',
+          cross_document: true,
+        },
+      ],
+    };
+
+    const aiEngine = {
+      request: jest.fn((req: { path: string }) => {
+        if (req.path === '/api/v1/auth/continuum-login') {
+          return Promise.resolve({ status: 200, body: { access_token: jwt } });
+        }
+        if (req.path === '/api/v1/agents/default') {
+          return Promise.resolve({ status: 200, body: { id: 'agent_1' } });
+        }
+        if (req.path.startsWith('/api/v1/universe/knowledge/cluster')) {
+          return Promise.resolve({ status: 200, body: sagClusterBody });
+        }
+        return Promise.resolve({ status: 200, body: sagUnitWithSynapses });
+      }),
+    };
+
+    const batchResolutionMap = new Map([
+      [
+        'sag-doc-ok',
+        {
+          outcome: 'AUTHORIZED' as const,
+          source: {
+            kind: 'PROJECT_DOCUMENT' as const,
+            id: '507f1f77bcf86cd799439099',
+            version: 1,
+            title: 'Public Architecture Doc',
+            status: 'APPROVED',
+            isRevoked: false,
+          },
+        },
+      ],
+      ['sag-peer-report', { outcome: 'DENIED' as const }],
+      ['sag-offpage-peer-report', { outcome: 'DENIED' as const }],
+      [
+        'sag-revoked-note',
+        {
+          outcome: 'AUTHORIZED' as const,
+          source: {
+            kind: 'WORK_NOTE' as const,
+            id: '507f1f77bcf86cd799439088',
+            version: 1,
+            status: 'REVOKED',
+            isRevoked: true,
+          },
+        },
+      ],
+      ['sag-external-doc', { outcome: 'NOT_CONTINUUM_SOURCE' as const }],
+    ]);
+
+    const resolveContinuumSourcesBySagDocumentIds = jest
+      .fn()
+      .mockResolvedValue(batchResolutionMap);
+    const resolveContinuumSourceBySagDocumentId = jest.fn().mockResolvedValue({
+      outcome: 'AUTHORIZED',
+      source: {
+        kind: 'PROJECT_DOCUMENT',
+        id: '507f1f77bcf86cd799439099',
+        version: 1,
+        title: 'Public Architecture Doc',
+        status: 'APPROVED',
+        isRevoked: false,
+      },
+    });
+
+    const service = new AiChatService(
+      auth as never,
+      {} as never,
+      aiEngine as never,
+      undefined,
+      undefined,
+      undefined,
+      actorContext as never,
+      undefined,
+      undefined,
+      {
+        resolveContinuumSourceBySagDocumentId,
+        resolveContinuumSourcesBySagDocumentIds,
+      } as never,
+    );
+
+    const cluster = (await service.getKnowledgeUniverseCluster(
+      { authorization: 'Bearer tok' },
+      projectId,
+      { treeVersion: 'v1', nodeId: 'node_1', limit: 24 },
+    )) as {
+      units: Array<{ id: string }>;
+      edges: Array<{ source: string; target: string }>;
+      total: number;
+      total_units: number;
+    };
+
+    // Single batched resolver call (NEVER N+1 per unit!)
+    expect(resolveContinuumSourcesBySagDocumentIds).toHaveBeenCalledTimes(1);
+    expect(resolveContinuumSourceBySagDocumentId).not.toHaveBeenCalled();
+
+    // Only authorized doc + external unit remain; peer report & revoked note are stripped
+    expect(cluster.units.map((u) => u.id)).toEqual(['u_doc_ok', 'u_external']);
+    // Only the safe edge remains; dangling edges to filtered/off-page blocked docs are pruned
+    expect(cluster.edges).toHaveLength(1);
+    expect(cluster.edges[0]).toMatchObject({
+      source: 'u_doc_ok',
+      target: 'u_external',
+    });
+    expect(cluster.total).toBe(2);
+    expect(cluster.total_units).toBe(2);
+    const serialized = JSON.stringify(cluster);
+    expect(serialized).not.toContain('PEER PRIVATE REPORT');
+    expect(serialized).not.toContain('REVOKED TASK NOTE');
+    expect(serialized).not.toContain('offpage-peer-secret');
+
+    // Unit detail also filters unauthorized cross-doc synapses
+    const unitDetail = (await service.getKnowledgeUniverseUnit(
+      { authorization: 'Bearer tok' },
+      projectId,
+      'u_doc_ok',
+      'v1',
+    )) as {
+      synapses: Array<{ target_unit_id: string }>;
+      cross_doc_synapse_count: number;
+    };
+    expect(unitDetail.synapses.map((s) => s.target_unit_id)).toEqual([
+      'u_external',
+    ]);
+    expect(unitDetail.cross_doc_synapse_count).toBe(1);
+    expect(JSON.stringify(unitDetail)).not.toContain('PEER PRIVATE REPORT');
+
+    // Resolver error on cluster -> fail closed with 503 (NEVER return raw SAG units!)
+    resolveContinuumSourcesBySagDocumentIds.mockRejectedValueOnce(
+      new Error('Mongo connection reset'),
+    );
+    await expect(
+      service.getKnowledgeUniverseCluster(
+        { authorization: 'Bearer tok' },
+        projectId,
+        { treeVersion: 'v1', nodeId: 'node_1', limit: 24 },
+      ),
+    ).rejects.toThrow(ServiceUnavailableException);
+  });
+
+  it('Round 2 Review Finding #5: enforces cross-project scope on single-project unit & cluster, filters cross-project units even when sagDocIds is empty, and fails closed when batch map omits a docId key', async () => {
+    const projectId = '507f1f77bcf86cd799439033';
+    const foreignProjectId = '507f1f77bcf86cd799439099';
+    const organizationId = '507f1f77bcf86cd799439022';
+    const userId = '507f1f77bcf86cd799439011';
+    const jwt = 'header.payload.signature';
+
+    const auth = {
+      getCurrentIdentity: jest.fn().mockResolvedValue({
+        id: userId,
+        email: 'member@acme.io',
+        name: 'Mina Member',
+        organizationId,
+        roles: ['MEMBER'],
+      }),
+    };
+    const actorContext = {
+      resolveProjectActorContext: jest.fn().mockResolvedValue({
+        actor: {
+          id: userId,
+          email: 'member@acme.io',
+          name: 'Mina Member',
+          organizationId,
+          roles: ['MEMBER'],
+        },
+        project: {
+          id: projectId,
+          organizationId,
+          name: 'Alpha',
+          code: 'ALP',
+          status: 'ACTIVE',
+          visibility: 'PRIVATE',
+        },
+        isProjectMember: true,
+        isLeader: false,
+        isManager: false,
+        joinedAt: '2026-10-01T00:00:00.000Z',
+        canReview: false,
+      }),
+    };
+
+    let nextSagBody: unknown = {};
+    const aiEngine = {
+      request: jest.fn((req: { path: string }) => {
+        if (req.path === '/api/v1/auth/continuum-login') {
+          return Promise.resolve({ status: 200, body: { access_token: jwt } });
+        }
+        if (req.path === '/api/v1/agents/default') {
+          return Promise.resolve({ status: 200, body: { id: 'agent_1' } });
+        }
+        return Promise.resolve({ status: 200, body: nextSagBody });
+      }),
+    };
+
+    const resolveContinuumSourceBySagDocumentId = jest.fn().mockResolvedValue({
+      outcome: 'NOT_CONTINUUM_SOURCE',
+    });
+    const resolveContinuumSourcesBySagDocumentIds = jest
+      .fn()
+      .mockResolvedValue(
+        new Map([
+          ['sag-present', { outcome: 'NOT_CONTINUUM_SOURCE' as const }],
+        ]),
+      );
+
+    const service = new AiChatService(
+      auth as never,
+      {} as never,
+      aiEngine as never,
+      undefined,
+      undefined,
+      undefined,
+      actorContext as never,
+      undefined,
+      undefined,
+      {
+        resolveContinuumSourceBySagDocumentId,
+        resolveContinuumSourcesBySagDocumentIds,
+      } as never,
+    );
+
+    // 1. Single-project getKnowledgeUniverseUnit rejects foreign project_id with 403
+    nextSagBody = {
+      id: 'u_foreign',
+      project_id: foreignProjectId,
+      document_id: 'sag-foreign',
+      content: 'Foreign secret',
+    };
+    await expect(
+      service.getKnowledgeUniverseUnit(
+        { authorization: 'Bearer tok' },
+        projectId,
+        'u_foreign',
+        'v1',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 2. Single-project getKnowledgeUniverseCluster rejects foreign top-level project_id with 403
+    nextSagBody = {
+      project_id: foreignProjectId,
+      units: [],
+      edges: [],
+    };
+    await expect(
+      service.getKnowledgeUniverseCluster(
+        { authorization: 'Bearer tok' },
+        projectId,
+        { treeVersion: 'v1', nodeId: 'n1', limit: 24 },
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 3. Cluster with sagDocIds.length === 0 STILL drops cross-project units and prunes their edges
+    nextSagBody = {
+      project_id: projectId,
+      total: 2,
+      units: [
+        { id: 'u_local', project_id: projectId, label: 'Local' },
+        { id: 'u_foreign', project_id: foreignProjectId, label: 'Foreign' },
+      ],
+      edges: [{ source: 'u_local', target: 'u_foreign', weight: 0.8 }],
+    };
+    const noDocCluster = (await service.getKnowledgeUniverseCluster(
+      { authorization: 'Bearer tok' },
+      projectId,
+      { treeVersion: 'v1', nodeId: 'n1', limit: 24 },
+    )) as { units: Array<{ id: string }>; edges: unknown[]; total: number };
+    expect(noDocCluster.units.map((u) => u.id)).toEqual(['u_local']);
+    expect(noDocCluster.edges).toEqual([]);
+    expect(noDocCluster.total).toBe(1);
+
+    // 4. Cluster fails closed if resolver map omits a document_id key
+    nextSagBody = {
+      project_id: projectId,
+      total: 2,
+      units: [
+        { id: 'u_ok', document_id: 'sag-present', label: 'Present' },
+        {
+          id: 'u_missing',
+          document_id: 'sag-omitted',
+          label: 'Omitted Secret',
+        },
+      ],
+      edges: [
+        {
+          source: 'u_ok',
+          target: 'u_missing',
+          source_document_id: 'sag-present',
+          target_document_id: 'sag-omitted',
+        },
+      ],
+    };
+    const omittedKeyCluster = (await service.getKnowledgeUniverseCluster(
+      { authorization: 'Bearer tok' },
+      projectId,
+      { treeVersion: 'v1', nodeId: 'n1', limit: 24 },
+    )) as { units: Array<{ id: string }>; edges: unknown[] };
+    expect(omittedKeyCluster.units.map((u) => u.id)).toEqual(['u_ok']);
+    expect(omittedKeyCluster.edges).toEqual([]);
+    expect(JSON.stringify(omittedKeyCluster)).not.toContain('Omitted Secret');
+  });
 });

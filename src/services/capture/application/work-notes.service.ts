@@ -155,6 +155,36 @@ const record = (value: Document | null): MongoRecord | null =>
   value as unknown as MongoRecord | null;
 const text = (value: unknown): string =>
   typeof value === 'string' ? value : '';
+const collectPreviousSagDocumentIds = (
+  rawProv: Record<string, unknown> | undefined,
+  ...extraIds: Array<unknown>
+): string[] => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (val: unknown) => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.length > 160 || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  if (Array.isArray(rawProv?.previousSagDocumentIds)) {
+    for (const entry of rawProv.previousSagDocumentIds) {
+      push(entry);
+    }
+  }
+  const existingSync =
+    rawProv?.knowledgeSync &&
+    typeof rawProv.knowledgeSync === 'object' &&
+    !Array.isArray(rawProv.knowledgeSync)
+      ? (rawProv.knowledgeSync as Record<string, unknown>)
+      : undefined;
+  push(existingSync?.sagDocumentId);
+  for (const extra of extraIds) {
+    push(extra);
+  }
+  return out.slice(-20);
+};
 const isKnowledgeSettledStatus = (status: unknown): boolean => {
   const normalized =
     typeof status === 'string' ? status.trim().toUpperCase() : '';
@@ -1491,6 +1521,7 @@ export class WorkNotesService {
           : undefined;
       const prevSync = rawProv.knowledgeSync as
         { sagDocumentId?: string; status?: string } | undefined;
+      const previousSagDocumentIds = collectPreviousSagDocumentIds(rawProv);
       const wasSyncedToSag =
         prevReview?.status === 'APPROVED' ||
         Boolean(prevSync?.sagDocumentId) ||
@@ -1503,6 +1534,9 @@ export class WorkNotesService {
           submittedAt: nowIso,
           history: prevHistory,
         },
+        ...(previousSagDocumentIds.length > 0
+          ? { previousSagDocumentIds }
+          : {}),
       };
       delete nextProv.mdFile;
       delete nextProv.knowledgeSync;
@@ -1531,6 +1565,33 @@ export class WorkNotesService {
         { returnDocument: 'after', session },
       );
       if (!updatedRow) throw this.taskNoteNotFound();
+      if (prevSync?.sagDocumentId) {
+        try {
+          await db.collection('work_note_versions').updateOne(
+            { workNoteId: objectId(noteId), versionNumber: prevVersion },
+            {
+              $set: {
+                'provenance.knowledgeSync': {
+                  ...(prevSync as Record<string, unknown>),
+                  documentId: noteId,
+                  version: prevVersion,
+                  status: 'REVOKED',
+                  searchStatus: 'REVOKED',
+                  knowledgeStatus: 'REVOKED',
+                  searchReady: false,
+                  knowledgeReady: false,
+                  currentStage: 'REVOKED',
+                  progress: 0,
+                  syncedAt: nowIso,
+                },
+              },
+            },
+            { session },
+          );
+        } catch {
+          // Optional version collection in isolated unit tests
+        }
+      }
       if (wasSyncedToSag && this.outbox) {
         // BE-DATA-003: Emit durable SAG revocation inside the transaction whenever
         // an edited Task Note reverts from APPROVED/synced back to PENDING_REVIEW.
@@ -1546,6 +1607,9 @@ export class WorkNotesService {
               organizationId: actor.organizationId,
               projectId,
               version: prevVersion,
+              ...(prevSync?.sagDocumentId
+                ? { sagDocumentId: prevSync.sagDocumentId }
+                : {}),
               reason: 'UPDATED_PENDING_REAPPROVAL',
             },
           },
@@ -1733,6 +1797,9 @@ export class WorkNotesService {
               organizationId: actor.organizationId,
               projectId,
               version: revokedVersion,
+              ...(syncObj?.sagDocumentId
+                ? { sagDocumentId: syncObj.sagDocumentId }
+                : {}),
               reason: 'ARCHIVED',
             },
           },
@@ -1870,6 +1937,9 @@ export class WorkNotesService {
               organizationId: actor.organizationId,
               projectId,
               version: revokedVersion,
+              ...(syncObj?.sagDocumentId
+                ? { sagDocumentId: syncObj.sagDocumentId }
+                : {}),
               reason: 'ARCHIVED',
             },
           },
@@ -2062,9 +2132,14 @@ export class WorkNotesService {
       syncedAt: nowIso,
     };
 
+    const previousSagDocumentIds = collectPreviousSagDocumentIds(
+      rawProv,
+      existingSync?.sagDocumentId,
+    );
     const nextProv: Record<string, unknown> = {
       ...rawProv,
       review: nextReview,
+      ...(previousSagDocumentIds.length > 0 ? { previousSagDocumentIds } : {}),
     };
     delete nextProv.mdFile;
     if (shouldReopen) {
@@ -2080,6 +2155,10 @@ export class WorkNotesService {
           organizationId: objectId(actor.organizationId),
           projectId: objectId(projectId),
           status: 'CONFIRMED',
+          $or: [
+            { currentVersionNumber: { $exists: false } },
+            { currentVersionNumber: { $lte: versionNumber } },
+          ],
         },
         {
           $set: {
@@ -2098,13 +2177,10 @@ export class WorkNotesService {
           {
             $set: {
               'provenance.review': nextReview,
-              ...(shouldReopen
-                ? {}
-                : { 'provenance.knowledgeSync': revokedSync }),
+              'provenance.knowledgeSync': revokedSync,
             },
             $unset: {
               'provenance.mdFile': '',
-              ...(shouldReopen ? { 'provenance.knowledgeSync': '' } : {}),
             },
           },
           { session },
@@ -2124,6 +2200,9 @@ export class WorkNotesService {
               organizationId: actor.organizationId,
               projectId,
               version: versionNumber,
+              ...(existingSync?.sagDocumentId
+                ? { sagDocumentId: existingSync.sagDocumentId }
+                : {}),
               reason: shouldReopen ? 'REOPENED' : 'ARTIFACT_PURGED',
             },
           },
@@ -2394,9 +2473,13 @@ export class WorkNotesService {
             }
           : undefined;
 
+      const previousSagDocumentIds = collectPreviousSagDocumentIds(rawProv);
       const nextProv: Record<string, unknown> = {
         ...rawProv,
         review: nextReview,
+        ...(previousSagDocumentIds.length > 0
+          ? { previousSagDocumentIds }
+          : {}),
         ...(queuedSync ? { knowledgeSync: queuedSync } : {}),
       };
       if (action !== 'APPROVED') {
@@ -2730,11 +2813,12 @@ export class WorkNotesService {
       action,
       ensureStoredFile: () =>
         this.ensureApprovedTaskNoteMarkdownStored(actor, row),
-      persistSync: (syncRecord) =>
+      persistSync: (syncRecord, options) =>
         this.persistTaskNoteKnowledgeSyncRecord(
           noteId,
           versionNumber,
           syncRecord,
+          options,
         ),
       resyncFn: () => this.syncTaskNoteToSag(headers, projectId, noteId),
       getStatusFn: () =>
@@ -5167,9 +5251,15 @@ export class WorkNotesService {
       .toArray();
 
     const candidateKeys = new Set<string>();
+    const collectedSagDocIds = new Set<string>();
+    const docSagId = (
+      document.knowledgeSync as { sagDocumentId?: unknown } | undefined
+    )?.sagDocumentId;
+    if (typeof docSagId === 'string' && docSagId.trim()) {
+      collectedSagDocIds.add(docSagId.trim());
+    }
     let hasSagSync = Boolean(
-      (document.knowledgeSync as { sagDocumentId?: string } | undefined)
-        ?.sagDocumentId ||
+      collectedSagDocIds.size > 0 ||
       docStatus === 'APPROVED' ||
       docStatus === 'ARCHIVED',
     );
@@ -5183,9 +5273,9 @@ export class WorkNotesService {
         { sagDocumentId?: unknown } | undefined;
       if (typeof verSync?.sagDocumentId === 'string' && verSync.sagDocumentId) {
         hasSagSync = true;
+        collectedSagDocIds.add(verSync.sagDocumentId.trim());
       }
     }
-
     const revokedVersion = Number(document.currentVersionNumber) || 1;
     let sagRevoked = false;
     if (
@@ -5202,10 +5292,19 @@ export class WorkNotesService {
           actorUserId: actor.userId,
           reason: 'DOCUMENT_DELETED',
         })
-        .then(() => true)
+        .then((receipt) => {
+          if (
+            typeof receipt?.documentId === 'string' &&
+            receipt.documentId.trim()
+          ) {
+            collectedSagDocIds.add(receipt.documentId.trim());
+          }
+          return true;
+        })
         .catch(() => false);
       sagRevoked = revoked;
     }
+    const sagDocumentIdList = [...collectedSagDocIds];
 
     await this.transaction(async (txDb, session) => {
       await txDb.collection('project_document_versions').deleteMany(
@@ -5254,11 +5353,48 @@ export class WorkNotesService {
               organizationId: actor.organizationId,
               projectId,
               version: revokedVersion,
+              ...(sagDocumentIdList.length > 0
+                ? {
+                    sagDocumentId: sagDocumentIdList[0],
+                    sagDocumentIds: sagDocumentIdList,
+                  }
+                : {}),
               reason: 'DOCUMENT_DELETED',
             },
           },
           session,
         );
+      } else if (hasSagSync && sagRevoked && sagDocumentIdList.length > 0) {
+        // Persist a settled (PUBLISHED) revocation tombstone so resolveContinuumSource*
+        // reliably returns isRevoked: true (never NOT_CONTINUUM_SOURCE) while SAG's
+        // Universe snapshot cache finishes invalidating.
+        const outboxCol = txDb.collection('outbox_events');
+        if (typeof outboxCol?.insertOne === 'function') {
+          const now = new Date();
+          await outboxCol.insertOne(
+            {
+              eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+              aggregateType: 'PROJECT_DOCUMENT',
+              aggregateId: documentId,
+              payload: {
+                sourceType: 'PROJECT_DOCUMENT',
+                sourceId: documentId,
+                organizationId: actor.organizationId,
+                projectId,
+                version: revokedVersion,
+                sagDocumentId: sagDocumentIdList[0],
+                sagDocumentIds: sagDocumentIdList,
+                reason: 'DOCUMENT_DELETED',
+              },
+              status: 'PUBLISHED',
+              occurredAt: now,
+              publishedAt: now,
+              createdAt: now,
+              updatedAt: now,
+            },
+            { session },
+          );
+        }
       }
     });
 
@@ -5532,19 +5668,43 @@ export class WorkNotesService {
       syncedAt,
     };
 
-    await db
-      .collection('project_document_versions')
-      .updateOne(
-        { _id: versionDoc._id },
-        { $set: { knowledgeSync: syncRecord } },
-      );
+    await db.collection('project_document_versions').updateOne(
+      {
+        _id: versionDoc._id,
+        'knowledgeSync.status': { $ne: 'REVOKED' },
+        'knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+      },
+      { $set: { knowledgeSync: syncRecord } },
+    );
     if (
       versionNumber === currentVersionNumber ||
       versionNumber === approvedVersion
     ) {
-      await db
-        .collection('project_documents')
-        .updateOne({ _id: id }, { $set: { knowledgeSync: syncRecord } });
+      await db.collection('project_documents').updateOne(
+        {
+          _id: id,
+          status: { $ne: 'ARCHIVED' },
+          'knowledgeSync.status': { $ne: 'REVOKED' },
+          'knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+          $and: [
+            {
+              $or: [
+                { latestApprovedVersionNumber: { $exists: false } },
+                { latestApprovedVersionNumber: null },
+                { latestApprovedVersionNumber: { $lte: versionNumber } },
+              ],
+            },
+            {
+              $or: [
+                { 'knowledgeSync.version': { $exists: false } },
+                { 'knowledgeSync.version': null },
+                { 'knowledgeSync.version': { $lte: versionNumber } },
+              ],
+            },
+          ],
+        },
+        { $set: { knowledgeSync: syncRecord } },
+      );
     }
     await this.settleOutboxEventsAfterManualSync(
       'PROJECT_DOCUMENT',
@@ -6378,11 +6538,37 @@ export class WorkNotesService {
         },
         { $set: { knowledgeSync: revokedRecord } },
       );
+      // G04: Guard parent update atomically by version so a manual revoke of v1
+      // can never overwrite a newer concurrently approved v2 on project_documents.
       await db.collection('project_documents').updateOne(
         {
           _id: id,
           organizationId: objectId(actor.organizationId),
           projectId: objectId(projectId),
+          $and: [
+            {
+              $or: [
+                { latestApprovedVersionNumber: { $exists: false } },
+                { latestApprovedVersionNumber: null },
+                { latestApprovedVersionNumber: { $lte: versionNumber } },
+              ],
+            },
+            {
+              $or: [
+                { 'knowledgeSync.version': { $exists: false } },
+                { 'knowledgeSync.version': null },
+                { 'knowledgeSync.version': { $lte: versionNumber } },
+              ],
+            },
+            {
+              $or: [
+                { status: 'ARCHIVED' },
+                { currentVersionNumber: { $exists: false } },
+                { currentVersionNumber: { $lte: versionNumber } },
+                { 'knowledgeSync.version': versionNumber },
+              ],
+            },
+          ],
         },
         { $set: { knowledgeSync: revokedRecord } },
       );
@@ -6495,15 +6681,39 @@ export class WorkNotesService {
           _id: versionDoc._id,
           organizationId: objectId(actor.organizationId),
           projectId: objectId(projectId),
+          'knowledgeSync.status': { $ne: 'REVOKED' },
+          'knowledgeSync.searchStatus': { $ne: 'REVOKED' },
         },
         { $set: { knowledgeSync: resetRecord } },
       );
-      if (versionNumber === currentVersionNumber) {
+      if (
+        versionNumber === currentVersionNumber ||
+        versionNumber === approvedVersion
+      ) {
         await db.collection('project_documents').updateOne(
           {
             _id: id,
             organizationId: objectId(actor.organizationId),
             projectId: objectId(projectId),
+            status: { $ne: 'ARCHIVED' },
+            'knowledgeSync.status': { $ne: 'REVOKED' },
+            'knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+            $and: [
+              {
+                $or: [
+                  { latestApprovedVersionNumber: { $exists: false } },
+                  { latestApprovedVersionNumber: null },
+                  { latestApprovedVersionNumber: { $lte: versionNumber } },
+                ],
+              },
+              {
+                $or: [
+                  { 'knowledgeSync.version': { $exists: false } },
+                  { 'knowledgeSync.version': null },
+                  { 'knowledgeSync.version': { $lte: versionNumber } },
+                ],
+              },
+            ],
           },
           { $set: { knowledgeSync: resetRecord } },
         );
@@ -7771,7 +7981,13 @@ export class WorkNotesService {
           !Array.isArray(current.provenance)
             ? (current.provenance as Record<string, unknown>)
             : {};
-        const nextProv: Record<string, unknown> = { ...rawProv };
+        const previousSagDocumentIds = collectPreviousSagDocumentIds(rawProv);
+        const nextProv: Record<string, unknown> = {
+          ...rawProv,
+          ...(previousSagDocumentIds.length > 0
+            ? { previousSagDocumentIds }
+            : {}),
+        };
         if (action === 'APPROVED') {
           nextProv.knowledgeSync = {
             documentId: reportId,
@@ -8103,11 +8319,12 @@ export class WorkNotesService {
       action,
       ensureStoredFile: () =>
         this.ensureApprovedWorkReportMarkdownStored(actor, row),
-      persistSync: (syncRecord) =>
+      persistSync: (syncRecord, options) =>
         this.persistWorkReportKnowledgeSyncRecord(
           reportId,
           versionNumber,
           syncRecord,
+          options,
         ),
       resyncFn: () => this.syncWorkReportToSag(headers, projectId, reportId),
       getStatusFn: () =>
@@ -8198,24 +8415,32 @@ export class WorkNotesService {
         ? 'LEADER'
         : 'MANAGER';
     const history = pickReviewHistory(row.reviewHistory);
-    const nextProv: Record<string, unknown> = { ...rawProv };
+    const previousSagDocumentIds = collectPreviousSagDocumentIds(
+      rawProv,
+      existingSync?.sagDocumentId,
+    );
+    const revokedReportSync: DocumentKnowledgeStatusRecord = {
+      ...(existingSync ?? {}),
+      documentId: reportId,
+      version: versionNumber,
+      status: 'REVOKED',
+      searchStatus: 'REVOKED',
+      knowledgeStatus: 'REVOKED',
+      searchReady: false,
+      knowledgeReady: false,
+      currentStage: 'REVOKED',
+      progress: 0,
+      syncedAt: nowIso,
+    };
+    const nextProv: Record<string, unknown> = {
+      ...rawProv,
+      ...(previousSagDocumentIds.length > 0 ? { previousSagDocumentIds } : {}),
+    };
     delete nextProv.fileSha256;
     if (shouldReopen) {
       delete nextProv.knowledgeSync;
     } else if (shouldRevokeSag) {
-      nextProv.knowledgeSync = {
-        ...(existingSync ?? {}),
-        documentId: reportId,
-        version: versionNumber,
-        status: 'REVOKED',
-        searchStatus: 'REVOKED',
-        knowledgeStatus: 'REVOKED',
-        searchReady: false,
-        knowledgeReady: false,
-        currentStage: 'REVOKED',
-        progress: 0,
-        syncedAt: nowIso,
-      } satisfies DocumentKnowledgeStatusRecord;
+      nextProv.knowledgeSync = revokedReportSync;
     }
 
     await this.transaction(async (db, session) => {
@@ -8224,6 +8449,10 @@ export class WorkNotesService {
           _id: objectId(reportId),
           organizationId: objectId(actor.organizationId),
           projectId: objectId(projectId),
+          $or: [
+            { currentVersionNumber: { $exists: false } },
+            { currentVersionNumber: { $lte: versionNumber } },
+          ],
         },
         {
           $set: {
@@ -8254,6 +8483,21 @@ export class WorkNotesService {
         { session },
       );
 
+      if (shouldRevokeSag) {
+        try {
+          await db.collection('work_report_versions').updateOne(
+            {
+              reportId: objectId(reportId),
+              versionNumber,
+            },
+            { $set: { 'provenance.knowledgeSync': revokedReportSync } },
+            { session },
+          );
+        } catch {
+          // Optional version collection in isolated unit tests
+        }
+      }
+
       if (this.outbox && shouldRevokeSag) {
         await this.appendOutbox(
           {
@@ -8266,6 +8510,9 @@ export class WorkNotesService {
               organizationId: actor.organizationId,
               projectId,
               version: versionNumber,
+              ...(existingSync?.sagDocumentId
+                ? { sagDocumentId: existingSync.sagDocumentId }
+                : {}),
               reason: shouldReopen ? 'REOPENED' : 'ARTIFACT_PURGED',
             },
           },
@@ -11785,21 +12032,85 @@ export class WorkNotesService {
     noteId: string,
     versionNumber: number,
     syncRecord: DocumentKnowledgeStatusRecord,
+    options?: { allowOverwriteRevoked?: boolean },
   ): Promise<void> {
     const db = this.database();
-    await db
-      .collection('work_notes')
-      .updateOne(
-        { _id: objectId(noteId) },
+    const allowOverwriteRevoked = Boolean(options?.allowOverwriteRevoked);
+    await db.collection('work_notes').updateOne(
+      {
+        _id: objectId(noteId),
+        ...(allowOverwriteRevoked
+          ? {
+              $and: [
+                {
+                  $or: [
+                    { 'provenance.knowledgeSync.version': { $exists: false } },
+                    { 'provenance.knowledgeSync.version': null },
+                    {
+                      'provenance.knowledgeSync.version': {
+                        $lte: versionNumber,
+                      },
+                    },
+                  ],
+                },
+                {
+                  $or: [
+                    { deletedAt: { $ne: null } },
+                    { currentVersionNumber: { $exists: false } },
+                    { currentVersionNumber: { $lte: versionNumber } },
+                    {
+                      'provenance.knowledgeSync.version': versionNumber,
+                      'provenance.review.status': { $ne: 'APPROVED' },
+                    },
+                  ],
+                },
+              ],
+            }
+          : {
+              status: 'CONFIRMED',
+              'provenance.review.status': 'APPROVED',
+              'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+              'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+              $and: [
+                {
+                  $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }],
+                },
+                {
+                  $or: [
+                    { currentVersionNumber: { $exists: false } },
+                    { currentVersionNumber: { $lte: versionNumber } },
+                  ],
+                },
+                {
+                  $or: [
+                    { 'provenance.knowledgeSync.version': { $exists: false } },
+                    { 'provenance.knowledgeSync.version': null },
+                    {
+                      'provenance.knowledgeSync.version': {
+                        $lte: versionNumber,
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+      },
+      { $set: { 'provenance.knowledgeSync': syncRecord } },
+    );
+    try {
+      await db.collection('work_note_versions').updateOne(
+        {
+          workNoteId: objectId(noteId),
+          versionNumber,
+          ...(allowOverwriteRevoked
+            ? {}
+            : {
+                'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+                'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+              }),
+        },
         { $set: { 'provenance.knowledgeSync': syncRecord } },
       );
-    try {
-      await db
-        .collection('work_note_versions')
-        .updateOne(
-          { workNoteId: objectId(noteId), versionNumber },
-          { $set: { 'provenance.knowledgeSync': syncRecord } },
-        );
     } catch {
       // Optional version collection in isolated unit tests
     }
@@ -11807,15 +12118,85 @@ export class WorkNotesService {
 
   private async persistWorkReportKnowledgeSyncRecord(
     reportId: string,
-    _versionNumber: number,
+    versionNumber: number,
     syncRecord: DocumentKnowledgeStatusRecord,
+    options?: { allowOverwriteRevoked?: boolean },
   ): Promise<void> {
-    await this.database()
-      .collection('work_reports')
-      .updateOne(
-        { _id: objectId(reportId) },
+    const db = this.database();
+    const allowOverwriteRevoked = Boolean(options?.allowOverwriteRevoked);
+    await db.collection('work_reports').updateOne(
+      {
+        _id: objectId(reportId),
+        ...(allowOverwriteRevoked
+          ? {
+              $and: [
+                {
+                  $or: [
+                    { 'provenance.knowledgeSync.version': { $exists: false } },
+                    { 'provenance.knowledgeSync.version': null },
+                    {
+                      'provenance.knowledgeSync.version': {
+                        $lte: versionNumber,
+                      },
+                    },
+                  ],
+                },
+                {
+                  $or: [
+                    { currentVersionNumber: { $exists: false } },
+                    { currentVersionNumber: { $lte: versionNumber } },
+                    {
+                      'provenance.knowledgeSync.version': versionNumber,
+                      status: { $ne: 'APPROVED' },
+                    },
+                  ],
+                },
+              ],
+            }
+          : {
+              status: 'APPROVED',
+              'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+              'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+              $and: [
+                {
+                  $or: [
+                    { currentVersionNumber: { $exists: false } },
+                    { currentVersionNumber: { $lte: versionNumber } },
+                  ],
+                },
+                {
+                  $or: [
+                    { 'provenance.knowledgeSync.version': { $exists: false } },
+                    { 'provenance.knowledgeSync.version': null },
+                    {
+                      'provenance.knowledgeSync.version': {
+                        $lte: versionNumber,
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+      },
+      { $set: { 'provenance.knowledgeSync': syncRecord } },
+    );
+    try {
+      await db.collection('work_report_versions').updateOne(
+        {
+          reportId: objectId(reportId),
+          versionNumber,
+          ...(allowOverwriteRevoked
+            ? {}
+            : {
+                'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+                'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+              }),
+        },
         { $set: { 'provenance.knowledgeSync': syncRecord } },
       );
+    } catch {
+      // Optional version collection in isolated unit tests
+    }
   }
 
   private async resolveTaskNoteKnowledgeStatusForRow(
@@ -12655,7 +13036,10 @@ export class WorkNotesService {
       sha256: string;
       bytes?: Buffer;
     }>;
-    persistSync: (syncRecord: DocumentKnowledgeStatusRecord) => Promise<void>;
+    persistSync: (
+      syncRecord: DocumentKnowledgeStatusRecord,
+      options?: { allowOverwriteRevoked?: boolean },
+    ) => Promise<void>;
     resyncFn: () => Promise<DocumentKnowledgeStatusRecord>;
     getStatusFn: () => Promise<DocumentKnowledgeStatusRecord>;
     auditPrefix: string;
@@ -12736,7 +13120,7 @@ export class WorkNotesService {
         error: null,
         syncedAt: new Date().toISOString(),
       };
-      await persistSync(revokedRecord);
+      await persistSync(revokedRecord, { allowOverwriteRevoked: true });
       await this.cancelPendingApproveOutboxOnRevoke(
         aggregateType,
         entityId,
@@ -12836,7 +13220,7 @@ export class WorkNotesService {
         error: null,
         syncedAt: new Date().toISOString(),
       };
-      await persistSync(resetRecord);
+      await persistSync(resetRecord, { allowOverwriteRevoked: false });
       return {
         ...resetRecord,
         approvedVersion: versionNumber,
@@ -13049,6 +13433,321 @@ export class WorkNotesService {
     }
   }
 
+  private buildContinuumViewerActor(params: {
+    organizationId: string;
+    projectId: string;
+    viewer: {
+      userId: string;
+      isLeader: boolean;
+      isManager: boolean;
+      isProjectMember: boolean;
+    };
+  }): WorkNotesActor {
+    return {
+      userId: params.viewer.userId,
+      userName: '',
+      organizationId: params.organizationId,
+      projectId: params.projectId,
+      canReview: params.viewer.isLeader || params.viewer.isManager,
+      canConfigure: params.viewer.isLeader || params.viewer.isManager,
+      isLeader: params.viewer.isLeader,
+      isManager: params.viewer.isManager,
+      isProjectMember: params.viewer.isProjectMember,
+    };
+  }
+
+  private evaluateResolvedProjectDocumentVersion(
+    matchedVersion: MongoRecord,
+    parentDoc: MongoRecord | null,
+  ): ContinuumSourceResolutionResult {
+    const versionNo = positiveInteger(matchedVersion.versionNumber) ?? 1;
+    if (!parentDoc) {
+      return {
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: idText(matchedVersion.documentId),
+          version: versionNo,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      };
+    }
+    const docStatus = text(parentDoc.status).toUpperCase();
+    const versionStatus = text(matchedVersion.status).toUpperCase();
+    const parentSyncObj =
+      parentDoc.knowledgeSync &&
+      typeof parentDoc.knowledgeSync === 'object' &&
+      !Array.isArray(parentDoc.knowledgeSync)
+        ? (parentDoc.knowledgeSync as Record<string, unknown>)
+        : undefined;
+    const parentSyncVersion = positiveInteger(parentSyncObj?.version);
+    const parentRevokedAtOrAfterVersion =
+      isKnowledgeSyncRevoked(parentDoc.knowledgeSync) &&
+      (parentSyncVersion === null || parentSyncVersion >= versionNo);
+    const isRevoked =
+      docStatus === 'ARCHIVED' ||
+      (versionStatus !== '' && versionStatus !== 'APPROVED') ||
+      isKnowledgeSyncRevoked(matchedVersion.knowledgeSync) ||
+      parentRevokedAtOrAfterVersion;
+    if (isRevoked) {
+      return {
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: String(parentDoc._id),
+          version: versionNo,
+          status: docStatus === 'ARCHIVED' ? 'ARCHIVED' : 'REVOKED',
+          isRevoked: true,
+        },
+      };
+    }
+    const resolvedTitle = text(matchedVersion.title) || text(parentDoc.title);
+    return {
+      outcome: 'AUTHORIZED',
+      source: {
+        kind: 'PROJECT_DOCUMENT',
+        id: String(parentDoc._id),
+        version: versionNo,
+        ...(resolvedTitle ? { title: resolvedTitle } : {}),
+        ...(docStatus ? { status: docStatus } : {}),
+        isRevoked: false,
+      },
+    };
+  }
+
+  private evaluateResolvedProjectDocument(
+    matchedDoc: MongoRecord,
+  ): ContinuumSourceResolutionResult {
+    const docStatus = text(matchedDoc.status).toUpperCase();
+    const syncObj =
+      matchedDoc.knowledgeSync && typeof matchedDoc.knowledgeSync === 'object'
+        ? (matchedDoc.knowledgeSync as Record<string, unknown>)
+        : undefined;
+    const approvedVer = resolveDocumentApprovedVersion(matchedDoc);
+    const versionNo =
+      positiveInteger(syncObj?.version) ??
+      approvedVer ??
+      positiveInteger(matchedDoc.currentVersionNumber) ??
+      1;
+    const isRevoked =
+      docStatus === 'ARCHIVED' ||
+      (docStatus !== 'APPROVED' && approvedVer === null) ||
+      isKnowledgeSyncRevoked(matchedDoc.knowledgeSync);
+    if (isRevoked) {
+      return {
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'PROJECT_DOCUMENT',
+          id: String(matchedDoc._id),
+          version: versionNo,
+          status: docStatus === 'ARCHIVED' ? 'ARCHIVED' : 'REVOKED',
+          isRevoked: true,
+        },
+      };
+    }
+    return {
+      outcome: 'AUTHORIZED',
+      source: {
+        kind: 'PROJECT_DOCUMENT',
+        id: String(matchedDoc._id),
+        version: versionNo,
+        ...(text(matchedDoc.title) ? { title: text(matchedDoc.title) } : {}),
+        ...(docStatus ? { status: docStatus } : {}),
+        isRevoked: false,
+      },
+    };
+  }
+
+  private evaluateResolvedWorkNote(
+    matchedNote: MongoRecord,
+    sagDocId: string,
+    matchedViaHistoryOnly: boolean,
+    matchedVersionDoc?: MongoRecord | null,
+  ): ContinuumSourceResolutionResult {
+    const rawProv =
+      matchedNote.provenance &&
+      typeof matchedNote.provenance === 'object' &&
+      !Array.isArray(matchedNote.provenance)
+        ? (matchedNote.provenance as Record<string, unknown>)
+        : {};
+    const reviewStatus = text(
+      (rawProv.review as { status?: unknown } | undefined)?.status,
+    ).toUpperCase();
+    const activeSync =
+      rawProv.knowledgeSync &&
+      typeof rawProv.knowledgeSync === 'object' &&
+      !Array.isArray(rawProv.knowledgeSync)
+        ? (rawProv.knowledgeSync as Record<string, unknown>)
+        : undefined;
+    const activeSagDocId =
+      typeof activeSync?.sagDocumentId === 'string'
+        ? activeSync.sagDocumentId.trim()
+        : '';
+    const verProv =
+      matchedVersionDoc?.provenance &&
+      typeof matchedVersionDoc.provenance === 'object' &&
+      !Array.isArray(matchedVersionDoc.provenance)
+        ? (matchedVersionDoc.provenance as Record<string, unknown>)
+        : undefined;
+    const versionNo = matchedVersionDoc
+      ? (positiveInteger(matchedVersionDoc.versionNumber) ?? 1)
+      : Math.max(1, Number(matchedNote.currentVersionNumber ?? 1));
+    const isRevoked =
+      Boolean(matchedNote.deletedAt) ||
+      text(matchedNote.status).toUpperCase() !== 'CONFIRMED' ||
+      reviewStatus !== 'APPROVED' ||
+      matchedViaHistoryOnly ||
+      activeSagDocId !== sagDocId ||
+      isKnowledgeSyncRevoked(rawProv.knowledgeSync) ||
+      (verProv ? isKnowledgeSyncRevoked(verProv.knowledgeSync) : false);
+    if (isRevoked) {
+      return {
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_NOTE',
+          id: String(matchedNote._id),
+          version: versionNo,
+          ...(idText(matchedNote.taskId)
+            ? { taskId: idText(matchedNote.taskId) }
+            : {}),
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      };
+    }
+    return {
+      outcome: 'AUTHORIZED',
+      source: {
+        kind: 'WORK_NOTE',
+        id: String(matchedNote._id),
+        version: versionNo,
+        ...(text(matchedNote.title) ? { title: text(matchedNote.title) } : {}),
+        ...(idText(matchedNote.taskId)
+          ? { taskId: idText(matchedNote.taskId) }
+          : {}),
+        status: reviewStatus || 'APPROVED',
+        isRevoked: false,
+      },
+    };
+  }
+
+  private evaluateResolvedWorkReport(
+    matchedReport: MongoRecord,
+    sagDocId: string,
+    matchedViaHistoryOnly: boolean,
+    viewerActor: WorkNotesActor,
+    matchedVersionDoc?: MongoRecord | null,
+  ): ContinuumSourceResolutionResult {
+    if (!this.canViewWorkReportRow(viewerActor, matchedReport)) {
+      return { outcome: 'DENIED' };
+    }
+    const rawProv =
+      matchedReport.provenance &&
+      typeof matchedReport.provenance === 'object' &&
+      !Array.isArray(matchedReport.provenance)
+        ? (matchedReport.provenance as Record<string, unknown>)
+        : {};
+    const reportStatus = text(matchedReport.status).toUpperCase();
+    const activeSync =
+      rawProv.knowledgeSync &&
+      typeof rawProv.knowledgeSync === 'object' &&
+      !Array.isArray(rawProv.knowledgeSync)
+        ? (rawProv.knowledgeSync as Record<string, unknown>)
+        : undefined;
+    const activeSagDocId =
+      typeof activeSync?.sagDocumentId === 'string'
+        ? activeSync.sagDocumentId.trim()
+        : '';
+    const verProv =
+      matchedVersionDoc?.provenance &&
+      typeof matchedVersionDoc.provenance === 'object' &&
+      !Array.isArray(matchedVersionDoc.provenance)
+        ? (matchedVersionDoc.provenance as Record<string, unknown>)
+        : undefined;
+    const versionNo = matchedVersionDoc
+      ? (positiveInteger(matchedVersionDoc.versionNumber) ?? 1)
+      : Math.max(1, Number(matchedReport.currentVersionNumber ?? 1));
+    const isRevoked =
+      reportStatus !== 'APPROVED' ||
+      matchedViaHistoryOnly ||
+      activeSagDocId !== sagDocId ||
+      isKnowledgeSyncRevoked(rawProv.knowledgeSync) ||
+      (verProv ? isKnowledgeSyncRevoked(verProv.knowledgeSync) : false);
+    if (isRevoked) {
+      return {
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_REPORT',
+          id: String(matchedReport._id),
+          version: versionNo,
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      };
+    }
+    return {
+      outcome: 'AUTHORIZED',
+      source: {
+        kind: 'WORK_REPORT',
+        id: String(matchedReport._id),
+        version: versionNo,
+        ...(text(matchedReport.title)
+          ? { title: text(matchedReport.title) }
+          : {}),
+        status: reportStatus,
+        isRevoked: false,
+      },
+    };
+  }
+
+  private evaluateRevokedOutboxEvent(
+    outboxRow: MongoRecord,
+    viewerActor: WorkNotesActor,
+    parentReport: MongoRecord | null,
+  ): ContinuumSourceResolutionResult {
+    const aggType = text(outboxRow.aggregateType).toUpperCase();
+    const aggId = text(outboxRow.aggregateId);
+    const payload =
+      outboxRow.payload &&
+      typeof outboxRow.payload === 'object' &&
+      !Array.isArray(outboxRow.payload)
+        ? (outboxRow.payload as Record<string, unknown>)
+        : {};
+    const versionNo = positiveInteger(payload.version);
+    if (aggType === 'WORK_REPORT') {
+      if (
+        !parentReport ||
+        !this.canViewWorkReportRow(viewerActor, parentReport)
+      ) {
+        return { outcome: 'DENIED' };
+      }
+      return {
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: 'WORK_REPORT',
+          id: aggId || String(parentReport._id),
+          ...(versionNo ? { version: versionNo } : {}),
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      };
+    }
+    if (aggType === 'PROJECT_DOCUMENT' || aggType === 'WORK_NOTE') {
+      return {
+        outcome: 'AUTHORIZED',
+        source: {
+          kind: aggType,
+          id: aggId,
+          ...(versionNo ? { version: versionNo } : {}),
+          status: 'REVOKED',
+          isRevoked: true,
+        },
+      };
+    }
+    return { outcome: 'DENIED' };
+  }
+
   /**
    * G07: Resolve a SAG internal `document_id` back to its Continuum source
    * strictly scoped to `(organizationId, projectId)` and the live viewer's ACL.
@@ -13087,23 +13786,41 @@ export class WorkNotesService {
     const orgObjId = objectId(params.organizationId);
     const projObjId = objectId(params.projectId);
     const scope = { organizationId: orgObjId, projectId: projObjId };
+    const viewerActor = this.buildContinuumViewerActor(params);
 
-    // 1. Check Project Documents (versions first for exact version fidelity, then documents)
-    const matchedVersion = record(
-      (await db.collection('project_document_versions').findOne({
+    // 1. Check Project Documents (versions first sorted by versionNumber DESC for exact version fidelity, then documents)
+    const docVersionsCol = db.collection('project_document_versions');
+    const findLatestDocVersion = async (
+      filter: Record<string, unknown>,
+    ): Promise<MongoRecord | null> => {
+      if (typeof docVersionsCol.find === 'function') {
+        const cursor = docVersionsCol.find(filter);
+        if (cursor && typeof cursor.sort === 'function') {
+          const sorted = cursor.sort({ versionNumber: -1 });
+          const limited =
+            typeof sorted.limit === 'function' ? sorted.limit(1) : sorted;
+          if (typeof limited.toArray === 'function') {
+            const rows = await limited.toArray();
+            return rows.length > 0 ? record(rows[0]) : null;
+          }
+        }
+      }
+      return record(await docVersionsCol.findOne(filter));
+    };
+    const matchedVersion =
+      (await findLatestDocVersion({
         ...scope,
         'knowledgeSync.sagDocumentId': sagDocId,
         ...(typeof params.sagVersionNo === 'number' && params.sagVersionNo >= 1
           ? { 'knowledgeSync.sagVersionNo': params.sagVersionNo }
           : {}),
       })) ??
-        (typeof params.sagVersionNo === 'number' && params.sagVersionNo >= 1
-          ? await db.collection('project_document_versions').findOne({
-              ...scope,
-              'knowledgeSync.sagDocumentId': sagDocId,
-            })
-          : null),
-    );
+      (typeof params.sagVersionNo === 'number' && params.sagVersionNo >= 1
+        ? await findLatestDocVersion({
+            ...scope,
+            'knowledgeSync.sagDocumentId': sagDocId,
+          })
+        : null);
     if (matchedVersion && matchedVersion.documentId) {
       const parentDoc = record(
         await db.collection('project_documents').findOne({
@@ -13111,43 +13828,10 @@ export class WorkNotesService {
           ...scope,
         }),
       );
-      if (parentDoc) {
-        const versionNo = positiveInteger(matchedVersion.versionNumber) ?? 1;
-        const docStatus = text(parentDoc.status).toUpperCase();
-        const isRevoked =
-          docStatus === 'ARCHIVED' ||
-          isKnowledgeSyncRevoked(matchedVersion.knowledgeSync) ||
-          (normalizeKnowledgeSyncForVersion(
-            parentDoc.knowledgeSync,
-            versionNo,
-          ) !== undefined &&
-            isKnowledgeSyncRevoked(parentDoc.knowledgeSync));
-        if (isRevoked) {
-          return {
-            outcome: 'AUTHORIZED',
-            source: {
-              kind: 'PROJECT_DOCUMENT',
-              id: String(parentDoc._id),
-              version: versionNo,
-              status: docStatus === 'ARCHIVED' ? 'ARCHIVED' : 'REVOKED',
-              isRevoked: true,
-            },
-          };
-        }
-        return {
-          outcome: 'AUTHORIZED',
-          source: {
-            kind: 'PROJECT_DOCUMENT',
-            id: String(parentDoc._id),
-            version: versionNo,
-            ...(text(matchedVersion.title) || text(parentDoc.title)
-              ? { title: text(matchedVersion.title) || text(parentDoc.title) }
-              : {}),
-            ...(docStatus ? { status: docStatus } : {}),
-            isRevoked: false,
-          },
-        };
-      }
+      return this.evaluateResolvedProjectDocumentVersion(
+        matchedVersion,
+        parentDoc,
+      );
     }
 
     const matchedDoc = record(
@@ -13157,166 +13841,726 @@ export class WorkNotesService {
       }),
     );
     if (matchedDoc) {
-      const docStatus = text(matchedDoc.status).toUpperCase();
-      const syncObj =
-        matchedDoc.knowledgeSync && typeof matchedDoc.knowledgeSync === 'object'
-          ? (matchedDoc.knowledgeSync as Record<string, unknown>)
-          : undefined;
-      const versionNo =
-        positiveInteger(syncObj?.version) ??
-        resolveDocumentApprovedVersion(matchedDoc) ??
-        positiveInteger(matchedDoc.currentVersionNumber) ??
-        1;
-      const isRevoked =
-        docStatus === 'ARCHIVED' ||
-        isKnowledgeSyncRevoked(matchedDoc.knowledgeSync);
-      if (isRevoked) {
-        return {
-          outcome: 'AUTHORIZED',
-          source: {
-            kind: 'PROJECT_DOCUMENT',
-            id: String(matchedDoc._id),
-            version: versionNo,
-            status: docStatus === 'ARCHIVED' ? 'ARCHIVED' : 'REVOKED',
-            isRevoked: true,
-          },
-        };
-      }
-      return {
-        outcome: 'AUTHORIZED',
-        source: {
-          kind: 'PROJECT_DOCUMENT',
-          id: String(matchedDoc._id),
-          version: versionNo,
-          ...(text(matchedDoc.title) ? { title: text(matchedDoc.title) } : {}),
-          ...(docStatus ? { status: docStatus } : {}),
-          isRevoked: false,
-        },
-      };
+      return this.evaluateResolvedProjectDocument(matchedDoc);
     }
 
-    // 2. Check Task Notes (work_notes)
-    const matchedNote = record(
+    // 2. Check Task Notes (active knowledgeSync, preserved previousSagDocumentIds, and work_note_versions)
+    const matchedActiveNote = record(
       await db.collection('work_notes').findOne({
         ...scope,
         'provenance.knowledgeSync.sagDocumentId': sagDocId,
       }),
     );
-    if (matchedNote) {
-      const rawProv =
-        matchedNote.provenance &&
-        typeof matchedNote.provenance === 'object' &&
-        !Array.isArray(matchedNote.provenance)
-          ? (matchedNote.provenance as Record<string, unknown>)
-          : {};
-      const reviewStatus = text(
-        (rawProv.review as { status?: unknown } | undefined)?.status,
-      ).toUpperCase();
-      const versionNo = Math.max(
-        1,
-        Number(matchedNote.currentVersionNumber ?? 1),
-      );
-      const isRevoked =
-        Boolean(matchedNote.deletedAt) ||
-        text(matchedNote.status).toUpperCase() !== 'CONFIRMED' ||
-        reviewStatus !== 'APPROVED' ||
-        isKnowledgeSyncRevoked(rawProv.knowledgeSync);
-      if (isRevoked) {
-        return {
-          outcome: 'AUTHORIZED',
-          source: {
-            kind: 'WORK_NOTE',
-            id: String(matchedNote._id),
-            version: versionNo,
-            ...(idText(matchedNote.taskId)
-              ? { taskId: idText(matchedNote.taskId) }
-              : {}),
-            status: 'REVOKED',
-            isRevoked: true,
-          },
-        };
-      }
-      return {
-        outcome: 'AUTHORIZED',
-        source: {
-          kind: 'WORK_NOTE',
-          id: String(matchedNote._id),
-          version: versionNo,
-          ...(text(matchedNote.title)
-            ? { title: text(matchedNote.title) }
-            : {}),
-          ...(idText(matchedNote.taskId)
-            ? { taskId: idText(matchedNote.taskId) }
-            : {}),
-          status: reviewStatus || 'APPROVED',
-          isRevoked: false,
-        },
-      };
+    if (matchedActiveNote) {
+      return this.evaluateResolvedWorkNote(matchedActiveNote, sagDocId, false);
     }
 
-    // 3. Check Work Reports (enforcing live viewer ACL via canViewWorkReportRow!)
-    const matchedReport = record(
+    const matchedHistoryNote = record(
+      await db.collection('work_notes').findOne({
+        ...scope,
+        'provenance.previousSagDocumentIds': sagDocId,
+      }),
+    );
+    if (matchedHistoryNote) {
+      return this.evaluateResolvedWorkNote(matchedHistoryNote, sagDocId, true);
+    }
+
+    const matchedNoteVersion = record(
+      await db.collection('work_note_versions').findOne({
+        'provenance.knowledgeSync.sagDocumentId': sagDocId,
+      }),
+    );
+    if (matchedNoteVersion && matchedNoteVersion.workNoteId) {
+      const parentNote = record(
+        await db.collection('work_notes').findOne({
+          _id: matchedNoteVersion.workNoteId,
+        }),
+      );
+      if (parentNote) {
+        const parentOrg = idText(parentNote.organizationId);
+        const parentProj = idText(parentNote.projectId);
+        if (
+          (parentOrg && parentOrg !== params.organizationId.toLowerCase()) ||
+          (parentProj && parentProj !== params.projectId.toLowerCase())
+        ) {
+          return { outcome: 'DENIED' };
+        }
+        return this.evaluateResolvedWorkNote(
+          parentNote,
+          sagDocId,
+          true,
+          matchedNoteVersion,
+        );
+      }
+      // Fail closed when parent work_notes doc is missing (version row carries no org/project scope).
+      return { outcome: 'DENIED' };
+    }
+
+    // 3. Check Work Reports (active knowledgeSync, previousSagDocumentIds, and work_report_versions)
+    //    enforcing live viewer ACL via canViewWorkReportRow!
+    const matchedActiveReport = record(
       await db.collection('work_reports').findOne({
         ...scope,
         'provenance.knowledgeSync.sagDocumentId': sagDocId,
       }),
     );
-    if (matchedReport) {
-      const viewerActor: WorkNotesActor = {
-        userId: params.viewer.userId,
-        userName: '',
-        organizationId: params.organizationId,
-        projectId: params.projectId,
-        canReview: params.viewer.isLeader || params.viewer.isManager,
-        canConfigure: params.viewer.isLeader || params.viewer.isManager,
-        isLeader: params.viewer.isLeader,
-        isManager: params.viewer.isManager,
-        isProjectMember: params.viewer.isProjectMember,
-      };
-      if (!this.canViewWorkReportRow(viewerActor, matchedReport)) {
+    if (matchedActiveReport) {
+      return this.evaluateResolvedWorkReport(
+        matchedActiveReport,
+        sagDocId,
+        false,
+        viewerActor,
+      );
+    }
+
+    const matchedHistoryReport = record(
+      await db.collection('work_reports').findOne({
+        ...scope,
+        'provenance.previousSagDocumentIds': sagDocId,
+      }),
+    );
+    if (matchedHistoryReport) {
+      return this.evaluateResolvedWorkReport(
+        matchedHistoryReport,
+        sagDocId,
+        true,
+        viewerActor,
+      );
+    }
+
+    const matchedReportVersion = record(
+      await db.collection('work_report_versions').findOne({
+        'provenance.knowledgeSync.sagDocumentId': sagDocId,
+      }),
+    );
+    if (matchedReportVersion && matchedReportVersion.reportId) {
+      const parentReport = record(
+        await db.collection('work_reports').findOne({
+          _id: matchedReportVersion.reportId,
+          ...scope,
+        }),
+      );
+      if (!parentReport) {
         return { outcome: 'DENIED' };
       }
-      const rawProv =
-        matchedReport.provenance &&
-        typeof matchedReport.provenance === 'object' &&
-        !Array.isArray(matchedReport.provenance)
-          ? (matchedReport.provenance as Record<string, unknown>)
-          : {};
-      const reportStatus = text(matchedReport.status).toUpperCase();
-      const versionNo = Math.max(
-        1,
-        Number(matchedReport.currentVersionNumber ?? 1),
+      return this.evaluateResolvedWorkReport(
+        parentReport,
+        sagDocId,
+        true,
+        viewerActor,
+        matchedReportVersion,
       );
-      const isRevoked =
-        reportStatus !== 'APPROVED' ||
-        isKnowledgeSyncRevoked(rawProv.knowledgeSync);
-      if (isRevoked) {
-        return {
-          outcome: 'AUTHORIZED',
-          source: {
-            kind: 'WORK_REPORT',
-            id: String(matchedReport._id),
-            version: versionNo,
-            status: 'REVOKED',
-            isRevoked: true,
-          },
-        };
+    }
+
+    // 4. Fallback: check pending/published KNOWLEDGE_SOURCE_REVOKED outbox events
+    //    (covers hard-deleted docs or in-flight revokes before SAG cache settles).
+    const matchedRevokeOutbox = record(
+      await db.collection('outbox_events').findOne({
+        eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+        'payload.organizationId': params.organizationId,
+        'payload.projectId': params.projectId,
+        $or: [
+          { 'payload.sagDocumentId': sagDocId },
+          { 'payload.sagDocumentIds': sagDocId },
+          { 'payload.delivery.receipt.documentId': sagDocId },
+        ],
+      }),
+    );
+    if (matchedRevokeOutbox) {
+      let parentReport: MongoRecord | null = null;
+      if (
+        text(matchedRevokeOutbox.aggregateType).toUpperCase() ===
+          'WORK_REPORT' &&
+        validId(text(matchedRevokeOutbox.aggregateId))
+      ) {
+        parentReport = record(
+          await db.collection('work_reports').findOne({
+            _id: objectId(text(matchedRevokeOutbox.aggregateId)),
+            ...scope,
+          }),
+        );
       }
-      return {
-        outcome: 'AUTHORIZED',
-        source: {
-          kind: 'WORK_REPORT',
-          id: String(matchedReport._id),
-          version: versionNo,
-          ...(text(matchedReport.title)
-            ? { title: text(matchedReport.title) }
-            : {}),
-          status: reportStatus,
-          isRevoked: false,
-        },
-      };
+      return this.evaluateRevokedOutboxEvent(
+        matchedRevokeOutbox,
+        viewerActor,
+        parentReport,
+      );
     }
 
     return { outcome: 'NOT_CONTINUUM_SOURCE' };
+  }
+
+  /**
+   * Batched, N+1-free variant of `resolveContinuumSourceBySagDocumentId`.
+   * Executes a small bounded set of MongoDB `$in` queries regardless of batch size
+   * and enforces identical live viewer ACL (`canViewWorkReportRow`), project scope,
+   * and pending/historical revocation checks across Documents, Task Notes, Work Reports,
+   * version history collections, and KNOWLEDGE_SOURCE_REVOKED outbox events.
+   */
+  async resolveContinuumSourcesBySagDocumentIds(params: {
+    organizationId: string;
+    projectId?: string;
+    projectIds?: readonly string[];
+    sagDocumentIds: readonly string[];
+    sagVersionNosByDocumentId?: ReadonlyMap<string, number>;
+    viewer: {
+      userId: string;
+      isLeader: boolean;
+      isManager: boolean;
+      isProjectMember: boolean;
+    };
+  }): Promise<Map<string, ContinuumSourceResolutionResult>> {
+    const results = new Map<string, ContinuumSourceResolutionResult>();
+    const uniqueRawIds = Array.from(
+      new Set(
+        params.sagDocumentIds
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    if (uniqueRawIds.length === 0) {
+      return results;
+    }
+
+    const rawProjectIds =
+      params.projectIds && params.projectIds.length > 0
+        ? params.projectIds
+        : params.projectId
+          ? [params.projectId]
+          : [];
+    const targetProjectIds = Array.from(
+      new Set(rawProjectIds.map((p) => p.trim().toLowerCase()).filter(Boolean)),
+    );
+    const scopeValid =
+      params.viewer.isProjectMember &&
+      validId(params.organizationId) &&
+      validId(params.viewer.userId) &&
+      targetProjectIds.length > 0 &&
+      targetProjectIds.every((pid) => validId(pid));
+    if (!scopeValid) {
+      for (const id of uniqueRawIds) {
+        results.set(id, { outcome: 'DENIED' });
+      }
+      return results;
+    }
+
+    const validIds: string[] = [];
+    for (const id of uniqueRawIds) {
+      if (id.length > 160) {
+        results.set(id, { outcome: 'DENIED' });
+      } else {
+        validIds.push(id);
+      }
+    }
+    if (validIds.length === 0) {
+      return results;
+    }
+
+    const db = this.database();
+    const orgIdLower = params.organizationId.toLowerCase();
+    const orgObjId = objectId(params.organizationId);
+    const projectObjIds = targetProjectIds.map(objectId);
+    const projectIdSet = new Set(targetProjectIds);
+    const scope =
+      projectObjIds.length === 1
+        ? { organizationId: orgObjId, projectId: projectObjIds[0] }
+        : { organizationId: orgObjId, projectId: { $in: projectObjIds } };
+    const viewerActor = this.buildContinuumViewerActor({
+      organizationId: params.organizationId,
+      projectId: targetProjectIds[0],
+      viewer: params.viewer,
+    });
+
+    const findMany = async (
+      collectionName: string,
+      filter: Record<string, unknown>,
+    ): Promise<MongoRecord[]> => {
+      const col = db.collection(collectionName);
+      const cursor = col.find(filter);
+      const rows = await cursor.toArray();
+      return rows.map((row) => record(row)!);
+    };
+
+    // Wave 1: 4 parallel batched $in queries across primary collections.
+    const [docVersions, directDocs, directNotes, directReports] =
+      await Promise.all([
+        findMany('project_document_versions', {
+          ...scope,
+          'knowledgeSync.sagDocumentId': { $in: validIds },
+        }),
+        findMany('project_documents', {
+          ...scope,
+          'knowledgeSync.sagDocumentId': { $in: validIds },
+        }),
+        findMany('work_notes', {
+          ...scope,
+          $or: [
+            { 'provenance.knowledgeSync.sagDocumentId': { $in: validIds } },
+            { 'provenance.previousSagDocumentIds': { $in: validIds } },
+          ],
+        }),
+        findMany('work_reports', {
+          ...scope,
+          $or: [
+            { 'provenance.knowledgeSync.sagDocumentId': { $in: validIds } },
+            { 'provenance.previousSagDocumentIds': { $in: validIds } },
+          ],
+        }),
+      ]);
+
+    const docVersionsBySagId = new Map<string, MongoRecord[]>();
+    const docById = new Map<string, MongoRecord>();
+    const directDocBySagId = new Map<string, MongoRecord>();
+    const activeNoteBySagId = new Map<string, MongoRecord>();
+    const historyNoteBySagId = new Map<string, MongoRecord>();
+    const noteById = new Map<string, MongoRecord>();
+    const activeReportBySagId = new Map<string, MongoRecord>();
+    const historyReportBySagId = new Map<string, MongoRecord>();
+    const reportById = new Map<string, MongoRecord>();
+    const matchedWave1 = new Set<string>();
+
+    for (const row of directDocs) {
+      docById.set(String(row._id).toLowerCase(), row);
+      const sagId = text(
+        (row.knowledgeSync as { sagDocumentId?: unknown } | undefined)
+          ?.sagDocumentId,
+      ).trim();
+      if (sagId) {
+        directDocBySagId.set(sagId, row);
+        matchedWave1.add(sagId);
+      }
+    }
+
+    const missingParentDocIds: Types.ObjectId[] = [];
+    const seenMissingDocIds = new Set<string>();
+    for (const ver of docVersions) {
+      const sagId = text(
+        (ver.knowledgeSync as { sagDocumentId?: unknown } | undefined)
+          ?.sagDocumentId,
+      ).trim();
+      if (sagId) {
+        const list = docVersionsBySagId.get(sagId) ?? [];
+        list.push(ver);
+        docVersionsBySagId.set(sagId, list);
+        matchedWave1.add(sagId);
+      }
+      const parentIdHex = idText(ver.documentId);
+      if (
+        parentIdHex &&
+        !docById.has(parentIdHex) &&
+        !seenMissingDocIds.has(parentIdHex)
+      ) {
+        seenMissingDocIds.add(parentIdHex);
+        if (validId(parentIdHex)) {
+          missingParentDocIds.push(objectId(parentIdHex));
+        }
+      }
+    }
+
+    for (const note of directNotes) {
+      noteById.set(String(note._id).toLowerCase(), note);
+      const prov =
+        note.provenance &&
+        typeof note.provenance === 'object' &&
+        !Array.isArray(note.provenance)
+          ? (note.provenance as Record<string, unknown>)
+          : undefined;
+      const activeSagId = text(
+        (prov?.knowledgeSync as { sagDocumentId?: unknown } | undefined)
+          ?.sagDocumentId,
+      ).trim();
+      if (activeSagId) {
+        activeNoteBySagId.set(activeSagId, note);
+        matchedWave1.add(activeSagId);
+      }
+      if (Array.isArray(prov?.previousSagDocumentIds)) {
+        for (const prev of prov.previousSagDocumentIds) {
+          const prevId = text(prev).trim();
+          if (prevId) {
+            historyNoteBySagId.set(prevId, note);
+            matchedWave1.add(prevId);
+          }
+        }
+      }
+    }
+
+    for (const rep of directReports) {
+      reportById.set(String(rep._id).toLowerCase(), rep);
+      const prov =
+        rep.provenance &&
+        typeof rep.provenance === 'object' &&
+        !Array.isArray(rep.provenance)
+          ? (rep.provenance as Record<string, unknown>)
+          : undefined;
+      const activeSagId = text(
+        (prov?.knowledgeSync as { sagDocumentId?: unknown } | undefined)
+          ?.sagDocumentId,
+      ).trim();
+      if (activeSagId) {
+        activeReportBySagId.set(activeSagId, rep);
+        matchedWave1.add(activeSagId);
+      }
+      if (Array.isArray(prov?.previousSagDocumentIds)) {
+        for (const prev of prov.previousSagDocumentIds) {
+          const prevId = text(prev).trim();
+          if (prevId) {
+            historyReportBySagId.set(prevId, rep);
+            matchedWave1.add(prevId);
+          }
+        }
+      }
+    }
+
+    const unresolvedAfterWave1 = validIds.filter((id) => !matchedWave1.has(id));
+
+    // Wave 2 (only runs when missing parent docs or unresolved IDs remain):
+    // batched $in queries for missing parent docs + historical versions + revoke outbox.
+    const [extraParentDocs, noteVersions, reportVersions, revokedOutbox] =
+      await Promise.all([
+        missingParentDocIds.length > 0
+          ? findMany('project_documents', {
+              _id: { $in: missingParentDocIds },
+              ...scope,
+            })
+          : Promise.resolve([] as MongoRecord[]),
+        unresolvedAfterWave1.length > 0
+          ? findMany('work_note_versions', {
+              'provenance.knowledgeSync.sagDocumentId': {
+                $in: unresolvedAfterWave1,
+              },
+            })
+          : Promise.resolve([] as MongoRecord[]),
+        unresolvedAfterWave1.length > 0
+          ? findMany('work_report_versions', {
+              'provenance.knowledgeSync.sagDocumentId': {
+                $in: unresolvedAfterWave1,
+              },
+            })
+          : Promise.resolve([] as MongoRecord[]),
+        unresolvedAfterWave1.length > 0
+          ? findMany('outbox_events', {
+              eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+              'payload.organizationId': params.organizationId,
+              ...(targetProjectIds.length === 1
+                ? { 'payload.projectId': targetProjectIds[0] }
+                : { 'payload.projectId': { $in: targetProjectIds } }),
+              $or: [
+                { 'payload.sagDocumentId': { $in: unresolvedAfterWave1 } },
+                { 'payload.sagDocumentIds': { $in: unresolvedAfterWave1 } },
+                {
+                  'payload.delivery.receipt.documentId': {
+                    $in: unresolvedAfterWave1,
+                  },
+                },
+              ],
+            })
+          : Promise.resolve([] as MongoRecord[]),
+      ]);
+
+    for (const doc of extraParentDocs) {
+      docById.set(String(doc._id).toLowerCase(), doc);
+    }
+
+    const noteVersionsBySagId = new Map<string, MongoRecord[]>();
+    const missingNoteIds: Types.ObjectId[] = [];
+    const seenMissingNoteIds = new Set<string>();
+    for (const nv of noteVersions) {
+      const prov =
+        nv.provenance && typeof nv.provenance === 'object'
+          ? (nv.provenance as Record<string, unknown>)
+          : undefined;
+      const sagId = text(
+        (prov?.knowledgeSync as { sagDocumentId?: unknown } | undefined)
+          ?.sagDocumentId,
+      ).trim();
+      if (sagId) {
+        const list = noteVersionsBySagId.get(sagId) ?? [];
+        list.push(nv);
+        noteVersionsBySagId.set(sagId, list);
+      }
+      const nIdHex = idText(nv.workNoteId);
+      if (nIdHex && !noteById.has(nIdHex) && !seenMissingNoteIds.has(nIdHex)) {
+        seenMissingNoteIds.add(nIdHex);
+        if (validId(nIdHex)) {
+          missingNoteIds.push(objectId(nIdHex));
+        }
+      }
+    }
+
+    const reportVersionsBySagId = new Map<string, MongoRecord[]>();
+    const missingReportIds: Types.ObjectId[] = [];
+    const seenMissingReportIds = new Set<string>();
+    for (const rv of reportVersions) {
+      const prov =
+        rv.provenance && typeof rv.provenance === 'object'
+          ? (rv.provenance as Record<string, unknown>)
+          : undefined;
+      const sagId = text(
+        (prov?.knowledgeSync as { sagDocumentId?: unknown } | undefined)
+          ?.sagDocumentId,
+      ).trim();
+      if (sagId) {
+        const list = reportVersionsBySagId.get(sagId) ?? [];
+        list.push(rv);
+        reportVersionsBySagId.set(sagId, list);
+      }
+      const rIdHex = idText(rv.reportId);
+      if (
+        rIdHex &&
+        !reportById.has(rIdHex) &&
+        !seenMissingReportIds.has(rIdHex)
+      ) {
+        seenMissingReportIds.add(rIdHex);
+        if (validId(rIdHex)) {
+          missingReportIds.push(objectId(rIdHex));
+        }
+      }
+    }
+
+    const revokeOutboxBySagId = new Map<string, MongoRecord>();
+    for (const ev of revokedOutbox) {
+      const payload =
+        ev.payload && typeof ev.payload === 'object'
+          ? (ev.payload as Record<string, unknown>)
+          : {};
+      const candidateSagIds: string[] = [];
+      const singleSagId = text(payload.sagDocumentId).trim();
+      if (singleSagId) candidateSagIds.push(singleSagId);
+      if (Array.isArray(payload.sagDocumentIds)) {
+        for (const item of payload.sagDocumentIds) {
+          const s = text(item).trim();
+          if (s) candidateSagIds.push(s);
+        }
+      }
+      const receiptDocId = text(
+        (payload.delivery as { receipt?: { documentId?: unknown } } | undefined)
+          ?.receipt?.documentId,
+      ).trim();
+      if (receiptDocId) candidateSagIds.push(receiptDocId);
+      for (const s of candidateSagIds) {
+        if (!revokeOutboxBySagId.has(s)) {
+          revokeOutboxBySagId.set(s, ev);
+        }
+      }
+      if (text(ev.aggregateType).toUpperCase() === 'WORK_REPORT') {
+        const aggIdHex = text(ev.aggregateId).trim().toLowerCase();
+        if (
+          aggIdHex &&
+          validId(aggIdHex) &&
+          !reportById.has(aggIdHex) &&
+          !seenMissingReportIds.has(aggIdHex)
+        ) {
+          seenMissingReportIds.add(aggIdHex);
+          missingReportIds.push(objectId(aggIdHex));
+        }
+      }
+    }
+
+    // Wave 3 (only if version/outbox rows referenced parents not yet loaded)
+    if (missingNoteIds.length > 0 || missingReportIds.length > 0) {
+      const [extraNotes, extraReports] = await Promise.all([
+        missingNoteIds.length > 0
+          ? findMany('work_notes', { _id: { $in: missingNoteIds } })
+          : Promise.resolve([] as MongoRecord[]),
+        missingReportIds.length > 0
+          ? findMany('work_reports', {
+              _id: { $in: missingReportIds },
+              ...scope,
+            })
+          : Promise.resolve([] as MongoRecord[]),
+      ]);
+      for (const n of extraNotes) {
+        noteById.set(String(n._id).toLowerCase(), n);
+      }
+      for (const r of extraReports) {
+        reportById.set(String(r._id).toLowerCase(), r);
+      }
+    }
+
+    const pickVersionRow = (
+      rows: MongoRecord[],
+      requestedSagVersionNo?: number,
+      isNestedProv = false,
+    ): MongoRecord => {
+      const sorted = [...rows].sort(
+        (a, b) =>
+          (positiveInteger(b.versionNumber) ?? 0) -
+          (positiveInteger(a.versionNumber) ?? 0),
+      );
+      if (
+        typeof requestedSagVersionNo === 'number' &&
+        requestedSagVersionNo >= 1
+      ) {
+        const exact = sorted.find((row) => {
+          const syncObj = isNestedProv
+            ? ((row.provenance as Record<string, unknown> | undefined)
+                ?.knowledgeSync as { sagVersionNo?: unknown } | undefined)
+            : (row.knowledgeSync as { sagVersionNo?: unknown } | undefined);
+          return (
+            positiveInteger(syncObj?.sagVersionNo) === requestedSagVersionNo
+          );
+        });
+        if (exact) return exact;
+      }
+      return sorted[0];
+    };
+
+    for (const sagDocId of validIds) {
+      const sagVersionNo = params.sagVersionNosByDocumentId?.get(sagDocId);
+
+      // 1. Project Document versions
+      const verRows = docVersionsBySagId.get(sagDocId);
+      if (verRows && verRows.length > 0) {
+        const matchedVersion = pickVersionRow(verRows, sagVersionNo, false);
+        const parentDoc =
+          docById.get(idText(matchedVersion.documentId)) ?? null;
+        results.set(
+          sagDocId,
+          this.evaluateResolvedProjectDocumentVersion(
+            matchedVersion,
+            parentDoc,
+          ),
+        );
+        continue;
+      }
+
+      // 2. Direct Project Documents
+      const matchedDoc = directDocBySagId.get(sagDocId);
+      if (matchedDoc) {
+        results.set(sagDocId, this.evaluateResolvedProjectDocument(matchedDoc));
+        continue;
+      }
+
+      // 3. Task Notes (active, then previousSagDocumentIds, then work_note_versions)
+      const matchedActiveNote = activeNoteBySagId.get(sagDocId);
+      if (matchedActiveNote) {
+        results.set(
+          sagDocId,
+          this.evaluateResolvedWorkNote(matchedActiveNote, sagDocId, false),
+        );
+        continue;
+      }
+
+      const matchedHistoryNote = historyNoteBySagId.get(sagDocId);
+      if (matchedHistoryNote) {
+        results.set(
+          sagDocId,
+          this.evaluateResolvedWorkNote(matchedHistoryNote, sagDocId, true),
+        );
+        continue;
+      }
+
+      const matchedNoteVers = noteVersionsBySagId.get(sagDocId);
+      if (matchedNoteVers && matchedNoteVers.length > 0) {
+        const matchedNoteVer = pickVersionRow(
+          matchedNoteVers,
+          sagVersionNo,
+          true,
+        );
+        const parentNote = noteById.get(idText(matchedNoteVer.workNoteId));
+        if (parentNote) {
+          const pOrg = idText(parentNote.organizationId);
+          const pProj = idText(parentNote.projectId);
+          if (
+            (pOrg && pOrg !== orgIdLower) ||
+            (pProj && !projectIdSet.has(pProj))
+          ) {
+            results.set(sagDocId, { outcome: 'DENIED' });
+          } else {
+            results.set(
+              sagDocId,
+              this.evaluateResolvedWorkNote(
+                parentNote,
+                sagDocId,
+                true,
+                matchedNoteVer,
+              ),
+            );
+          }
+        } else {
+          // Fail closed when parent work_notes doc is missing (version row carries no org/project scope).
+          results.set(sagDocId, { outcome: 'DENIED' });
+        }
+        continue;
+      }
+
+      // 4. Work Reports (active, then previousSagDocumentIds, then work_report_versions)
+      const matchedActiveReport = activeReportBySagId.get(sagDocId);
+      if (matchedActiveReport) {
+        results.set(
+          sagDocId,
+          this.evaluateResolvedWorkReport(
+            matchedActiveReport,
+            sagDocId,
+            false,
+            viewerActor,
+          ),
+        );
+        continue;
+      }
+
+      const matchedHistoryReport = historyReportBySagId.get(sagDocId);
+      if (matchedHistoryReport) {
+        results.set(
+          sagDocId,
+          this.evaluateResolvedWorkReport(
+            matchedHistoryReport,
+            sagDocId,
+            true,
+            viewerActor,
+          ),
+        );
+        continue;
+      }
+
+      const matchedReportVers = reportVersionsBySagId.get(sagDocId);
+      if (matchedReportVers && matchedReportVers.length > 0) {
+        const matchedReportVer = pickVersionRow(
+          matchedReportVers,
+          sagVersionNo,
+          true,
+        );
+        const parentReport =
+          reportById.get(idText(matchedReportVer.reportId)) ?? null;
+        if (!parentReport) {
+          results.set(sagDocId, { outcome: 'DENIED' });
+        } else {
+          results.set(
+            sagDocId,
+            this.evaluateResolvedWorkReport(
+              parentReport,
+              sagDocId,
+              true,
+              viewerActor,
+              matchedReportVer,
+            ),
+          );
+        }
+        continue;
+      }
+
+      // 5. Pending/published KNOWLEDGE_SOURCE_REVOKED outbox fallback
+      const matchedOutbox = revokeOutboxBySagId.get(sagDocId);
+      if (matchedOutbox) {
+        const aggIdHex = text(matchedOutbox.aggregateId).trim().toLowerCase();
+        const parentReport =
+          text(matchedOutbox.aggregateType).toUpperCase() === 'WORK_REPORT'
+            ? (reportById.get(aggIdHex) ?? null)
+            : null;
+        results.set(
+          sagDocId,
+          this.evaluateRevokedOutboxEvent(
+            matchedOutbox,
+            viewerActor,
+            parentReport,
+          ),
+        );
+        continue;
+      }
+
+      results.set(sagDocId, { outcome: 'NOT_CONTINUUM_SOURCE' });
+    }
+
+    return results;
   }
 }

@@ -12,6 +12,7 @@ import {
   parseRequiredIfMatch,
   validateAutoBundlePreflightRequest,
   validateAutoBundleRequest,
+  validateDepartingPreviewPreflightRequest,
   validateIdempotencyKeyHeader,
   validateNamedContractSchema,
   validateQuestionRequest,
@@ -190,6 +191,43 @@ describe('Handover Contract Validation & 21 Payload Oracles', () => {
     });
     expect(() =>
       validateAutoBundlePreflightRequest({ acknowledgeWarnings: true }),
+    ).toThrow(BadRequestException);
+
+    expect(
+      validateDepartingPreviewPreflightRequest({
+        departingUserId: '111111111111111111111111',
+        successorUserId: null,
+        taskIds: ['222222222222222222222222'],
+        selectedSources: [
+          {
+            kind: 'PROJECT_DOCUMENT',
+            id: '333333333333333333333333',
+            version: '1',
+          },
+        ],
+      }),
+    ).toEqual({
+      departingUserId: '111111111111111111111111',
+      successorUserId: null,
+      taskIds: ['222222222222222222222222'],
+      selectedSources: [
+        {
+          kind: 'PROJECT_DOCUMENT',
+          id: '333333333333333333333333',
+          version: '1',
+        },
+      ],
+    });
+    expect(() =>
+      validateDepartingPreviewPreflightRequest({
+        taskIds: ['222222222222222222222222'],
+      }),
+    ).toThrow(BadRequestException);
+    expect(() =>
+      validateDepartingPreviewPreflightRequest({
+        departingUserId: '111111111111111111111111',
+        acknowledgeWarnings: true,
+      }),
     ).toThrow(BadRequestException);
 
     expect(validateQuickAcceptRequest({ note: 'Đã nhận bàn giao' })).toEqual({
