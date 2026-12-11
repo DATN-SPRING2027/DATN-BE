@@ -158,6 +158,31 @@ describe('Document / Report editor transaction and workflow preservation', () =>
       discardOriginalConfirmed: true,
     });
     expect(saved).toMatchObject({ status: 'DRAFT', content: 'Chưa kiểm thử.' });
+    const documentId = new Types.ObjectId(saved.id);
+    expect(
+      await connection.db!.collection('project_documents').findOne({
+        _id: documentId,
+      }),
+    ).toMatchObject({
+      title: 'Retry research',
+      documentType: 'RESEARCH',
+      status: 'DRAFT',
+    });
+    expect(
+      await connection.db!.collection('project_document_versions').findOne({
+        documentId,
+        versionNumber: 1,
+      }),
+    ).toMatchObject({
+      status: 'DRAFT',
+      content: 'Chưa kiểm thử.',
+    });
+    expect(
+      await connection.db!.collection('work_reports').countDocuments(),
+    ).toBe(0);
+    expect(await connection.db!.collection('work_notes').countDocuments()).toBe(
+      0,
+    );
     expect(auth.resolveTask).not.toHaveBeenCalled();
     expect(
       await connection
