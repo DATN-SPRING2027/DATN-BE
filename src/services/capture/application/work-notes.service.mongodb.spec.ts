@@ -1347,7 +1347,8 @@ describe('Capture Work Notes Mongo workflows', () => {
       'EVERY_2_DAYS',
       'MEMBER',
     );
-    expect(updatedTwoDays.frequency).toBe('EVERY_2_DAYS');
+    expect(updatedTwoDays.frequency).toBe('WEEKLY');
+    expect(updatedTwoDays.nextFrequency).toBe('EVERY_2_DAYS');
 
     const updatedFiveDays = await service.updateWorkReportSettings(
       {},
@@ -1355,7 +1356,21 @@ describe('Capture Work Notes Mongo workflows', () => {
       'EVERY_5_DAYS',
       'MEMBER',
     );
-    expect(updatedFiveDays.frequency).toBe('EVERY_5_DAYS');
+    expect(updatedFiveDays.frequency).toBe('WEEKLY');
+    expect(updatedFiveDays.nextFrequency).toBe('EVERY_5_DAYS');
+    const memberSettingsRows = await connection
+      .collection('work_report_settings')
+      .find({ projectId: new Types.ObjectId(projectId), reportScope: 'MEMBER' })
+      .sort({ effectiveAt: 1 })
+      .toArray();
+    expect(memberSettingsRows).toHaveLength(2);
+    expect(memberSettingsRows[0]).toMatchObject({ frequency: 'WEEKLY' });
+    expect(memberSettingsRows[1]).toMatchObject({
+      frequency: 'EVERY_5_DAYS',
+    });
+    expect(memberSettingsRows[1]?.effectiveAt).toEqual(
+      new Date(updatedFiveDays.nextEffectiveAt!),
+    );
 
     await expect(
       service.updateWorkReportSettings({}, projectId, 'EVERY_4_DAYS', 'LEADER'),
@@ -1377,7 +1392,8 @@ describe('Capture Work Notes Mongo workflows', () => {
       'EVERY_4_DAYS',
       'LEADER',
     );
-    expect(leaderSettings.frequency).toBe('EVERY_4_DAYS');
+    expect(leaderSettings.frequency).toBe('WEEKLY');
+    expect(leaderSettings.nextFrequency).toBe('EVERY_4_DAYS');
     expect(leaderSettings.permissions.canConfigure).toBe(true);
 
     currentActor = {
@@ -1506,7 +1522,7 @@ describe('Capture Work Notes Mongo workflows', () => {
     ).toBe(2);
   });
 
-  it('keeps historical Leader periods on their original cadence after a change', async () => {
+  it('schedules Leader cadence changes at the next period without changing the current draft', async () => {
     currentActor = {
       ...currentActor,
       userId: leaderId,
@@ -1537,35 +1553,33 @@ describe('Capture Work Notes Mongo workflows', () => {
       'DAILY',
       'LEADER',
     );
-    currentActor = {
-      ...currentActor,
-      userId: leaderId,
-      isLeader: true,
-      isManager: false,
-    };
-    const later = await service.saveCurrentWorkReportDraft(
-      {},
-      projectId,
-      {
-        accomplishments: 'Later work',
-        approach: 'Later approach',
-        reason: 'Later reason',
-      },
-      'LEADER',
+    expect(changed.frequency).toBe('WEEKLY');
+    expect(changed.nextFrequency).toBe('DAILY');
+    expect(new Date(changed.nextEffectiveAt!).toISOString()).toBe(
+      new Date(earlier.periodEnd).toISOString(),
     );
-    expect(later.id).not.toBe(earlier.id);
-    expect(later.frequency).toBe('DAILY');
-    expect(new Date(later.periodStart).getTime()).toBeGreaterThanOrEqual(
-      new Date(changed.history.at(-1)!.effectiveAt).getTime(),
-    );
+    const leaderSettingsRows = await connection
+      .collection('work_report_settings')
+      .find({ projectId: new Types.ObjectId(projectId), reportScope: 'LEADER' })
+      .sort({ effectiveAt: 1 })
+      .toArray();
+    expect(leaderSettingsRows).toHaveLength(2);
+    expect(leaderSettingsRows[0]).toMatchObject({ frequency: 'WEEKLY' });
+    expect(leaderSettingsRows[1]).toMatchObject({
+      frequency: 'DAILY',
+      effectiveAt: new Date(changed.nextEffectiveAt!),
+    });
     const persistedEarlier = await connection
       .collection('work_reports')
       .findOne({ _id: new Types.ObjectId(earlier.id) });
-    expect(persistedEarlier?.frequency).toBe('WEEKLY');
-    expect(persistedEarlier?.status).toBe('DRAFT');
-    expect(persistedEarlier?.periodEnd).toEqual(
-      new Date(changed.history.at(-1)!.effectiveAt),
-    );
+    expect(persistedEarlier).toMatchObject({
+      frequency: 'WEEKLY',
+      status: 'DRAFT',
+      accomplishments: 'Earlier work',
+      approach: 'Earlier approach',
+      reason: 'Earlier reason',
+    });
+    expect(persistedEarlier?.periodEnd).toEqual(new Date(earlier.periodEnd));
   });
 
   it('enforces Option A two-tier RBAC, blocks Co-Leader IDOR on LEADER reports, and supports Pure Manager fallback when 0 active leaders exist', async () => {
@@ -1746,7 +1760,12 @@ describe('Capture Work Notes Mongo workflows', () => {
         freq,
         'MEMBER',
       );
-      expect(updated.frequency).toBe(freq);
+      expect(updated.frequency).toBe('WEEKLY');
+      if (freq === 'WEEKLY') {
+        expect(updated.nextFrequency).toBeUndefined();
+      } else {
+        expect(updated.nextFrequency).toBe(freq);
+      }
     }
     const leaderReviewedMember = await service.reviewWorkReport(
       {},
@@ -1889,7 +1908,8 @@ describe('Capture Work Notes Mongo workflows', () => {
       'EVERY_6_DAYS',
       'MEMBER',
     );
-    expect(fallbackSettings.frequency).toBe('EVERY_6_DAYS');
+    expect(fallbackSettings.frequency).toBe('WEEKLY');
+    expect(fallbackSettings.nextFrequency).toBe('EVERY_6_DAYS');
     expect(fallbackSettings.hasActiveLeaders).toBe(false);
     expect(fallbackSettings.permissions.canConfigure).toBe(true);
   });
@@ -2116,7 +2136,7 @@ describe('Capture Work Notes Mongo workflows', () => {
       await connection
         .collection('work_reports')
         .findOne({ _id: emptyShellId }),
-    ).toBeNull();
+    ).toMatchObject({ status: 'DRAFT', frequency: 'WEEKLY' });
 
     const searchByMarkdown = await service.listWorkReports(
       {},
