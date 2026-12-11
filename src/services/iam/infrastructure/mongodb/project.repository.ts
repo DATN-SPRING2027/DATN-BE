@@ -404,7 +404,7 @@ export class MongoProjectRepository implements ProjectRepository {
         : {
             $or: [
               ...(scope.includePublicProjects
-                ? [{ visibility: 'PUBLIC' }]
+                ? [{ visibility: 'PUBLIC' as const }]
                 : []),
               ...(scope.projectIds.length > 0
                 ? [{ _id: { $in: scope.projectIds } }]

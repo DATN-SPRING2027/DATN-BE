@@ -42,10 +42,21 @@ interface OrganizationDocument {
 
 interface MembershipDocument {
   _id: Types.ObjectId;
+  organizationId: Types.ObjectId;
+  userId: Types.ObjectId;
+  status: 'ACTIVE';
+  version?: number;
+  mutationFence?: number;
 }
 
 interface RoleAssignmentDocument {
   _id: Types.ObjectId;
+  organizationId: Types.ObjectId;
+  userId: Types.ObjectId;
+  roleId: Types.ObjectId;
+  roleCode: string;
+  assignedBy: Types.ObjectId;
+  mutationFence?: number;
 }
 
 const modelName = (collection: string): string =>
