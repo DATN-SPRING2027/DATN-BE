@@ -272,7 +272,7 @@ export class TeamAuthorizationEvidence {
   ): Promise<T | null> {
     let query = this.model<T>(collection).findOne(filter);
     if (session) query = query.session(session);
-    return (await query.lean().exec()) as unknown as T | null;
+    return await query.lean().exec();
   }
 
   private async findMany<T>(
@@ -282,7 +282,7 @@ export class TeamAuthorizationEvidence {
   ): Promise<T[]> {
     let query = this.model<T>(collection).find(filter);
     if (session) query = query.session(session);
-    return (await query.lean().exec()) as unknown as T[];
+    return await query.lean().exec();
   }
 
   private model<T>(collection: string): Model<T> {
