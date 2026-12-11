@@ -64,6 +64,7 @@ interface ConversationDocument {
   lastMessageId: Types.ObjectId | null;
   lastMessagePreview: string;
   lastMessageSenderId: string | null;
+  membershipVersion?: number;
   contextRevision?: number;
   status: 'ACTIVE' | 'ARCHIVED';
   createdAt: Date;
@@ -82,6 +83,7 @@ interface MemberDocument {
   lastReadAt: Date | null;
   lastDeliveredMessageId: Types.ObjectId | null;
   lastDeliveredAt: Date | null;
+  deliveredRecordedAt?: Date | null;
   notificationMode?: 'ALL' | 'MENTIONS' | 'NONE';
   isPinned?: boolean;
   isArchived?: boolean;
@@ -124,6 +126,7 @@ export interface MessageDocument {
   clientMessageId: string;
   content: string;
   createdAt: Date;
+  links?: string[];
   editedAt?: Date | null;
   deletedAt?: Date | null;
   mentionUserIds?: string[];
@@ -165,6 +168,17 @@ export interface AssistantJobDocument {
   lockedBy: string | null;
   lockedUntil: Date | null;
   responseMessageId: Types.ObjectId | null;
+  metrics?: {
+    queryMode: ChatAssistantQueryMode | null;
+    retrievalPath: string | null;
+    candidateCount: number | null;
+    sentSnippetCount: number | null;
+    citedCount: number | null;
+    partialCoverage: boolean | null;
+    retrievalLatencyMs: number | null;
+    sagLatencyMs: number | null;
+    totalLatencyMs: number | null;
+  } | null;
   completedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
@@ -177,10 +191,11 @@ interface LiveSourceProjection {
   contentVersion?: number;
 }
 
-interface UploadDocument extends Omit<ChatUpload, 'id'> {
+interface UploadDocument extends Omit<ChatUpload, 'id' | 'conversationId'> {
   _id: Types.ObjectId;
   uploadId: string;
   organizationId: Types.ObjectId;
+  conversationId: Types.ObjectId;
   uploaderId: string;
 }
 
@@ -1372,7 +1387,7 @@ export class MongoChatRepository
       organizationId: new Types.ObjectId(actor.organizationId),
       conversationId: conversationObjectId,
       userId: actor.id,
-      status: ACTIVE,
+      status: 'ACTIVE' as const,
       $or: [
         { lastDeliveredAt: null },
         { lastDeliveredMessageId: message._id, deliveredRecordedAt: null },

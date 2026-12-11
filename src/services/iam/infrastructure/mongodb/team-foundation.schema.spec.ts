@@ -229,10 +229,7 @@ describe('DATN-254 Team foundation schema', () => {
 
   it('keeps the existing scoped unique code index without adding speculative indexes', () => {
     expect(Team.schema.indexes()).toEqual([
-      [
-        { organizationId: 1, projectId: 1, code: 1 },
-        { unique: true, background: true },
-      ],
+      [{ organizationId: 1, projectId: 1, code: 1 }, { unique: true }],
     ]);
   });
 });

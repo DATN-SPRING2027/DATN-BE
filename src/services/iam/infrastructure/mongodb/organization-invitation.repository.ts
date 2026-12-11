@@ -80,6 +80,7 @@ interface MembershipDocument {
   userId: Types.ObjectId;
   status: string;
   version: number;
+  mutationFence?: number;
 }
 
 interface OperationDocument {

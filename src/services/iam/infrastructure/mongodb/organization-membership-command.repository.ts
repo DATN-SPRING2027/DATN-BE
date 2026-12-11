@@ -117,6 +117,7 @@ interface MembershipDocument {
   userId: Types.ObjectId;
   status: 'PENDING_INVITE' | 'ACTIVE' | 'SUSPENDED' | 'REMOVED';
   version: number;
+  mutationFence?: number;
 }
 interface InvitationDocument {
   _id: Types.ObjectId;
@@ -170,12 +171,17 @@ interface OperationDocument {
   _id: Types.ObjectId;
   actorUserId: Types.ObjectId;
   organizationId: Types.ObjectId;
+  contractVersion: number;
   membershipId?: Types.ObjectId;
   targetUserId?: Types.ObjectId;
   invitationId?: Types.ObjectId;
   keyHash: string;
   fingerprintHash: string;
-  command: OrganizationMembershipCommand['command'];
+  command:
+    | OrganizationMembershipCommand['command']
+    | 'ACCEPT'
+    | 'REINVITE'
+    | 'RIGHTS_REVIEW';
   status: 'COMMITTED';
   httpStatus: 200 | 201;
   resultBody: MembershipMutationResult['body'];
@@ -3119,8 +3125,8 @@ export class MongoOrganizationMembershipCommandRepository implements Organizatio
     const filter = {
       organizationId,
       actorUserId,
-      command: { $in: ['INVITE', 'RESEND', 'REINVITE'] },
-      status: 'COMMITTED',
+      command: { $in: ['INVITE', 'RESEND', 'REINVITE'] as const },
+      status: 'COMMITTED' as const,
       committedAt: { $gt: start },
     };
     const count = await this.operations()
