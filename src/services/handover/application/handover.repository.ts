@@ -47,6 +47,9 @@ export interface HandoverQueryChain<TResult> {
   select(spec: Record<string, 0 | 1>): HandoverQueryChain<TResult>;
   session(session: ClientSession | null): HandoverQueryChain<TResult>;
   lean<TLean = TResult>(): {
+    cursor(options: {
+      batchSize: number;
+    }): AsyncIterable<TLean extends (infer T)[] ? T : TLean>;
     exec(): Promise<TResult extends unknown[] ? TLean : TLean | null>;
   };
   exec(): Promise<TResult>;

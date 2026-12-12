@@ -169,6 +169,8 @@ export function validateWorkReportsListFilters(rawQuery: {
   memberId?: unknown;
   period?: unknown;
   search?: unknown;
+  documentId?: unknown;
+  taskId?: unknown;
 }): WorkReportsListFilters | undefined {
   let memberId: string | undefined;
   if (rawQuery.memberId !== undefined) {
@@ -198,13 +200,43 @@ export function validateWorkReportsListFilters(rawQuery: {
     if (trimmed.length > 0) search = trimmed;
   }
 
-  if (memberId === undefined && period === undefined && search === undefined) {
+  let documentId: string | undefined;
+  if (rawQuery.documentId !== undefined) {
+    if (
+      typeof rawQuery.documentId !== 'string' ||
+      !/^[a-f\d]{24}$/i.test(rawQuery.documentId.trim())
+    ) {
+      return invalid();
+    }
+    documentId = rawQuery.documentId.trim().toLowerCase();
+  }
+
+  let taskId: string | undefined;
+  if (rawQuery.taskId !== undefined) {
+    if (
+      typeof rawQuery.taskId !== 'string' ||
+      !/^[a-f\d]{24}$/i.test(rawQuery.taskId.trim())
+    ) {
+      return invalid();
+    }
+    taskId = rawQuery.taskId.trim().toLowerCase();
+  }
+
+  if (
+    memberId === undefined &&
+    period === undefined &&
+    search === undefined &&
+    documentId === undefined &&
+    taskId === undefined
+  ) {
     return undefined;
   }
   return {
     ...(memberId !== undefined ? { memberId } : {}),
     ...(period !== undefined ? { period } : {}),
     ...(search !== undefined ? { search } : {}),
+    ...(documentId !== undefined ? { documentId } : {}),
+    ...(taskId !== undefined ? { taskId } : {}),
   };
 }
 

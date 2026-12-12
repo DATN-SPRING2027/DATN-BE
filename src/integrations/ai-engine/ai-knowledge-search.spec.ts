@@ -1,4 +1,8 @@
-import { BadGatewayException, BadRequestException } from '@nestjs/common';
+import {
+  BadGatewayException,
+  BadRequestException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AiChatService } from './ai-chat.service';
 import { HttpAiEngineClient } from './http-ai-engine.client';
@@ -465,5 +469,191 @@ describe('SAG Knowledge Search & Grounded Ask Bridge (Packet B)', () => {
       method: 'DELETE',
       headers: { Authorization: 'Bearer sag.jwt.token' },
     });
+  });
+
+  it('filters DENIED peer Work Reports and revoked sources out of searchKnowledge results and fails closed on resolver error', async () => {
+    const requestMock = jest
+      .fn()
+      .mockResolvedValueOnce({
+        status: 200,
+        body: { access_token: 'sag.jwt.token' },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        body: { id: 'agent_default_1' },
+      })
+      .mockResolvedValue({
+        status: 200,
+        body: {
+          query: 'weekly status',
+          summary: 'Summary mentioning peer secret [2].',
+          answer_status: 'answered',
+          no_answer_reason: null,
+          degraded: false,
+          degraded_reason: null,
+          sections: [
+            {
+              chunk_id: 'chk_1',
+              search_unit_id: 'su_1',
+              document_id: 'sag-doc-ok',
+              document_name: 'Runbook.md',
+              version_no: 1,
+              heading: 'Public Runbook',
+              content: 'Safe architecture notes',
+              score: 0.9,
+              rank: 1,
+              source_id: 'src_1',
+              source_name: 'Runbook.md',
+            },
+            {
+              chunk_id: 'chk_2',
+              search_unit_id: 'su_2',
+              document_id: 'sag-peer-report',
+              document_name: 'PeerPrivateReport.md',
+              version_no: 1,
+              heading: 'Peer Private Heading',
+              content: 'TOP SECRET PEER REPORT BODY',
+              score: 0.85,
+              rank: 2,
+              source_id: 'src_2',
+              source_name: 'PeerPrivateReport.md',
+            },
+            {
+              chunk_id: 'chk_3',
+              search_unit_id: 'su_3',
+              document_id: 'sag-revoked-note',
+              document_name: 'PendingNote.md',
+              version_no: 1,
+              heading: 'Edited Pending Note',
+              content: 'REVOKED NOTE BODY',
+              score: 0.8,
+              rank: 3,
+              source_id: 'src_3',
+              source_name: 'PendingNote.md',
+            },
+          ],
+          citations: [
+            {
+              n: 1,
+              document_id: 'sag-doc-ok',
+              document_version_id: 'v1',
+              document_name: 'Runbook.md',
+              version_no: 1,
+              chunk_id: 'chk_1',
+              page_from: 1,
+              page_to: 1,
+              heading: 'Public Runbook',
+              snippet: 'Safe architecture notes',
+              score: 0.9,
+              source_id: 'src_1',
+              source_name: 'Runbook.md',
+            },
+            {
+              n: 2,
+              document_id: 'sag-peer-report',
+              document_version_id: 'v1',
+              document_name: 'PeerPrivateReport.md',
+              version_no: 1,
+              chunk_id: 'chk_2',
+              page_from: 1,
+              page_to: 1,
+              heading: 'Peer Private Heading',
+              snippet: 'TOP SECRET PEER REPORT BODY',
+              score: 0.85,
+              source_id: 'src_2',
+              source_name: 'PeerPrivateReport.md',
+            },
+          ],
+        },
+      });
+
+    const actorContext = {
+      resolveProjectActorContext: jest.fn().mockResolvedValue({
+        actor,
+        project,
+        isProjectMember: true,
+        isLeader: false,
+        isManager: false,
+        joinedAt: null,
+        canReview: false,
+      }),
+    } as unknown as IamActorContextService;
+
+    const resolveContinuumSourcesBySagDocumentIds = jest
+      .fn()
+      .mockResolvedValueOnce(
+        new Map([
+          [
+            'sag-doc-ok',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439099',
+                version: 1,
+                isRevoked: false,
+              },
+            },
+          ],
+          ['sag-peer-report', { outcome: 'DENIED' }],
+          [
+            'sag-revoked-note',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'WORK_NOTE',
+                id: '507f1f77bcf86cd799439088',
+                version: 1,
+                status: 'REVOKED',
+                isRevoked: true,
+              },
+            },
+          ],
+        ]),
+      );
+
+    const service = new AiChatService(
+      {
+        getCurrentIdentity: jest.fn().mockResolvedValue(actor),
+      } as unknown as AuthenticationApplicationService,
+      {
+        get: jest.fn().mockResolvedValue(project),
+      } as unknown as ProjectService,
+      {
+        request: requestMock,
+        requestStream: jest.fn(),
+      } as AiEngineClient,
+      undefined,
+      undefined,
+      undefined,
+      actorContext,
+      undefined,
+      undefined,
+      { resolveContinuumSourcesBySagDocumentIds } as never,
+    );
+
+    const res = await service.searchKnowledge(
+      { authorization: 'Bearer ctm_mcp_token' },
+      { projectId: project.id, query: 'weekly status' },
+    );
+
+    expect(resolveContinuumSourcesBySagDocumentIds).toHaveBeenCalledTimes(1);
+    expect(res.sections.map((s) => s.documentId)).toEqual(['sag-doc-ok']);
+    expect(res.citations.map((c) => c.documentId)).toEqual(['sag-doc-ok']);
+    expect(res.summary).toBe('');
+    expect(res.degraded).toBe(true);
+    expect(res.degradedReason).toBe('ACL_FILTERED');
+    expect(JSON.stringify(res)).not.toContain('TOP SECRET PEER REPORT');
+    expect(JSON.stringify(res)).not.toContain('REVOKED NOTE BODY');
+
+    resolveContinuumSourcesBySagDocumentIds.mockRejectedValueOnce(
+      new Error('Mongo unavailable'),
+    );
+    await expect(
+      service.searchKnowledge(
+        { authorization: 'Bearer ctm_mcp_token' },
+        { projectId: project.id, query: 'weekly status' },
+      ),
+    ).rejects.toThrow(ServiceUnavailableException);
   });
 });

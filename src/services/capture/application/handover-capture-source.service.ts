@@ -6,6 +6,13 @@ import {
 import { InjectConnection } from '@nestjs/mongoose';
 import { Types, type Connection } from 'mongoose';
 import { CAPTURE_PERSISTENCE } from '../infrastructure/persistence';
+import {
+  isKnowledgeSyncRevoked,
+  projectKnowledgeAvailability,
+  type KnowledgeAvailabilityDto,
+  type KnowledgeIndexState,
+} from './knowledge-availability.projector';
+import type { DocumentKnowledgeStatusRecord } from './work-notes.types';
 
 export type CaptureSourceKind =
   'TASK_NOTE' | 'PROJECT_DOCUMENT' | 'WORK_REPORT';
@@ -36,10 +43,32 @@ export interface EvaluatedHandoverSource {
   currentVersion: number | null;
   title: string;
   logicalSourceId?: string;
+  isRevoked?: boolean;
+  knowledgeIndexState?: KnowledgeIndexState;
+  knowledgeAvailability?: Pick<KnowledgeAvailabilityDto, 'indexState'> &
+    Partial<KnowledgeAvailabilityDto>;
   excerpts: HandoverSourceExcerpt[];
 }
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+
+function syncForVersion(
+  rawSync: unknown,
+  version: number,
+): Partial<DocumentKnowledgeStatusRecord> | undefined {
+  if (!rawSync || typeof rawSync !== 'object' || Array.isArray(rawSync)) {
+    return undefined;
+  }
+  const sync = rawSync as Partial<DocumentKnowledgeStatusRecord>;
+  if (
+    typeof sync.version === 'number' &&
+    Number.isFinite(sync.version) &&
+    Number(sync.version) !== version
+  ) {
+    return undefined;
+  }
+  return sync;
+}
 
 @Injectable()
 export class HandoverCaptureSourceService {
@@ -442,6 +471,53 @@ export class HandoverCaptureSourceService {
         currentVersion: doc.latestApprovedVersionNumber,
       };
     }
+    const verSync = syncForVersion(verDoc.knowledgeSync, ref.version);
+    const docSync = syncForVersion(doc.knowledgeSync, ref.version);
+    const effectiveSync = verSync ?? docSync;
+    const docCurrentVersion =
+      typeof doc.currentVersionNumber === 'number' &&
+      doc.currentVersionNumber >= 1
+        ? doc.currentVersionNumber
+        : doc.latestApprovedVersionNumber;
+    const docReviewVerdict =
+      typeof doc.status === 'string' && doc.status ? doc.status : 'APPROVED';
+    // G04 P0 Handover Revocation Enforcement: Manually revoked approved docs NEVER enter Handover Q&A or leak content.
+    if (isKnowledgeSyncRevoked(verSync) || isKnowledgeSyncRevoked(docSync)) {
+      const knowledgeAvailability = projectKnowledgeAvailability({
+        entityKind: 'PROJECT_DOCUMENT',
+        reviewVerdict: docReviewVerdict,
+        currentVersion: docCurrentVersion,
+        approvedVersion: doc.latestApprovedVersionNumber,
+        approvedKnowledgeSync: {
+          ...(effectiveSync ?? {}),
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+          knowledgeStatus: 'REVOKED',
+          searchReady: false,
+          knowledgeReady: false,
+        },
+      });
+      return {
+        ...unavailable,
+        exists: true,
+        eligible: false,
+        readable: false,
+        isCurrent: doc.latestApprovedVersionNumber === ref.version,
+        currentVersion: doc.latestApprovedVersionNumber,
+        title: '',
+        excerpts: [],
+        isRevoked: true,
+        knowledgeIndexState: 'REVOKED',
+        knowledgeAvailability,
+      };
+    }
+    const knowledgeAvailability = projectKnowledgeAvailability({
+      entityKind: 'PROJECT_DOCUMENT',
+      reviewVerdict: docReviewVerdict,
+      currentVersion: docCurrentVersion,
+      approvedVersion: doc.latestApprovedVersionNumber,
+      approvedKnowledgeSync: effectiveSync ?? null,
+    });
     const title = (
       asStr(verDoc.title) ||
       asStr(doc.title) ||
@@ -468,7 +544,10 @@ export class HandoverCaptureSourceService {
       isCurrent: doc.latestApprovedVersionNumber === ref.version,
       currentVersion: doc.latestApprovedVersionNumber,
       title,
-      logicalSourceId: `project-document:${idLower}`,
+      logicalSourceId: `continuum:project_document:${idLower}`,
+      isRevoked: false,
+      knowledgeIndexState: knowledgeAvailability.indexState,
+      knowledgeAvailability,
       excerpts,
     };
   }
@@ -570,6 +649,67 @@ export class HandoverCaptureSourceService {
       };
     }
 
+    const rawNoteProv =
+      note.provenance &&
+      typeof note.provenance === 'object' &&
+      !Array.isArray(note.provenance)
+        ? (note.provenance as Record<string, unknown>)
+        : undefined;
+    const rawSnapProv =
+      sourceRecord.provenance &&
+      typeof sourceRecord.provenance === 'object' &&
+      !Array.isArray(sourceRecord.provenance)
+        ? (sourceRecord.provenance as Record<string, unknown>)
+        : undefined;
+    const noteSync =
+      syncForVersion(rawSnapProv?.knowledgeSync, ref.version) ??
+      syncForVersion(rawNoteProv?.knowledgeSync, ref.version);
+    const reviewStatus =
+      asStr(
+        (rawNoteProv?.review as { status?: unknown } | undefined)?.status,
+      ) || 'PENDING_REVIEW';
+    if (isKnowledgeSyncRevoked(noteSync)) {
+      const knowledgeAvailability = projectKnowledgeAvailability({
+        entityKind: 'WORK_NOTE',
+        reviewVerdict: reviewStatus,
+        lifecycleStatus: 'CONFIRMED',
+        currentVersion: currentVersion ?? ref.version,
+        approvedVersion:
+          reviewStatus === 'APPROVED' ? (currentVersion ?? ref.version) : null,
+        approvedKnowledgeSync: {
+          ...(noteSync ?? {}),
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+          knowledgeStatus: 'REVOKED',
+          searchReady: false,
+          knowledgeReady: false,
+        },
+      });
+      return {
+        ...unavailable,
+        exists: true,
+        eligible: false,
+        readable: false,
+        isCurrent: ref.version === currentVersion,
+        currentVersion,
+        title: '',
+        excerpts: [],
+        isRevoked: true,
+        knowledgeIndexState: 'REVOKED',
+        knowledgeAvailability,
+      };
+    }
+    const knowledgeAvailability = projectKnowledgeAvailability({
+      entityKind: 'WORK_NOTE',
+      reviewVerdict: reviewStatus,
+      lifecycleStatus: 'CONFIRMED',
+      currentVersion: currentVersion ?? ref.version,
+      approvedVersion:
+        reviewStatus === 'APPROVED' ? (currentVersion ?? ref.version) : null,
+      approvedKnowledgeSync:
+        reviewStatus === 'APPROVED' ? (noteSync ?? null) : null,
+    });
+
     const title = (asStr(sourceRecord.title) || 'Task Note').slice(0, 255);
     const excerpts: HandoverSourceExcerpt[] = [];
     for (const [key, label] of [
@@ -608,6 +748,9 @@ export class HandoverCaptureSourceService {
       isCurrent: ref.version === currentVersion,
       currentVersion,
       title,
+      isRevoked: false,
+      knowledgeIndexState: knowledgeAvailability.indexState,
+      knowledgeAvailability,
       excerpts,
     };
   }
@@ -1001,6 +1144,8 @@ export class HandoverCaptureSourceService {
           authorUserId: departingObjId,
           status: 'CONFIRMED',
           deletedAt: { $in: [null, undefined] },
+          'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+          'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
         })
         .project({ projectId: 1 })
         .toArray(),
@@ -1011,6 +1156,8 @@ export class HandoverCaptureSourceService {
           projectId: { $in: projObjIds },
           status: { $ne: 'ARCHIVED' },
           latestApprovedVersionNumber: { $gte: 1 },
+          'knowledgeSync.status': { $ne: 'REVOKED' },
+          'knowledgeSync.searchStatus': { $ne: 'REVOKED' },
         })
         .project({ projectId: 1 })
         .toArray(),
@@ -1021,6 +1168,8 @@ export class HandoverCaptureSourceService {
           projectId: { $in: projObjIds },
           memberUserId: departingObjId,
           status: 'APPROVED',
+          'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+          'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
         })
         .project({ projectId: 1 })
         .toArray(),
@@ -1092,6 +1241,46 @@ export class HandoverCaptureSourceService {
     id: string,
     version: number,
   ): EvaluatedHandoverSource {
+    const rawProv =
+      report.provenance &&
+      typeof report.provenance === 'object' &&
+      !Array.isArray(report.provenance)
+        ? (report.provenance as Record<string, unknown>)
+        : undefined;
+    const reportSync = syncForVersion(rawProv?.knowledgeSync, version);
+    // G04 P0 Handover Revocation Enforcement: Manually revoked approved Work Reports NEVER enter Handover Q&A or leak content.
+    if (isKnowledgeSyncRevoked(reportSync)) {
+      const knowledgeAvailability = projectKnowledgeAvailability({
+        entityKind: 'WORK_REPORT',
+        reviewVerdict: 'APPROVED',
+        currentVersion: version,
+        approvedVersion: version,
+        approvedKnowledgeSync: {
+          ...(reportSync ?? {}),
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+          knowledgeStatus: 'REVOKED',
+          searchReady: false,
+          knowledgeReady: false,
+        },
+      });
+      return {
+        kind: 'WORK_REPORT',
+        id: id.toLowerCase(),
+        version,
+        exists: true,
+        eligible: false,
+        readable: false,
+        isCurrent: true,
+        currentVersion: version,
+        title: '',
+        isRevoked: true,
+        knowledgeIndexState: 'REVOKED',
+        knowledgeAvailability,
+        excerpts: [],
+      };
+    }
+
     const memberUserId = report.memberUserId;
     const authorId =
       memberUserId instanceof Types.ObjectId
@@ -1112,9 +1301,20 @@ export class HandoverCaptureSourceService {
       isCurrent: true,
       currentVersion: version,
       title: '',
+      isRevoked: false,
       excerpts: [],
     };
     if (!readable) return source;
+
+    const knowledgeAvailability = projectKnowledgeAvailability({
+      entityKind: 'WORK_REPORT',
+      reviewVerdict: 'APPROVED',
+      currentVersion: version,
+      approvedVersion: version,
+      approvedKnowledgeSync: reportSync ?? null,
+    });
+    source.knowledgeIndexState = knowledgeAvailability.indexState;
+    source.knowledgeAvailability = knowledgeAvailability;
 
     const period =
       report.periodStart instanceof Date

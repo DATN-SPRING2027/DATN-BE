@@ -673,12 +673,13 @@ describe('Capture Audit Remediation Regressions', () => {
         }),
         expect.anything(),
       );
-      // BE-REL-001: BullMQ jobId must be deterministic (no Date.now() suffix!)
+      // BE-REL-001: BullMQ jobId must be deterministic (no Date.now() suffix!) and colon-free
       expect(queueAdd).toHaveBeenCalledTimes(1);
       const jobOpts = queueAdd.mock.calls[0][3];
       expect(jobOpts.jobId).toBe(
-        `knowledge:${docId}:KNOWLEDGE_SOURCE_REVOKED:v1`,
+        `knowledge-${docId}-KNOWLEDGE_SOURCE_REVOKED-v1`,
       );
+      expect(jobOpts.jobId).not.toContain(':');
     });
 
     it('ProjectDocumentStorage enables R2 only in explicit cloud mode (BE-DATA-002)', () => {

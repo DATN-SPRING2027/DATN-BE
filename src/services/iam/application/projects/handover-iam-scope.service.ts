@@ -6,6 +6,7 @@ import {
   NotFoundException,
   Optional,
   ServiceUnavailableException,
+  UnauthorizedException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
@@ -29,6 +30,23 @@ export interface HandoverProjectActorContext {
   isProjectMember: boolean;
   isProjectLeader: boolean;
   canAdministerCoordinator: boolean;
+}
+
+export interface OrgAdminOffboardingVisibleProject {
+  projectId: string;
+  key: string;
+  name: string;
+  targetRole: 'TEAM_LEADER' | 'MEMBER';
+  callerIsProjectLeader: boolean;
+}
+
+export interface OrgAdminOffboardingScope {
+  organizationId: string;
+  actorUserId: string;
+  targetUserId: string;
+  targetMembershipStatus: string;
+  visibleProjects: OrgAdminOffboardingVisibleProject[];
+  restrictedProjectIds: string[];
 }
 
 @Injectable()
@@ -340,9 +358,17 @@ export class HandoverIamScopeService {
     organizationId: string,
     projectId: string,
     userId: string,
-  ): Promise<{ isProjectMember: boolean; isProjectLeader: boolean }> {
+  ): Promise<{
+    isProjectMember: boolean;
+    isProjectLeader: boolean;
+    isActiveOrgMember?: boolean;
+  }> {
     if (!OBJECT_ID_RE.test(userId)) {
-      return { isProjectMember: false, isProjectLeader: false };
+      return {
+        isProjectMember: false,
+        isProjectLeader: false,
+        isActiveOrgMember: false,
+      };
     }
     const db = this.db();
     const orgObjId = new Types.ObjectId(organizationId.toLowerCase());
@@ -370,16 +396,17 @@ export class HandoverIamScopeService {
         }),
       ]);
 
-    const isProjectMember = Boolean(
+    const isActiveOrgMember = Boolean(
       user &&
       user.status === 'ACTIVE' &&
       orgMembership &&
-      orgMembership.status === 'ACTIVE' &&
-      projectMembership,
+      orgMembership.status === 'ACTIVE',
     );
+    const isProjectMember = Boolean(isActiveOrgMember && projectMembership);
     return {
       isProjectMember,
       isProjectLeader: isProjectMember && Boolean(leaderRole),
+      isActiveOrgMember,
     };
   }
 
@@ -474,6 +501,316 @@ export class HandoverIamScopeService {
           membershipStatus: statusByProjectId.get(projectId) ?? 'ACTIVE',
         };
       });
+  }
+
+  async resolveOrgAdminOffboardingScope(
+    actor: AuthenticatedIdentity | null | undefined,
+    organizationId: string,
+    targetUserId: string,
+    options?: {
+      organizationHeader?: string;
+      expectedOrganizationId?: string;
+    },
+  ): Promise<OrgAdminOffboardingScope> {
+    if (
+      !actor ||
+      typeof actor.id !== 'string' ||
+      actor.id.trim() === '' ||
+      typeof actor.organizationId !== 'string' ||
+      actor.organizationId.trim() === ''
+    ) {
+      throw new UnauthorizedException({
+        code: 'AUTHENTICATION_FAILED',
+        message: 'Authentication failed.',
+      });
+    }
+
+    if (!OBJECT_ID_RE.test(organizationId)) {
+      throw new BadRequestException({
+        code: 'VALIDATION_FAILED',
+        message: 'Invalid organizationId format.',
+      });
+    }
+    if (!OBJECT_ID_RE.test(targetUserId)) {
+      throw new BadRequestException({
+        code: 'VALIDATION_FAILED',
+        message: 'Invalid userId format.',
+      });
+    }
+
+    const forbidden = () =>
+      new ForbiddenException({
+        code: 'HANDOVER_OFFBOARDING_FORBIDDEN',
+        message: 'Active organization administrator access is required.',
+      });
+
+    if (
+      !OBJECT_ID_RE.test(actor.id) ||
+      !OBJECT_ID_RE.test(actor.organizationId)
+    ) {
+      throw forbidden();
+    }
+
+    const normalizedOrgId = organizationId.toLowerCase();
+    const normalizedTargetId = targetUserId.toLowerCase();
+    const actorOrgId = actor.organizationId.toLowerCase();
+    const actorId = actor.id.toLowerCase();
+
+    if (
+      options?.expectedOrganizationId !== undefined &&
+      options.expectedOrganizationId.trim() !== '' &&
+      options.expectedOrganizationId.trim().toLowerCase() !== actorOrgId
+    ) {
+      throw new ConflictException({
+        code: 'ORGANIZATION_CONTEXT_MISMATCH',
+        message: 'The active organization changed. Refresh and retry.',
+      });
+    }
+
+    if (
+      options?.organizationHeader !== undefined &&
+      options.organizationHeader.trim() !== '' &&
+      options.organizationHeader.trim().toLowerCase() !== normalizedOrgId
+    ) {
+      throw forbidden();
+    }
+
+    if (normalizedOrgId !== actorOrgId) {
+      throw forbidden();
+    }
+
+    if (Array.isArray(actor.mcpGrant?.allowedProjectIds)) {
+      throw forbidden();
+    }
+
+    const db = this.db();
+    const orgObjId = new Types.ObjectId(normalizedOrgId);
+    const actorObjId = new Types.ObjectId(actorId);
+    const targetObjId = new Types.ObjectId(normalizedTargetId);
+
+    const [
+      callerUser,
+      callerOrgMembership,
+      callerAdminRole,
+      targetOrgMembership,
+    ] = await Promise.all([
+      db
+        .collection('users')
+        .findOne({ _id: actorObjId }, { projection: { _id: 1, status: 1 } }),
+      db.collection('organization_memberships').findOne(
+        {
+          organizationId: orgObjId,
+          userId: actorObjId,
+          status: 'ACTIVE',
+        },
+        { projection: { _id: 1, status: 1 } },
+      ),
+      db.collection('role_assignments').findOne(
+        {
+          organizationId: orgObjId,
+          projectId: null,
+          userId: actorObjId,
+          roleCode: 'ADMIN',
+        },
+        { projection: { _id: 1, roleCode: 1 } },
+      ),
+      db.collection('organization_memberships').findOne(
+        {
+          organizationId: orgObjId,
+          userId: targetObjId,
+        },
+        { projection: { _id: 1, status: 1 } },
+      ),
+    ]);
+
+    // Enforce caller authorization BEFORE target lookup so unauthorized callers
+    // cannot enumerate whether a target user exists in the organization.
+    if (
+      !callerUser ||
+      callerUser.status !== 'ACTIVE' ||
+      !callerOrgMembership ||
+      !callerAdminRole
+    ) {
+      throw forbidden();
+    }
+
+    if (!targetOrgMembership) {
+      throw new NotFoundException({
+        code: 'ORGANIZATION_MEMBER_NOT_FOUND',
+        message: 'Organization member not found.',
+      });
+    }
+
+    const targetMembershipStatus =
+      typeof targetOrgMembership.status === 'string'
+        ? targetOrgMembership.status
+        : 'ACTIVE';
+
+    const targetMemberships = await db
+      .collection('project_memberships')
+      .find(
+        {
+          organizationId: orgObjId,
+          userId: targetObjId,
+          status: 'ACTIVE',
+        },
+        { projection: { projectId: 1 } },
+      )
+      .toArray();
+
+    const seenProjectHex = new Set<string>();
+    const projectObjIds: Types.ObjectId[] = [];
+    for (const row of targetMemberships) {
+      if (row.projectId instanceof Types.ObjectId) {
+        const hex = row.projectId.toHexString().toLowerCase();
+        if (!seenProjectHex.has(hex)) {
+          seenProjectHex.add(hex);
+          projectObjIds.push(row.projectId);
+        }
+      }
+    }
+
+    if (projectObjIds.length === 0) {
+      return {
+        organizationId: normalizedOrgId,
+        actorUserId: actorId,
+        targetUserId: normalizedTargetId,
+        targetMembershipStatus,
+        visibleProjects: [],
+        restrictedProjectIds: [],
+      };
+    }
+
+    const [projects, callerMemberships, targetLeaderRoles, callerLeaderRoles] =
+      await Promise.all([
+        db
+          .collection('projects')
+          .find(
+            {
+              _id: { $in: projectObjIds },
+              organizationId: orgObjId,
+              status: 'ACTIVE',
+            },
+            {
+              projection: {
+                _id: 1,
+                code: 1,
+                key: 1,
+                name: 1,
+                visibility: 1,
+              },
+            },
+          )
+          .toArray(),
+        db
+          .collection('project_memberships')
+          .find(
+            {
+              organizationId: orgObjId,
+              projectId: { $in: projectObjIds },
+              userId: actorObjId,
+              status: 'ACTIVE',
+            },
+            { projection: { projectId: 1 } },
+          )
+          .toArray(),
+        db
+          .collection('role_assignments')
+          .find(
+            {
+              organizationId: orgObjId,
+              projectId: { $in: projectObjIds },
+              userId: targetObjId,
+              roleCode: 'TEAM_LEADER',
+            },
+            { projection: { projectId: 1 } },
+          )
+          .toArray(),
+        db
+          .collection('role_assignments')
+          .find(
+            {
+              organizationId: orgObjId,
+              projectId: { $in: projectObjIds },
+              userId: actorObjId,
+              roleCode: 'TEAM_LEADER',
+            },
+            { projection: { projectId: 1 } },
+          )
+          .toArray(),
+      ]);
+
+    const toProjectIdSet = (rows: ReadonlyArray<Record<string, unknown>>) =>
+      new Set(
+        rows
+          .map((row) =>
+            row.projectId instanceof Types.ObjectId
+              ? row.projectId.toHexString().toLowerCase()
+              : '',
+          )
+          .filter(Boolean),
+      );
+
+    const callerMemberProjectIds = toProjectIdSet(callerMemberships);
+    const targetLeaderProjectIds = toProjectIdSet(targetLeaderRoles);
+    const callerLeaderProjectIds = toProjectIdSet(callerLeaderRoles);
+
+    const visibleProjects: OrgAdminOffboardingVisibleProject[] = [];
+    const restrictedProjectIds: string[] = [];
+
+    for (const project of projects) {
+      if (!(project._id instanceof Types.ObjectId)) {
+        continue;
+      }
+      const projectId = project._id.toHexString().toLowerCase();
+      const isPublic = project.visibility === 'PUBLIC';
+      const callerIsProjectMember = callerMemberProjectIds.has(projectId);
+
+      if (callerIsProjectMember || isPublic) {
+        const rawCode =
+          typeof project.code === 'string' && project.code.trim()
+            ? project.code.trim()
+            : '';
+        const rawKey =
+          typeof project.key === 'string' && project.key.trim()
+            ? project.key.trim()
+            : '';
+        const rawName =
+          typeof project.name === 'string' && project.name.trim()
+            ? project.name.trim()
+            : '';
+
+        visibleProjects.push({
+          projectId,
+          key: rawCode || rawKey || 'PRJ',
+          name: rawName || 'Project',
+          targetRole: targetLeaderProjectIds.has(projectId)
+            ? 'TEAM_LEADER'
+            : 'MEMBER',
+          callerIsProjectLeader:
+            callerIsProjectMember && callerLeaderProjectIds.has(projectId),
+        });
+      } else {
+        restrictedProjectIds.push(projectId);
+      }
+    }
+
+    visibleProjects.sort(
+      (a, b) =>
+        a.key.localeCompare(b.key) ||
+        a.name.localeCompare(b.name) ||
+        a.projectId.localeCompare(b.projectId),
+    );
+    restrictedProjectIds.sort();
+
+    return {
+      organizationId: normalizedOrgId,
+      actorUserId: actorId,
+      targetUserId: normalizedTargetId,
+      targetMembershipStatus,
+      visibleProjects,
+      restrictedProjectIds,
+    };
   }
 
   async resolveUserDisplayNames(

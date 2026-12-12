@@ -539,10 +539,32 @@ export class WorkNoteEditorService extends WorkNoteAgentDraftsService {
         version++;
       }
     }
+    const priorRawProv =
+      source.raw?.provenance &&
+      typeof source.raw.provenance === 'object' &&
+      !Array.isArray(source.raw.provenance)
+        ? (source.raw.provenance as Record<string, unknown>)
+        : undefined;
+    const priorSagIds = new Set<string>();
+    if (Array.isArray(priorRawProv?.previousSagDocumentIds)) {
+      for (const entry of priorRawProv.previousSagDocumentIds) {
+        if (typeof entry === 'string' && entry.trim()) {
+          priorSagIds.add(entry.trim());
+        }
+      }
+    }
+    const priorSyncSagId = (
+      priorRawProv?.knowledgeSync as { sagDocumentId?: unknown } | undefined
+    )?.sagDocumentId;
+    if (typeof priorSyncSagId === 'string' && priorSyncSagId.trim()) {
+      priorSagIds.add(priorSyncSagId.trim());
+    }
+    const previousSagDocumentIds = [...priorSagIds].slice(-20);
     const provenance = {
       kind,
       actorUserId: actor.userId,
       at: now.toISOString(),
+      ...(previousSagDocumentIds.length > 0 ? { previousSagDocumentIds } : {}),
       ...(d.state.hasAppliedRewrite ? { agent: d.state.provenance } : {}),
     };
     const scope = {

@@ -1,4 +1,26 @@
 import type { WorkReportFrequency } from './work-notes.domain';
+import type { KnowledgeAvailabilityDto } from './knowledge-availability.projector';
+
+export type {
+  KnowledgeAvailabilityDto,
+  KnowledgeIndexState,
+  SanitizedKnowledgeErrorCode,
+} from './knowledge-availability.projector';
+
+export interface ContinuumKnowledgeSourceRef {
+  kind: 'PROJECT_DOCUMENT' | 'WORK_NOTE' | 'WORK_REPORT';
+  id: string;
+  version?: number;
+  title?: string;
+  taskId?: string;
+  status?: string;
+  isRevoked?: boolean;
+}
+
+export type ContinuumSourceResolutionResult =
+  | { outcome: 'AUTHORIZED'; source: ContinuumKnowledgeSourceRef }
+  | { outcome: 'DENIED' }
+  | { outcome: 'NOT_CONTINUUM_SOURCE' };
 
 export type DocumentType =
   | 'MVP'
@@ -303,6 +325,7 @@ export interface TaskNoteRecord extends TaskNoteInput {
   file?: ProjectDocumentFileRecord;
   storageReference?: DocumentStorageReferenceRecord;
   knowledgeSync?: DocumentKnowledgeStatusRecord;
+  knowledgeAvailability?: KnowledgeAvailabilityDto;
   createdAt: string;
   updatedAt: string;
   permissions: WorkNotesPermissions;
@@ -362,6 +385,9 @@ export interface DocumentKnowledgeStatusRecord {
   > | null;
   error?: Record<string, unknown> | null;
   syncedAt?: string;
+  approvedVersion?: number | null;
+  activeApprovedKnowledgeSync?: DocumentKnowledgeStatusRecord;
+  knowledgeAvailability?: KnowledgeAvailabilityDto;
 }
 
 export interface DocumentKnowledgeChunkRecord {
@@ -393,6 +419,7 @@ export interface ProjectDocumentSummaryRecord {
   description?: string;
   type: DocumentType;
   version: number;
+  approvedVersion?: number | null;
   status: DocumentStatus;
   createdBy: string;
   createdAt: string;
@@ -404,6 +431,8 @@ export interface ProjectDocumentSummaryRecord {
   file?: ProjectDocumentFileRecord;
   storageReference?: DocumentStorageReferenceRecord;
   knowledgeSync?: DocumentKnowledgeStatusRecord;
+  activeApprovedKnowledgeSync?: DocumentKnowledgeStatusRecord;
+  knowledgeAvailability?: KnowledgeAvailabilityDto;
   permissions: WorkNotesPermissions;
 }
 
@@ -501,6 +530,7 @@ export interface WorkReportRecord extends WorkReportStructuredInput {
   file?: ProjectDocumentFileRecord;
   storageReference?: DocumentStorageReferenceRecord;
   knowledgeSync?: DocumentKnowledgeStatusRecord;
+  knowledgeAvailability?: KnowledgeAvailabilityDto;
   aiVerification?: import('./work-report-ai/work-report-ai.types').WorkReportVerificationSummary;
   documentIds?: string[];
   createdAt: string;
@@ -563,6 +593,8 @@ export interface WorkReportsListFilters {
   memberId?: string;
   period?: WorkReportPeriodFilter;
   search?: string;
+  documentId?: string;
+  taskId?: string;
 }
 
 export interface WorkReportSummaryCounts {

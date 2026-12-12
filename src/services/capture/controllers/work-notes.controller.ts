@@ -1074,6 +1074,8 @@ export class WorkNotesController {
       'memberId',
       'period',
       'search',
+      'documentId',
+      'taskId',
     ]);
     const scope = validateReportScope(rawQuery.scope);
     const filters = validateWorkReportsListFilters(rawQuery);

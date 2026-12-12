@@ -392,4 +392,196 @@ describe('Handover Task Note immutable pinning (R2-BE03)', () => {
       excerpts: [expect.objectContaining({ content: 'Approved v2 content' })],
     });
   });
+
+  it('G04: blocks manually revoked approved Project Documents, Work Reports, and Task Notes from Handover Q&A and uses canonical logicalSourceId', async () => {
+    const viewer = {
+      organizationId: new Types.ObjectId().toHexString(),
+      projectId: new Types.ObjectId().toHexString(),
+      userId: new Types.ObjectId().toHexString(),
+      isProjectMember: true,
+      isProjectLeader: true,
+    };
+    const activeDocId = new Types.ObjectId();
+    const revokedDocId = new Types.ObjectId();
+    const revokedReportId = new Types.ObjectId();
+    const revokedNoteId = new Types.ObjectId();
+
+    const activeDoc = {
+      _id: activeDocId,
+      status: 'APPROVED',
+      title: 'Active Runbook',
+      currentVersionNumber: 1,
+      latestApprovedVersionNumber: 1,
+      knowledgeSync: {
+        version: 1,
+        status: 'SEARCH_READY',
+        searchStatus: 'SEARCH_READY',
+        searchReady: true,
+        progress: 100,
+      },
+    };
+    const activeDocVer = {
+      documentId: activeDocId,
+      versionNumber: 1,
+      status: 'APPROVED',
+      title: 'Active Runbook',
+      content: 'Safe operational steps.',
+      knowledgeSync: activeDoc.knowledgeSync,
+    };
+    const revokedDoc = {
+      _id: revokedDocId,
+      status: 'APPROVED',
+      title: 'Secret Revoked Runbook',
+      currentVersionNumber: 1,
+      latestApprovedVersionNumber: 1,
+      knowledgeSync: {
+        version: 1,
+        status: 'REVOKED',
+        searchStatus: 'REVOKED',
+        searchReady: false,
+      },
+    };
+    const revokedDocVer = {
+      documentId: revokedDocId,
+      versionNumber: 1,
+      status: 'APPROVED',
+      title: 'Secret Revoked Runbook',
+      content: 'CONFIDENTIAL_SHOULD_NEVER_LEAK',
+      knowledgeSync: revokedDoc.knowledgeSync,
+    };
+    const revokedReport = {
+      _id: revokedReportId,
+      memberUserId: new Types.ObjectId(viewer.userId),
+      reportScope: 'MEMBER',
+      status: 'APPROVED',
+      title: 'Secret Revoked Report',
+      contentSchemaVersion: 2,
+      currentVersionNumber: 1,
+      contentMarkdown: 'REVOKED_REPORT_BODY',
+      reviewHistory: [{ action: 'APPROVED' }],
+      provenance: {
+        knowledgeSync: {
+          version: 1,
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+          searchReady: false,
+        },
+      },
+    };
+    const revokedNote = {
+      _id: revokedNoteId,
+      status: 'CONFIRMED',
+      title: 'Secret Revoked Note',
+      whatDone: 'REVOKED_NOTE_BODY',
+      currentVersionNumber: 1,
+      provenance: {
+        review: { status: 'APPROVED' },
+        knowledgeSync: {
+          version: 1,
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+          searchReady: false,
+        },
+      },
+    };
+    const revokedNoteSnaps = [
+      { ...revokedNote, workNoteId: revokedNoteId, versionNumber: 1 },
+    ];
+
+    const db = {
+      collection: (name: string) => ({
+        findOne: (filter: Record<string, unknown>) => {
+          if (name === 'project_documents') {
+            return Promise.resolve(
+              String(filter._id) === activeDocId.toHexString()
+                ? activeDoc
+                : revokedDoc,
+            );
+          }
+          if (name === 'project_document_versions') {
+            return Promise.resolve(
+              String(filter.documentId) === activeDocId.toHexString()
+                ? activeDocVer
+                : revokedDocVer,
+            );
+          }
+          if (name === 'work_reports') return Promise.resolve(revokedReport);
+          if (name === 'work_notes') return Promise.resolve(revokedNote);
+          return Promise.resolve(null);
+        },
+        find: () => ({
+          toArray: () =>
+            Promise.resolve(
+              name === 'work_note_versions' ? revokedNoteSnaps : [],
+            ),
+        }),
+      }),
+    };
+    const svc = new HandoverCaptureSourceService({ db } as never);
+
+    const activeEvaluated = await svc.evaluateSource(viewer, {
+      kind: 'PROJECT_DOCUMENT',
+      id: activeDocId.toHexString(),
+      version: 1,
+    });
+    expect(activeEvaluated.eligible).toBe(true);
+    expect(activeEvaluated.readable).toBe(true);
+    expect(activeEvaluated.isRevoked).toBe(false);
+    expect(activeEvaluated.knowledgeIndexState).toBe('INDEXED');
+    expect(activeEvaluated.logicalSourceId).toBe(
+      `continuum:project_document:${activeDocId.toHexString()}`,
+    );
+
+    const revokedDocEval = await svc.evaluateSource(viewer, {
+      kind: 'PROJECT_DOCUMENT',
+      id: revokedDocId.toHexString(),
+      version: 1,
+    });
+    expect(revokedDocEval).toMatchObject({
+      exists: true,
+      eligible: false,
+      readable: false,
+      isRevoked: true,
+      knowledgeIndexState: 'REVOKED',
+      title: '',
+      excerpts: [],
+    });
+    expect(JSON.stringify(revokedDocEval)).not.toContain(
+      'CONFIDENTIAL_SHOULD_NEVER_LEAK',
+    );
+
+    const revokedReportEval = await svc.evaluateSource(viewer, {
+      kind: 'WORK_REPORT',
+      id: revokedReportId.toHexString(),
+      version: 1,
+    });
+    expect(revokedReportEval).toMatchObject({
+      exists: true,
+      eligible: false,
+      readable: false,
+      isRevoked: true,
+      knowledgeIndexState: 'REVOKED',
+      title: '',
+      excerpts: [],
+    });
+    expect(JSON.stringify(revokedReportEval)).not.toContain(
+      'REVOKED_REPORT_BODY',
+    );
+
+    const revokedNoteEval = await svc.evaluateSource(viewer, {
+      kind: 'TASK_NOTE',
+      id: revokedNoteId.toHexString(),
+      version: 1,
+    });
+    expect(revokedNoteEval).toMatchObject({
+      exists: true,
+      eligible: false,
+      readable: false,
+      isRevoked: true,
+      knowledgeIndexState: 'REVOKED',
+      title: '',
+      excerpts: [],
+    });
+    expect(JSON.stringify(revokedNoteEval)).not.toContain('REVOKED_NOTE_BODY');
+  });
 });

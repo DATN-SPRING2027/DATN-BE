@@ -364,14 +364,22 @@ function matchesFilter(
         if (Boolean(ops.$exists) !== exists) return false;
         continue;
       }
-      if ('$lte' in ops && ops.$lte instanceof Date) {
-        if (
-          !(actual instanceof Date) ||
-          actual.getTime() > ops.$lte.getTime()
-        ) {
-          return false;
+      if ('$lte' in ops) {
+        if (ops.$lte instanceof Date) {
+          if (
+            !(actual instanceof Date) ||
+            actual.getTime() > ops.$lte.getTime()
+          ) {
+            return false;
+          }
+          continue;
         }
-        continue;
+        if (typeof ops.$lte === 'number') {
+          if (typeof actual !== 'number' || actual > ops.$lte) {
+            return false;
+          }
+          continue;
+        }
       }
       if ('$lt' in ops) {
         if (ops.$lt instanceof Date) {
@@ -2048,5 +2056,607 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('G04: prevents stale KNOWLEDGE_SOURCE_APPROVED worker events from un-revoking a REVOKED document and persists REVOKED on KNOWLEDGE_SOURCE_REVOKED', async () => {
+    const docUpdateOne = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+    const verUpdateOne = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+    const liveDoc = {
+      _id: documentId,
+      organizationId,
+      projectId,
+      title: 'Revoked Runbook',
+      status: 'APPROVED',
+      currentVersionNumber: 1,
+      latestApprovedVersionNumber: 1,
+      createdByUserId: reviewerUserId,
+      knowledgeSync: {
+        documentId: documentId.toHexString(),
+        version: 1,
+        sagDocumentId: 'sag-doc-1',
+        status: 'REVOKED',
+        searchStatus: 'REVOKED',
+        searchReady: false,
+      },
+    };
+    const liveVer = {
+      _id: new Types.ObjectId(),
+      documentId,
+      versionNumber: 1,
+      title: 'Revoked Runbook',
+      content: '# Revoked content',
+      status: 'APPROVED',
+      knowledgeSync: liveDoc.knowledgeSync,
+    };
+
+    const harness = createHarness({
+      liveDocument: liveDoc,
+      liveVersions: [liveVer],
+      events: [
+        {
+          _id: new Types.ObjectId('700000000000000000000081'),
+          eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+          aggregateType: 'PROJECT_DOCUMENT',
+          aggregateId: documentId.toHexString(),
+          payload: {
+            organizationId: organizationId.toHexString(),
+            projectId: projectId.toHexString(),
+            version: 1,
+          },
+          status: 'PENDING',
+          occurredAt: new Date('2026-12-08T09:00:00.000Z'),
+        },
+      ],
+    });
+
+    const outcome = await harness.consumer.runOnce(documentId.toHexString());
+    expect(outcome).toBe('SKIPPED');
+    expect(harness.uploads).toHaveLength(0);
+    expect(harness.events[0]?.status).toBe('PUBLISHED');
+    expect(
+      (
+        harness.events[0]?.payload.delivery as
+          { skippedReason?: string } | undefined
+      )?.skippedReason,
+    ).toBe('DOCUMENT_REVOKED_OR_ARCHIVED');
+
+    // Now verify KNOWLEDGE_SOURCE_REVOKED writes REVOKED back to Mongo knowledgeSync!
+    const revokeHarnessEvents: MockOutboxEvent[] = [
+      {
+        _id: new Types.ObjectId('700000000000000000000082'),
+        eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+        aggregateType: 'PROJECT_DOCUMENT',
+        aggregateId: documentId.toHexString(),
+        payload: {
+          organizationId: organizationId.toHexString(),
+          projectId: projectId.toHexString(),
+          version: 1,
+          reason: 'ARCHIVED',
+        },
+        status: 'PENDING',
+        occurredAt: new Date('2026-12-08T09:05:00.000Z'),
+      },
+    ];
+    const revokeHarness = createHarness({
+      liveDocument: {
+        ...liveDoc,
+        status: 'ARCHIVED',
+        knowledgeSync: undefined,
+      },
+      liveVersions: [{ ...liveVer, knowledgeSync: undefined }],
+      events: revokeHarnessEvents,
+    });
+    const mockConn = (
+      revokeHarness.consumer as unknown as {
+        connection: { collection: jest.Mock };
+      }
+    ).connection;
+    const origCol = mockConn.collection.getMockImplementation();
+    mockConn.collection.mockImplementation((name: string) => {
+      const col = origCol?.(name) as Record<string, unknown>;
+      if (name === 'project_documents') {
+        return { ...col, updateOne: docUpdateOne };
+      }
+      if (name === 'project_document_versions') {
+        return { ...col, updateOne: verUpdateOne };
+      }
+      return col;
+    });
+
+    const revokeOutcome = await revokeHarness.consumer.runOnce(
+      documentId.toHexString(),
+    );
+    expect(revokeOutcome).toBe('PUBLISHED');
+    expect(revokeHarness.revokes).toHaveLength(1);
+    const verRevokeSet = (
+      verUpdateOne.mock.calls[0] as [
+        unknown,
+        { $set?: { knowledgeSync?: Record<string, unknown> } },
+      ]
+    )[1].$set;
+    expect(verRevokeSet?.knowledgeSync).toMatchObject({
+      status: 'REVOKED',
+      searchStatus: 'REVOKED',
+      searchReady: false,
+    });
+    const docRevokeSet = (
+      docUpdateOne.mock.calls[0] as [
+        unknown,
+        { $set?: { knowledgeSync?: Record<string, unknown> } },
+      ]
+    )[1].$set;
+    expect(docRevokeSet?.knowledgeSync).toMatchObject({
+      status: 'REVOKED',
+      searchStatus: 'REVOKED',
+      searchReady: false,
+    });
+  });
+
+  it('G04: exposes getPendingRetrySchedule after transient RETRY so BullMQ schedules delayed follow-up accurately', async () => {
+    const harness = createHarness({
+      liveDocument: {
+        _id: documentId,
+        organizationId,
+        projectId,
+        title: 'Retry Target',
+        status: 'APPROVED',
+        currentVersionNumber: 1,
+        latestApprovedVersionNumber: 1,
+        createdByUserId: reviewerUserId,
+      },
+      liveVersions: [
+        {
+          _id: new Types.ObjectId(),
+          documentId,
+          versionNumber: 1,
+          title: 'Retry Target',
+          content: '# Body',
+          status: 'APPROVED',
+        },
+      ],
+      events: [
+        {
+          _id: new Types.ObjectId('700000000000000000000083'),
+          eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+          aggregateType: 'PROJECT_DOCUMENT',
+          aggregateId: documentId.toHexString(),
+          payload: {
+            organizationId: organizationId.toHexString(),
+            projectId: projectId.toHexString(),
+            version: 1,
+          },
+          status: 'PENDING',
+          occurredAt: new Date('2026-12-08T09:00:00.000Z'),
+        },
+      ],
+      uploadImpl: () =>
+        Promise.reject(new Error('SAG_UPLOAD_FAILED_503: down')),
+    });
+
+    const outcome = await harness.consumer.runOnce(documentId.toHexString());
+    expect(outcome).toBe('RETRY');
+    const schedule = await harness.consumer.getPendingRetrySchedule(
+      documentId.toHexString(),
+    );
+    expect(schedule).not.toBeNull();
+    expect(schedule?.outboxId).toBe('700000000000000000000083');
+    expect(schedule?.attemptCount).toBe(1);
+    expect(schedule?.eventName).toBe('KNOWLEDGE_SOURCE_APPROVED');
+    expect(schedule?.version).toBe(1);
+    expect(schedule?.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('BE-3: keeps parent v2 Project Document approval intact when an in-flight v1 revoke completes after concurrent v2 approval', async () => {
+    const liveParent: Record<string, unknown> = {
+      _id: documentId,
+      organizationId,
+      projectId,
+      title: 'Architecture Spec',
+      status: 'APPROVED',
+      currentVersionNumber: 1,
+      latestApprovedVersionNumber: 1,
+      createdByUserId: reviewerUserId,
+      knowledgeSync: {
+        documentId: documentId.toHexString(),
+        version: 1,
+        sagDocumentId: 'sag-doc-v1',
+        status: 'SEARCH_READY',
+        searchStatus: 'SEARCH_READY',
+        searchReady: true,
+      },
+    };
+    const v1Record: Record<string, unknown> = {
+      _id: new Types.ObjectId(),
+      documentId,
+      versionNumber: 1,
+      title: 'Architecture Spec v1',
+      status: 'APPROVED',
+      knowledgeSync: {
+        documentId: documentId.toHexString(),
+        version: 1,
+        sagDocumentId: 'sag-doc-v1',
+        status: 'SEARCH_READY',
+        searchStatus: 'SEARCH_READY',
+        searchReady: true,
+      },
+    };
+
+    const docUpdateOne = jest.fn(
+      (
+        filter: Record<string, unknown>,
+        update: Record<string, Record<string, unknown>>,
+      ) => {
+        if (!matchesFilter(liveParent as unknown as MockOutboxEvent, filter)) {
+          return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+        }
+        applyUpdate(liveParent as unknown as MockOutboxEvent, update);
+        return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+      },
+    );
+    const verUpdateOne = jest.fn(
+      (
+        filter: Record<string, unknown>,
+        update: Record<string, Record<string, unknown>>,
+      ) => {
+        if (!matchesFilter(v1Record as unknown as MockOutboxEvent, filter)) {
+          return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+        }
+        applyUpdate(v1Record as unknown as MockOutboxEvent, update);
+        return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+      },
+    );
+
+    const harness = createHarness({
+      liveDocument: liveParent,
+      liveVersions: [v1Record],
+      events: [
+        {
+          _id: new Types.ObjectId('700000000000000000000091'),
+          eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+          aggregateType: 'PROJECT_DOCUMENT',
+          aggregateId: documentId.toHexString(),
+          payload: {
+            organizationId: organizationId.toHexString(),
+            projectId: projectId.toHexString(),
+            version: 1,
+            reason: 'MANUAL_REVOKE_V1',
+          },
+          status: 'PENDING',
+          occurredAt: new Date('2026-12-08T09:00:00.000Z'),
+        },
+      ],
+      revokeImpl: () => {
+        // Simulate concurrent approval of v2 committing while v1 SAG revoke is in flight!
+        liveParent.status = 'APPROVED';
+        liveParent.currentVersionNumber = 2;
+        liveParent.latestApprovedVersionNumber = 2;
+        liveParent.knowledgeSync = {
+          documentId: documentId.toHexString(),
+          version: 2,
+          sagDocumentId: 'sag-doc-v2',
+          status: 'SEARCH_READY',
+          searchStatus: 'SEARCH_READY',
+          searchReady: true,
+        };
+        return Promise.resolve({
+          status: 'REVOKED',
+          documentId: 'sag-doc-v1',
+        });
+      },
+    });
+
+    const mockConn = (
+      harness.consumer as unknown as {
+        connection: { collection: jest.Mock };
+      }
+    ).connection;
+    const origCol = mockConn.collection.getMockImplementation();
+    mockConn.collection.mockImplementation((name: string) => {
+      const col = origCol?.(name) as Record<string, unknown>;
+      if (name === 'project_documents') {
+        return { ...col, updateOne: docUpdateOne };
+      }
+      if (name === 'project_document_versions') {
+        return { ...col, updateOne: verUpdateOne };
+      }
+      return col;
+    });
+
+    const outcome = await harness.consumer.runOnce(documentId.toHexString());
+    expect(outcome).toBe('PUBLISHED');
+    // v1 version record records REVOKED...
+    expect(v1Record.knowledgeSync).toMatchObject({
+      version: 1,
+      status: 'REVOKED',
+      searchReady: false,
+    });
+    // ...while parent v2 approval stays untouched!
+    expect(liveParent.knowledgeSync).toMatchObject({
+      version: 2,
+      sagDocumentId: 'sag-doc-v2',
+      status: 'SEARCH_READY',
+      searchReady: true,
+    });
+  });
+
+  it('BE-3: uses dot-path provenance.knowledgeSync and atomic version guard so an in-flight Task Note v1 revoke never reverts concurrent v2 approval', async () => {
+    const noteObjId = new Types.ObjectId('6bd7758334bd88b3f2cc9091');
+    const liveNote: Record<string, unknown> = {
+      _id: noteObjId,
+      organizationId,
+      projectId,
+      taskId: new Types.ObjectId(),
+      authorUserId: reviewerUserId,
+      type: 'TASK_NOTE',
+      status: 'CONFIRMED',
+      title: 'Concurrency Note',
+      currentVersionNumber: 1,
+      provenance: {
+        review: { status: 'PENDING_REVIEW', version: 1 },
+        knowledgeSync: {
+          documentId: noteObjId.toHexString(),
+          version: 1,
+          sagDocumentId: 'sag-note-v1',
+          status: 'SEARCH_READY',
+        },
+      },
+    };
+    const v1NoteVersion: Record<string, unknown> = {
+      _id: new Types.ObjectId(),
+      workNoteId: noteObjId,
+      versionNumber: 1,
+      provenance: {
+        knowledgeSync: { version: 1, status: 'SEARCH_READY' },
+      },
+    };
+
+    const noteUpdateOne = jest.fn(
+      (
+        filter: Record<string, unknown>,
+        update: Record<string, Record<string, unknown>>,
+      ) => {
+        if (!matchesFilter(liveNote as unknown as MockOutboxEvent, filter)) {
+          return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+        }
+        applyUpdate(liveNote as unknown as MockOutboxEvent, update);
+        return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+      },
+    );
+    const noteVersionUpdateOne = jest.fn(
+      (
+        filter: Record<string, unknown>,
+        update: Record<string, Record<string, unknown>>,
+      ) => {
+        if (
+          !matchesFilter(v1NoteVersion as unknown as MockOutboxEvent, filter)
+        ) {
+          return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+        }
+        applyUpdate(v1NoteVersion as unknown as MockOutboxEvent, update);
+        return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+      },
+    );
+
+    const harness = createHarness({
+      liveDocument: null,
+      liveVersions: [],
+      events: [
+        {
+          _id: new Types.ObjectId('700000000000000000000092'),
+          eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+          aggregateType: 'WORK_NOTE',
+          aggregateId: noteObjId.toHexString(),
+          payload: {
+            organizationId: organizationId.toHexString(),
+            projectId: projectId.toHexString(),
+            version: 1,
+            reason: 'MANUAL_REVOKE_V1',
+          },
+          status: 'PENDING',
+          occurredAt: new Date('2026-12-08T09:05:00.000Z'),
+        },
+      ],
+      revokeImpl: () => {
+        // Concurrent v2 approval commits while v1 SAG revoke is in flight!
+        liveNote.currentVersionNumber = 2;
+        liveNote.provenance = {
+          review: {
+            status: 'APPROVED',
+            reviewedBy: reviewerUserId.toHexString(),
+          },
+          knowledgeSync: {
+            documentId: noteObjId.toHexString(),
+            version: 2,
+            sagDocumentId: 'sag-note-v2',
+            status: 'QUEUED_OUTBOX',
+            searchStatus: 'PENDING',
+          },
+        };
+        return Promise.resolve({
+          status: 'REVOKED',
+          documentId: 'sag-note-v1',
+        });
+      },
+    });
+
+    const mockConn = (
+      harness.consumer as unknown as {
+        connection: { collection: jest.Mock };
+      }
+    ).connection;
+    const origCol = mockConn.collection.getMockImplementation();
+    mockConn.collection.mockImplementation((name: string) => {
+      if (name === 'work_notes') {
+        return {
+          findOne: jest.fn(() => Promise.resolve(structuredClone(liveNote))),
+          updateOne: noteUpdateOne,
+        };
+      }
+      if (name === 'work_note_versions') {
+        return { updateOne: noteVersionUpdateOne };
+      }
+      return origCol?.(name) as Record<string, unknown> | undefined;
+    });
+
+    const outcome = await harness.consumer.runOnce(noteObjId.toHexString());
+    expect(outcome).toBe('PUBLISHED');
+    // Must use dot-path update, never replacing entire provenance object
+    expect(noteUpdateOne).toHaveBeenCalledTimes(1);
+    const updatePayload = (
+      noteUpdateOne.mock.calls[0] as [
+        Record<string, unknown>,
+        { $set: Record<string, unknown> },
+      ]
+    )[1].$set;
+    expect(updatePayload).toHaveProperty(['provenance.knowledgeSync']);
+    expect(updatePayload).not.toHaveProperty('provenance');
+    // v1 version doc records REVOKED...
+    expect(
+      (v1NoteVersion.provenance as { knowledgeSync?: Record<string, unknown> })
+        .knowledgeSync,
+    ).toMatchObject({ version: 1, status: 'REVOKED', searchReady: false });
+    // ...while liveNote preserves BOTH v2 review APPROVED AND v2 knowledgeSync!
+    expect(
+      (liveNote.provenance as { review?: { status?: string } }).review?.status,
+    ).toBe('APPROVED');
+    expect(
+      (liveNote.provenance as { knowledgeSync?: Record<string, unknown> })
+        .knowledgeSync,
+    ).toMatchObject({
+      version: 2,
+      sagDocumentId: 'sag-note-v2',
+      status: 'QUEUED_OUTBOX',
+    });
+  });
+
+  it('BE-3: atomic version guard protects Work Report v2 approval when an in-flight v1 revoke completes concurrently', async () => {
+    const reportObjId = new Types.ObjectId('6bd7758334bd88b3f2cc9092');
+    const liveReport: Record<string, unknown> = {
+      _id: reportObjId,
+      organizationId,
+      projectId,
+      memberUserId: reviewerUserId,
+      status: 'SUBMITTED',
+      title: 'Weekly Report',
+      currentVersionNumber: 1,
+      provenance: {
+        knowledgeSync: {
+          documentId: reportObjId.toHexString(),
+          version: 1,
+          sagDocumentId: 'sag-report-v1',
+          status: 'SEARCH_READY',
+        },
+      },
+    };
+    const v1ReportVersion: Record<string, unknown> = {
+      _id: new Types.ObjectId(),
+      reportId: reportObjId,
+      versionNumber: 1,
+      provenance: {
+        knowledgeSync: { version: 1, status: 'SEARCH_READY' },
+      },
+    };
+
+    const reportUpdateOne = jest.fn(
+      (
+        filter: Record<string, unknown>,
+        update: Record<string, Record<string, unknown>>,
+      ) => {
+        if (!matchesFilter(liveReport as unknown as MockOutboxEvent, filter)) {
+          return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+        }
+        applyUpdate(liveReport as unknown as MockOutboxEvent, update);
+        return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+      },
+    );
+    const reportVersionUpdateOne = jest.fn(
+      (
+        filter: Record<string, unknown>,
+        update: Record<string, Record<string, unknown>>,
+      ) => {
+        if (
+          !matchesFilter(v1ReportVersion as unknown as MockOutboxEvent, filter)
+        ) {
+          return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
+        }
+        applyUpdate(v1ReportVersion as unknown as MockOutboxEvent, update);
+        return Promise.resolve({ matchedCount: 1, modifiedCount: 1 });
+      },
+    );
+
+    const harness = createHarness({
+      liveDocument: null,
+      liveVersions: [],
+      events: [
+        {
+          _id: new Types.ObjectId('700000000000000000000093'),
+          eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+          aggregateType: 'WORK_REPORT',
+          aggregateId: reportObjId.toHexString(),
+          payload: {
+            organizationId: organizationId.toHexString(),
+            projectId: projectId.toHexString(),
+            version: 1,
+            reason: 'MANUAL_REVOKE_V1',
+          },
+          status: 'PENDING',
+          occurredAt: new Date('2026-12-08T09:10:00.000Z'),
+        },
+      ],
+      revokeImpl: () => {
+        liveReport.status = 'APPROVED';
+        liveReport.currentVersionNumber = 2;
+        liveReport.provenance = {
+          knowledgeSync: {
+            documentId: reportObjId.toHexString(),
+            version: 2,
+            sagDocumentId: 'sag-report-v2',
+            status: 'SEARCH_READY',
+          },
+        };
+        return Promise.resolve({
+          status: 'REVOKED',
+          documentId: 'sag-report-v1',
+        });
+      },
+    });
+
+    const mockConn = (
+      harness.consumer as unknown as {
+        connection: { collection: jest.Mock };
+      }
+    ).connection;
+    const origCol = mockConn.collection.getMockImplementation();
+    mockConn.collection.mockImplementation((name: string) => {
+      if (name === 'work_reports') {
+        return {
+          findOne: jest.fn(() => Promise.resolve(structuredClone(liveReport))),
+          updateOne: reportUpdateOne,
+        };
+      }
+      if (name === 'work_report_versions') {
+        return { updateOne: reportVersionUpdateOne };
+      }
+      return origCol?.(name) as Record<string, unknown> | undefined;
+    });
+
+    const outcome = await harness.consumer.runOnce(reportObjId.toHexString());
+    expect(outcome).toBe('PUBLISHED');
+    expect(
+      (
+        v1ReportVersion.provenance as {
+          knowledgeSync?: Record<string, unknown>;
+        }
+      ).knowledgeSync,
+    ).toMatchObject({ version: 1, status: 'REVOKED', searchReady: false });
+    expect(liveReport.status).toBe('APPROVED');
+    expect(
+      (liveReport.provenance as { knowledgeSync?: Record<string, unknown> })
+        .knowledgeSync,
+    ).toMatchObject({
+      version: 2,
+      sagDocumentId: 'sag-report-v2',
+      status: 'SEARCH_READY',
+    });
   });
 });

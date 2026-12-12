@@ -26,6 +26,7 @@ import { McpApiKeysController } from '../src/services/iam/controllers/mcp-api-ke
 import type { IamModule as IamModuleType } from '../src/services/iam/iam.module';
 import { NOTIFICATION_REALTIME_PUBLISHER } from '../src/services/notification/notification-realtime.bus';
 import { NotificationService } from '../src/services/notification/notification.service';
+import { WorkNotesService } from '../src/services/capture/application/work-notes.service';
 
 const USER_ID = '651a2b3c4d5e6f7a8b9c0d1e';
 const ORG_ID = '651a2b3c4d5e6f7a8b9c0d1f';
@@ -307,6 +308,23 @@ describe('Continuum System-Wide MCP & API Key Lifecycle (E2E)', () => {
       .overrideProvider(NOTIFICATION_REALTIME_PUBLISHER)
       .useValue({
         publish: jest.fn().mockResolvedValue(undefined),
+      })
+      .overrideProvider(WorkNotesService)
+      .useValue({
+        resolveContinuumSourcesBySagDocumentIds: jest.fn(
+          (params: { sagDocumentIds: readonly string[] }) =>
+            Promise.resolve(
+              new Map(
+                params.sagDocumentIds.map((id) => [
+                  id,
+                  { outcome: 'NOT_CONTINUUM_SOURCE' as const },
+                ]),
+              ),
+            ),
+        ),
+        resolveContinuumSourceBySagDocumentId: jest
+          .fn()
+          .mockResolvedValue({ outcome: 'NOT_CONTINUUM_SOURCE' as const }),
       });
 
     const moduleRef = await moduleBuilder.compile();

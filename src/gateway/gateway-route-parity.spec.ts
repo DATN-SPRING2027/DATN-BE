@@ -9,7 +9,9 @@ import {
 import { AppModule } from '../app.module';
 import { HandoverModule } from '../services/handover/handover.module';
 import { GatewayModule } from './gateway.module';
+import { GatewayHandoverController } from './gateway-handover.controller';
 import { GatewayIamController } from './gateway-iam.controller';
+import { HandoverWorkflowController } from '../services/handover/controllers/handover-workflow.controller';
 
 interface RouteEntry {
   method: string;
@@ -216,6 +218,30 @@ describe('Monolith (AppModule) vs Standalone Gateway (GatewayModule) route parit
     const projectDetailIndex = iamRoutes.indexOf('GET iam/projects/:projectId');
     expect(memberCandidatesIndex).toBeGreaterThan(-1);
     expect(projectDetailIndex).toBeGreaterThan(memberCandidatesIndex);
+
+    // Static POST handover departing-preview/preflight must precede :handoverId in both AppModule & Gateway
+    const preflightRoute =
+      'POST handover/projects/:projectId/handovers/departing-preview/preflight';
+    const handoverDetailRoute =
+      'GET handover/projects/:projectId/handovers/:handoverId';
+    expect(appRouteKeys).toContain(preflightRoute);
+    expect(gatewayRouteKeys).toContain(preflightRoute);
+
+    const wfRoutes = extractRoutes([HandoverWorkflowController]).map(
+      (r) => `${r.method} ${r.path}`,
+    );
+    expect(wfRoutes.indexOf(preflightRoute)).toBeGreaterThan(-1);
+    expect(wfRoutes.indexOf(handoverDetailRoute)).toBeGreaterThan(
+      wfRoutes.indexOf(preflightRoute),
+    );
+
+    const gwHandoverRoutes = extractRoutes([GatewayHandoverController]).map(
+      (r) => `${r.method} ${r.path}`,
+    );
+    expect(gwHandoverRoutes.indexOf(preflightRoute)).toBeGreaterThan(-1);
+    expect(gwHandoverRoutes.indexOf(handoverDetailRoute)).toBeGreaterThan(
+      gwHandoverRoutes.indexOf(preflightRoute),
+    );
   });
 
   it('routes Chat WebSocket /internal/chat/ws directly to chat service in both Compose Nginx and Helm Ingress while blocking other /internal/* paths (G28-6)', () => {

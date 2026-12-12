@@ -10,7 +10,9 @@ import {
   formatHandoverEtag,
   parseHandoverListQuery,
   parseRequiredIfMatch,
+  validateAutoBundlePreflightRequest,
   validateAutoBundleRequest,
+  validateDepartingPreviewPreflightRequest,
   validateIdempotencyKeyHeader,
   validateNamedContractSchema,
   validateQuestionRequest,
@@ -134,6 +136,100 @@ describe('Handover Contract Validation & 21 Payload Oracles', () => {
       validateAutoBundleRequest({ summaryNote: 'Uncited content' }),
     ).toThrow(BadRequestException);
 
+    const validHash = 'a'.repeat(64);
+    expect(
+      validateAutoBundleRequest({
+        taskIds: ['111111111111111111111111'],
+        expectedPreflightHash: validHash,
+        acknowledgeWarnings: true,
+        declaredGaps: [
+          {
+            reason: 'Missing DR runbook update',
+            ownerUserId: '444444444444444444444444',
+            dueAt: '2027-01-15T00:00:00.000Z',
+          },
+        ],
+      }),
+    ).toEqual({
+      taskIds: ['111111111111111111111111'],
+      expectedPreflightHash: validHash,
+      acknowledgeWarnings: true,
+      declaredGaps: [
+        {
+          reason: 'Missing DR runbook update',
+          ownerUserId: '444444444444444444444444',
+          dueAt: '2027-01-15T00:00:00.000Z',
+        },
+      ],
+    });
+    expect(() =>
+      validateAutoBundleRequest({ expectedPreflightHash: 'not-a-sha256' }),
+    ).toThrow(BadRequestException);
+    expect(() =>
+      validateAutoBundleRequest({ acknowledgeWarnings: 'yes' }),
+    ).toThrow(BadRequestException);
+    expect(() =>
+      validateAutoBundleRequest({
+        declaredGaps: [
+          {
+            reason: '   ',
+            ownerUserId: '444444444444444444444444',
+            dueAt: '2027-01-15T00:00:00.000Z',
+          },
+        ],
+      }),
+    ).toThrow(BadRequestException);
+
+    expect(
+      validateAutoBundlePreflightRequest({
+        taskIds: ['111111111111111111111111'],
+        selectedSources: [],
+      }),
+    ).toEqual({
+      taskIds: ['111111111111111111111111'],
+      selectedSources: [],
+    });
+    expect(() =>
+      validateAutoBundlePreflightRequest({ acknowledgeWarnings: true }),
+    ).toThrow(BadRequestException);
+
+    expect(
+      validateDepartingPreviewPreflightRequest({
+        departingUserId: '111111111111111111111111',
+        successorUserId: null,
+        taskIds: ['222222222222222222222222'],
+        selectedSources: [
+          {
+            kind: 'PROJECT_DOCUMENT',
+            id: '333333333333333333333333',
+            version: '1',
+          },
+        ],
+      }),
+    ).toEqual({
+      departingUserId: '111111111111111111111111',
+      successorUserId: null,
+      taskIds: ['222222222222222222222222'],
+      selectedSources: [
+        {
+          kind: 'PROJECT_DOCUMENT',
+          id: '333333333333333333333333',
+          version: '1',
+        },
+      ],
+    });
+    expect(() =>
+      validateDepartingPreviewPreflightRequest({
+        taskIds: ['222222222222222222222222'],
+      }),
+    ).toThrow(BadRequestException);
+    expect(() =>
+      validateDepartingPreviewPreflightRequest({
+        departingUserId: '111111111111111111111111',
+        acknowledgeWarnings: true,
+      }),
+    ).toThrow(BadRequestException);
+
     expect(validateQuickAcceptRequest({ note: 'Đã nhận bàn giao' })).toEqual({
       note: 'Đã nhận bàn giao',
     });
@@ -184,6 +280,30 @@ describe('Handover Contract Validation & 21 Payload Oracles', () => {
       BadRequestException,
     );
     expect(() => parseHandoverListQuery({ unknownField: '1' })).toThrow(
+      BadRequestException,
+    );
+
+    // G07: taskId, sourceKind, sourceId filters
+    expect(
+      parseHandoverListQuery({
+        taskId: 'ABCDEF123456789012345678',
+        sourceKind: 'PROJECT_DOCUMENT',
+        sourceId: ' 222222222222222222222222 ',
+      }),
+    ).toEqual({
+      cursor: null,
+      limit: 20,
+      taskId: 'abcdef123456789012345678',
+      sourceKind: 'PROJECT_DOCUMENT',
+      sourceId: '222222222222222222222222',
+    });
+    expect(() => parseHandoverListQuery({ taskId: 'bad-id' })).toThrow(
+      BadRequestException,
+    );
+    expect(() => parseHandoverListQuery({ sourceKind: 'UNKNOWN' })).toThrow(
+      BadRequestException,
+    );
+    expect(() => parseHandoverListQuery({ sourceId: '   ' })).toThrow(
       BadRequestException,
     );
   });

@@ -16,6 +16,11 @@ import {
 } from '../../application/markdown-artifact.builder';
 import { CAPTURE_PERSISTENCE } from '../persistence';
 import {
+  KNOWLEDGE_INGESTION_INITIAL_RETRY_MS,
+  KNOWLEDGE_INGESTION_MAX_ATTEMPTS,
+  KNOWLEDGE_INGESTION_MAX_RETRY_MS,
+} from '../queues/queue.policy';
+import {
   isDocumentStorageKeyInScope,
   ProjectDocumentStorage,
 } from '../storage/project-document.storage';
@@ -512,11 +517,28 @@ export interface KnowledgeOutboxScopedBatchResult {
 const POLL_INTERVAL_MS = 2_000;
 const LEASE_MS = 150_000;
 const LEASE_HEARTBEAT_MS = 20_000;
-const MAX_ATTEMPTS = 5;
-const INITIAL_RETRY_MS = 15_000;
-const MAX_RETRY_MS = 5 * 60_000;
+const MAX_ATTEMPTS = KNOWLEDGE_INGESTION_MAX_ATTEMPTS;
+const INITIAL_RETRY_MS = KNOWLEDGE_INGESTION_INITIAL_RETRY_MS;
+const MAX_RETRY_MS = KNOWLEDGE_INGESTION_MAX_RETRY_MS;
 const DEFAULT_SEARCH_READY_POLL_MS = 1_000;
 const DEFAULT_SEARCH_READY_TIMEOUT_MS = 90_000;
+
+function isSyncRecordRevoked(rawSync: unknown): boolean {
+  if (!rawSync || typeof rawSync !== 'object' || Array.isArray(rawSync)) {
+    return false;
+  }
+  const sync = rawSync as Record<string, unknown>;
+  return [
+    sync.status,
+    sync.searchStatus,
+    sync.knowledgeStatus,
+    sync.documentStatus,
+    sync.currentStage,
+  ].some(
+    (token) =>
+      typeof token === 'string' && token.trim().toUpperCase() === 'REVOKED',
+  );
+}
 
 interface KnowledgeOutboxPayload {
   sourceType?: string;
@@ -558,7 +580,7 @@ interface LiveProjectDocument {
   documentType?: string;
   status?: string;
   currentVersionNumber?: number;
-  latestApprovedVersionNumber?: number;
+  latestApprovedVersionNumber?: number | null;
   createdByUserId?: Types.ObjectId;
   updatedByUserId?: Types.ObjectId;
   updatedAt?: Date | string;
@@ -1251,6 +1273,69 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Returns the earliest scheduled retry metadata for a PENDING knowledge outbox event
+   * belonging to `documentId`, allowing BullMQ workers to schedule a delayed attempt-scoped job.
+   */
+  async getPendingRetrySchedule(documentId: string): Promise<{
+    outboxId: string;
+    nextAttemptAt: Date;
+    attemptCount: number;
+    eventName?: KnowledgeEventName;
+    version?: number;
+  } | null> {
+    const cleaned = documentId.trim();
+    if (!cleaned) return null;
+    const outbox =
+      this.connection.collection<KnowledgeOutboxEventDoc>('outbox_events');
+    if (typeof outbox?.find !== 'function') return null;
+    const cursor = outbox.find({
+      aggregateType: { $in: [...KNOWLEDGE_AGGREGATE_TYPES] },
+      eventName: { $in: [...KNOWLEDGE_EVENT_NAMES] },
+      aggregateId: cleaned,
+      status: 'PENDING',
+    });
+    const rows =
+      cursor && typeof cursor.toArray === 'function'
+        ? await cursor.toArray()
+        : [];
+    let best: {
+      outboxId: string;
+      nextAttemptAt: Date;
+      attemptCount: number;
+      eventName?: KnowledgeEventName;
+      version?: number;
+    } | null = null;
+    for (const row of rows) {
+      const rawNext: unknown = row.payload?.delivery?.nextAttemptAt;
+      const parsedDate =
+        rawNext instanceof Date
+          ? rawNext
+          : typeof rawNext === 'object' &&
+              rawNext !== null &&
+              typeof (rawNext as { getTime?: unknown }).getTime === 'function'
+            ? new Date((rawNext as Date).getTime())
+            : typeof rawNext === 'string' &&
+                Number.isFinite(Date.parse(rawNext))
+              ? new Date(rawNext)
+              : null;
+      if (!parsedDate || !Number.isFinite(parsedDate.getTime())) continue;
+      if (!best || parsedDate.getTime() < best.nextAttemptAt.getTime()) {
+        best = {
+          outboxId: String(row._id ?? ''),
+          nextAttemptAt: parsedDate,
+          attemptCount: Math.max(
+            1,
+            Number(row.payload?.delivery?.attemptCount ?? 1),
+          ),
+          eventName: row.eventName,
+          version: Number(row.payload?.version ?? 0),
+        };
+      }
+    }
+    return best;
+  }
+
+  /**
    * Claims and processes the oldest ready PENDING knowledge outbox event in FIFO order.
    * Enforces per-documentId (`aggregateId`) FIFO & single-active-lease across both in-process
    * and multi-process workers, and re-reads authoritative live state from `project_documents` /
@@ -1452,6 +1537,29 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           return 'SKIPPED';
         }
 
+        // Stale-event guard 3 (G04): Never re-index or overwrite a version already REVOKED
+        // or superseded by a KNOWLEDGE_SOURCE_REVOKED event.
+        const preUploadSync =
+          targetVersionDoc.knowledgeSync ??
+          (liveDoc.knowledgeSync &&
+          Number(liveDoc.knowledgeSync.version) === version
+            ? liveDoc.knowledgeSync
+            : undefined);
+        if (
+          isSyncRecordRevoked(preUploadSync) ||
+          (await this.hasSupersedingRevokeOutboxEvent(
+            'PROJECT_DOCUMENT',
+            documentId,
+            version,
+            event,
+          ))
+        ) {
+          await this.markPublished(event._id, leaseId, {
+            skippedReason: 'DOCUMENT_REVOKED_OR_ARCHIVED',
+          });
+          return 'SKIPPED';
+        }
+
         // When KNOWLEDGE_SOURCE_REPLACED is paired with KNOWLEDGE_SOURCE_APPROVED for the same version,
         // SAG supersedes the previous version atomically on upload of the new version.
         if (event.eventName === 'KNOWLEDGE_SOURCE_REPLACED') {
@@ -1604,6 +1712,82 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           actorUserId,
           reason: String(payload.reason ?? 'ARCHIVED'),
         });
+
+        // G04: Persist REVOKED back to Mongo knowledgeSync once SAG revoke succeeds.
+        if (liveDoc) {
+          const targetVersionDoc = await versions.findOne({
+            documentId: new Types.ObjectId(documentId),
+            versionNumber: version,
+          });
+          const priorSync =
+            targetVersionDoc?.knowledgeSync ??
+            (liveDoc.knowledgeSync &&
+            Number(liveDoc.knowledgeSync.version) === version
+              ? liveDoc.knowledgeSync
+              : undefined);
+          const revokedSync: Record<string, unknown> = {
+            ...(priorSync ?? {}),
+            documentId,
+            version,
+            ...(receipt.documentId
+              ? { sagDocumentId: receipt.documentId }
+              : {}),
+            status: 'REVOKED',
+            searchStatus: 'REVOKED',
+            knowledgeStatus: 'REVOKED',
+            searchReady: false,
+            knowledgeReady: false,
+            currentStage: 'REVOKED',
+            progress: 0,
+            error: null,
+            syncedAt: new Date().toISOString(),
+          };
+          if (
+            targetVersionDoc &&
+            typeof (versions as { updateOne?: unknown }).updateOne ===
+              'function'
+          ) {
+            await versions.updateOne(
+              { _id: targetVersionDoc._id },
+              { $set: { knowledgeSync: revokedSync } },
+            );
+          }
+          if (
+            typeof (documents as { updateOne?: unknown }).updateOne ===
+            'function'
+          ) {
+            await documents.updateOne(
+              {
+                _id: liveDoc._id,
+                $and: [
+                  {
+                    $or: [
+                      { latestApprovedVersionNumber: { $exists: false } },
+                      { latestApprovedVersionNumber: null },
+                      { latestApprovedVersionNumber: { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { 'knowledgeSync.version': { $exists: false } },
+                      { 'knowledgeSync.version': null },
+                      { 'knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { status: 'ARCHIVED' },
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                      { 'knowledgeSync.version': version },
+                    ],
+                  },
+                ],
+              },
+              { $set: { knowledgeSync: revokedSync } },
+            );
+          }
+        }
 
         await this.markPublished(event._id, leaseId, { receipt });
         return 'PUBLISHED';
@@ -1916,6 +2100,20 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         !Array.isArray(liveReport.provenance)
           ? (liveReport.provenance as Record<string, unknown>)
           : {};
+      if (
+        isSyncRecordRevoked(rawProv.knowledgeSync) ||
+        (await this.hasSupersedingRevokeOutboxEvent(
+          'WORK_REPORT',
+          reportId,
+          version,
+          event,
+        ))
+      ) {
+        await this.markPublished(event._id, leaseId, {
+          skippedReason: 'WORK_REPORT_REVOKED',
+        });
+        return 'SKIPPED';
+      }
       const existingFile =
         liveReport.file && typeof liveReport.file === 'object'
           ? (liveReport.file as {
@@ -2196,6 +2394,41 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         actorUserId,
         reason: String(event.payload.reason ?? 'REVOKED'),
       });
+      if (liveReport) {
+        const rawProv =
+          liveReport.provenance &&
+          typeof liveReport.provenance === 'object' &&
+          !Array.isArray(liveReport.provenance)
+            ? (liveReport.provenance as Record<string, unknown>)
+            : {};
+        const priorSync =
+          rawProv.knowledgeSync && typeof rawProv.knowledgeSync === 'object'
+            ? (rawProv.knowledgeSync as Record<string, unknown>)
+            : undefined;
+        const revokedSync: Record<string, unknown> = {
+          ...(priorSync ?? {}),
+          documentId: reportId,
+          version,
+          ...(receipt.documentId ? { sagDocumentId: receipt.documentId } : {}),
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+          knowledgeStatus: 'REVOKED',
+          searchReady: false,
+          knowledgeReady: false,
+          currentStage: 'REVOKED',
+          progress: 0,
+          error: null,
+          syncedAt: new Date().toISOString(),
+        };
+        await this.persistWorkReportKnowledgeSync(
+          reports,
+          reportId,
+          version,
+          rawProv,
+          revokedSync,
+          { allowOverwriteRevoked: true },
+        );
+      }
       await this.markPublished(event._id, leaseId, { receipt });
       return 'PUBLISHED';
     }
@@ -2205,15 +2438,86 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
   }
 
   private async persistWorkReportKnowledgeSync(
-    reports: { updateOne?: (...args: unknown[]) => Promise<unknown> },
+    reports: {
+      findOne?: (...args: unknown[]) => Promise<unknown>;
+      updateOne?: (...args: unknown[]) => Promise<unknown>;
+    },
     reportId: string,
     version: number,
     _baseProv: Record<string, unknown>,
     syncRecord: Record<string, unknown>,
+    options?: { allowOverwriteRevoked?: boolean },
   ): Promise<void> {
+    if (
+      !options?.allowOverwriteRevoked &&
+      typeof reports.findOne === 'function'
+    ) {
+      const latest = (await reports.findOne({
+        _id: new Types.ObjectId(reportId),
+      })) as Record<string, unknown> | null;
+      const latestProv =
+        latest?.provenance && typeof latest.provenance === 'object'
+          ? (latest.provenance as Record<string, unknown>)
+          : undefined;
+      if (
+        !latest ||
+        latest.status !== 'APPROVED' ||
+        isSyncRecordRevoked(latestProv?.knowledgeSync)
+      ) {
+        return;
+      }
+    }
     if (typeof reports.updateOne === 'function') {
       await reports.updateOne(
-        { _id: new Types.ObjectId(reportId) },
+        {
+          _id: new Types.ObjectId(reportId),
+          ...(options?.allowOverwriteRevoked
+            ? {
+                $and: [
+                  {
+                    $or: [
+                      {
+                        'provenance.knowledgeSync.version': { $exists: false },
+                      },
+                      { 'provenance.knowledgeSync.version': null },
+                      { 'provenance.knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                      {
+                        'provenance.knowledgeSync.version': version,
+                        status: { $ne: 'APPROVED' },
+                      },
+                    ],
+                  },
+                ],
+              }
+            : {
+                status: 'APPROVED',
+                'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+                'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+                $and: [
+                  {
+                    $or: [
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      {
+                        'provenance.knowledgeSync.version': { $exists: false },
+                      },
+                      { 'provenance.knowledgeSync.version': null },
+                      { 'provenance.knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
+                ],
+              }),
+        },
         {
           $set: {
             'provenance.knowledgeSync': syncRecord,
@@ -2228,6 +2532,12 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           {
             reportId: new Types.ObjectId(reportId),
             versionNumber: version,
+            ...(options?.allowOverwriteRevoked
+              ? {}
+              : {
+                  'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+                  'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+                }),
           },
           { $set: { 'provenance.knowledgeSync': syncRecord } },
         );
@@ -2293,6 +2603,21 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       if (version < liveVersion) {
         await this.markPublished(event._id, leaseId, {
           skippedReason: 'SUPERSEDED_BY_NEWER_VERSION',
+        });
+        return 'SKIPPED';
+      }
+
+      if (
+        isSyncRecordRevoked(rawProv.knowledgeSync) ||
+        (await this.hasSupersedingRevokeOutboxEvent(
+          'WORK_NOTE',
+          noteId,
+          version,
+          event,
+        ))
+      ) {
+        await this.markPublished(event._id, leaseId, {
+          skippedReason: 'WORK_NOTE_REVOKED',
         });
         return 'SKIPPED';
       }
@@ -2558,6 +2883,35 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         actorUserId,
         reason: String(event.payload.reason ?? 'ARCHIVED'),
       });
+      if (liveNote) {
+        const priorSync =
+          rawProv.knowledgeSync && typeof rawProv.knowledgeSync === 'object'
+            ? (rawProv.knowledgeSync as Record<string, unknown>)
+            : undefined;
+        const revokedSync: Record<string, unknown> = {
+          ...(priorSync ?? {}),
+          documentId: noteId,
+          version,
+          ...(receipt.documentId ? { sagDocumentId: receipt.documentId } : {}),
+          status: 'REVOKED',
+          searchStatus: 'REVOKED',
+          knowledgeStatus: 'REVOKED',
+          searchReady: false,
+          knowledgeReady: false,
+          currentStage: 'REVOKED',
+          progress: 0,
+          error: null,
+          syncedAt: new Date().toISOString(),
+        };
+        await this.persistWorkNoteKnowledgeSync(
+          notes,
+          noteId,
+          version,
+          rawProv,
+          revokedSync,
+          { allowOverwriteRevoked: true },
+        );
+      }
       await this.markPublished(event._id, leaseId, { receipt });
       return 'PUBLISHED';
     }
@@ -2584,21 +2938,97 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
   }
 
   private async persistWorkNoteKnowledgeSync(
-    notes: { updateOne?: (...args: unknown[]) => Promise<unknown> },
+    notes: {
+      findOne?: (...args: unknown[]) => Promise<unknown>;
+      updateOne?: (...args: unknown[]) => Promise<unknown>;
+    },
     noteId: string,
     version: number,
-    baseProv: Record<string, unknown>,
+    _baseProv: Record<string, unknown>,
     syncRecord: Record<string, unknown>,
+    options?: { allowOverwriteRevoked?: boolean },
   ): Promise<void> {
+    if (
+      !options?.allowOverwriteRevoked &&
+      typeof notes.findOne === 'function'
+    ) {
+      const latest = (await notes.findOne({
+        _id: new Types.ObjectId(noteId),
+      })) as Record<string, unknown> | null;
+      const latestProv =
+        latest?.provenance && typeof latest.provenance === 'object'
+          ? (latest.provenance as Record<string, unknown>)
+          : undefined;
+      if (
+        !latest ||
+        Boolean(latest.deletedAt) ||
+        isSyncRecordRevoked(latestProv?.knowledgeSync)
+      ) {
+        return;
+      }
+    }
     if (typeof notes.updateOne === 'function') {
       await notes.updateOne(
-        { _id: new Types.ObjectId(noteId) },
+        {
+          _id: new Types.ObjectId(noteId),
+          ...(options?.allowOverwriteRevoked
+            ? {
+                $and: [
+                  {
+                    $or: [
+                      {
+                        'provenance.knowledgeSync.version': { $exists: false },
+                      },
+                      { 'provenance.knowledgeSync.version': null },
+                      { 'provenance.knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { deletedAt: { $ne: null } },
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                      {
+                        'provenance.knowledgeSync.version': version,
+                        'provenance.review.status': { $ne: 'APPROVED' },
+                      },
+                    ],
+                  },
+                ],
+              }
+            : {
+                status: 'CONFIRMED',
+                'provenance.review.status': 'APPROVED',
+                'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+                'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+                $and: [
+                  {
+                    $or: [
+                      { deletedAt: { $exists: false } },
+                      { deletedAt: null },
+                    ],
+                  },
+                  {
+                    $or: [
+                      { currentVersionNumber: { $exists: false } },
+                      { currentVersionNumber: { $lte: version } },
+                    ],
+                  },
+                  {
+                    $or: [
+                      {
+                        'provenance.knowledgeSync.version': { $exists: false },
+                      },
+                      { 'provenance.knowledgeSync.version': null },
+                      { 'provenance.knowledgeSync.version': { $lte: version } },
+                    ],
+                  },
+                ],
+              }),
+        },
         {
           $set: {
-            provenance: {
-              ...baseProv,
-              knowledgeSync: syncRecord,
-            },
+            'provenance.knowledgeSync': syncRecord,
           },
         },
       );
@@ -2610,6 +3040,12 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           {
             workNoteId: new Types.ObjectId(noteId),
             versionNumber: version,
+            ...(options?.allowOverwriteRevoked
+              ? {}
+              : {
+                  'provenance.knowledgeSync.status': { $ne: 'REVOKED' },
+                  'provenance.knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+                }),
           },
           { $set: { 'provenance.knowledgeSync': syncRecord } },
         );
@@ -2619,9 +3055,56 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async hasSupersedingRevokeOutboxEvent(
+    aggregateType: KnowledgeAggregateType,
+    aggregateId: string,
+    version: number,
+    currentEvent: KnowledgeOutboxEventDoc,
+  ): Promise<boolean> {
+    try {
+      const outbox =
+        this.connection.collection<KnowledgeOutboxEventDoc>('outbox_events');
+      if (typeof outbox?.find !== 'function') return false;
+      const cursor = outbox.find({
+        aggregateType,
+        aggregateId,
+        eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+        status: { $in: ['PENDING', 'PUBLISHED'] },
+      });
+      const rows =
+        cursor && typeof cursor.toArray === 'function'
+          ? await cursor.toArray()
+          : [];
+      const currentTime =
+        currentEvent.occurredAt instanceof Date
+          ? currentEvent.occurredAt.getTime()
+          : 0;
+      const currentIdHex = String(currentEvent._id);
+      return rows.some((row) => {
+        const revokeVer = Number(row.payload?.version ?? 0);
+        if (revokeVer > 0 && revokeVer < version) return false;
+        const revokeTime =
+          row.occurredAt instanceof Date ? row.occurredAt.getTime() : 0;
+        if (revokeTime > currentTime) return true;
+        if (revokeTime === currentTime && String(row._id) > currentIdHex) {
+          return true;
+        }
+        return false;
+      });
+    } catch {
+      return false;
+    }
+  }
+
   private async persistKnowledgeSyncReceiptIfSupported(
-    documents: { updateOne?: (...args: unknown[]) => Promise<unknown> },
-    versions: { updateOne?: (...args: unknown[]) => Promise<unknown> },
+    documents: {
+      findOne?: (...args: unknown[]) => Promise<unknown>;
+      updateOne?: (...args: unknown[]) => Promise<unknown>;
+    },
+    versions: {
+      findOne?: (...args: unknown[]) => Promise<unknown>;
+      updateOne?: (...args: unknown[]) => Promise<unknown>;
+    },
     documentObjectId: Types.ObjectId,
     versionObjectId: Types.ObjectId,
     documentId: string,
@@ -2637,6 +3120,31 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
     ) {
       return undefined;
     }
+    // G04 Stale-Worker Guard: Re-read authoritative live state before persisting so an
+    // in-flight indexing job NEVER overwrites a concurrent REVOKE or ARCHIVE back to INDEXED.
+    if (typeof documents.findOne === 'function') {
+      const latestDoc = (await documents.findOne({
+        _id: documentObjectId,
+      })) as LiveProjectDocument | null;
+      if (
+        !latestDoc ||
+        latestDoc.status === 'ARCHIVED' ||
+        (latestDoc.knowledgeSync &&
+          Number(latestDoc.knowledgeSync.version ?? version) === version &&
+          isSyncRecordRevoked(latestDoc.knowledgeSync))
+      ) {
+        return undefined;
+      }
+    }
+    if (typeof versions.findOne === 'function') {
+      const latestVer = (await versions.findOne({
+        documentId: documentObjectId,
+        versionNumber: version,
+      })) as LiveProjectDocumentVersion | null;
+      if (latestVer && isSyncRecordRevoked(latestVer.knowledgeSync)) {
+        return undefined;
+      }
+    }
     const syncRecord = this.buildSyncRecordFromReceipt(
       documentId,
       version,
@@ -2645,7 +3153,11 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       existingSync,
     );
     await versions.updateOne(
-      { _id: versionObjectId },
+      {
+        _id: versionObjectId,
+        'knowledgeSync.status': { $ne: 'REVOKED' },
+        'knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+      },
       { $set: { knowledgeSync: syncRecord } },
     );
     if (
@@ -2653,7 +3165,17 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       Number(liveCurrentVersionNumber) === version
     ) {
       await documents.updateOne(
-        { _id: documentObjectId },
+        {
+          _id: documentObjectId,
+          status: { $ne: 'ARCHIVED' },
+          'knowledgeSync.status': { $ne: 'REVOKED' },
+          'knowledgeSync.searchStatus': { $ne: 'REVOKED' },
+          $or: [
+            { latestApprovedVersionNumber: { $exists: false } },
+            { latestApprovedVersionNumber: null },
+            { latestApprovedVersionNumber: { $lte: version } },
+          ],
+        },
         { $set: { knowledgeSync: syncRecord } },
       );
     }

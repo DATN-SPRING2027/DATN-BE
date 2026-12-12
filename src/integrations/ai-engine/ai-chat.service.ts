@@ -25,6 +25,7 @@ import {
   type IamProjectSummary,
 } from '../../services/iam/application/projects/iam-actor-context.service';
 import { ProjectService } from '../../services/iam/application/projects/project.service';
+import { WorkNotesService } from '../../services/capture/application/work-notes.service';
 import { AI_ENGINE_CLIENT } from './ai-engine.port';
 import type { AiEngineClient } from './ai-engine.port';
 import { transformSagSseStream } from './ai-chat-sse.parser';
@@ -102,6 +103,8 @@ export class AiChatService {
         id: string;
         organizationId: string;
         status: 'ACTIVE' | 'ARCHIVED';
+        isLeader: boolean;
+        isManager: boolean;
       };
     }>
   >();
@@ -118,6 +121,7 @@ export class AiChatService {
     @Optional() private readonly actorContext?: IamActorContextService,
     @Optional() private readonly ragTraces?: PlatformRagTraceService,
     @Optional() private readonly runCapabilities?: RunCapabilityStore,
+    @Optional() private readonly workNotes?: WorkNotesService,
   ) {}
 
   invalidateActorSessions(userId: string): void {
@@ -161,6 +165,8 @@ export class AiChatService {
     id: string;
     organizationId: string;
     status: 'ACTIVE';
+    isLeader: boolean;
+    isManager: boolean;
   }> {
     if (!OBJECT_ID_PATTERN.test(projectId)) {
       throw new NotFoundException({
@@ -196,6 +202,8 @@ export class AiChatService {
         id: ctx.project.id,
         organizationId: ctx.project.organizationId,
         status: 'ACTIVE',
+        isLeader: Boolean(ctx.isLeader),
+        isManager: Boolean(ctx.isManager),
       };
     }
 
@@ -215,6 +223,8 @@ export class AiChatService {
         id: scope.projectId,
         organizationId: scope.organizationId,
         status: 'ACTIVE',
+        isLeader: Boolean(scope.isProjectLeader),
+        isManager: Array.isArray(actor.roles) && actor.roles.includes('ADMIN'),
       };
     }
 
@@ -334,6 +344,8 @@ export class AiChatService {
     organizationId: string;
     resolvedProjectId: string;
     allowedProjectIds: string[];
+    isLeader: boolean;
+    isManager: boolean;
   }> {
     void options;
     const isAllProjects = this.isAllProjectsScope(projectId);
@@ -343,6 +355,8 @@ export class AiChatService {
     let resolvedOrganizationId: string;
     let resolvedProjectId: string;
     let allowedProjectIds: string[] | undefined;
+    let isLeader = false;
+    let isManager = false;
 
     if (isAllProjects) {
       actor = await this.auth.getCurrentIdentity(
@@ -360,6 +374,7 @@ export class AiChatService {
       resolvedOrganizationId = actor.organizationId;
       resolvedProjectId = AI_CHAT_ALL_PROJECTS_ID;
       allowedProjectIds = activeProjects.map((project) => project.id).sort();
+      isManager = Array.isArray(actor.roles) && actor.roles.includes('ADMIN');
     } else {
       const scopeInflightKey = `${headers.authorization ?? ''}|${headers.cookie ?? ''}|${headers.organizationId ?? ''}|${projectId}`;
       let pendingScope = this.inflightActorScopes.get(scopeInflightKey);
@@ -391,6 +406,8 @@ export class AiChatService {
       }
       resolvedOrganizationId = project.organizationId;
       resolvedProjectId = project.id;
+      isLeader = Boolean(project.isLeader);
+      isManager = Boolean(project.isManager);
     }
 
     const sanitizedName = sanitizeContinuumActorHeaderName(actor.name);
@@ -414,6 +431,8 @@ export class AiChatService {
         organizationId: resolvedOrganizationId,
         resolvedProjectId,
         allowedProjectIds: scopedAllowedProjects,
+        isLeader,
+        isManager,
       };
     }
     this.sessionCache.delete(cacheKey);
@@ -485,6 +504,8 @@ export class AiChatService {
       organizationId: resolvedOrganizationId,
       resolvedProjectId,
       allowedProjectIds: scopedAllowedProjects,
+      isLeader,
+      isManager,
     };
   }
 
@@ -1542,28 +1563,206 @@ export class AiChatService {
     return mapped;
   }
 
+  private async resolveContinuumSourcesBatchFailClosed(params: {
+    session: {
+      organizationId: string;
+      actorId: string;
+      isLeader: boolean;
+      isManager: boolean;
+    };
+    projectIds: readonly string[];
+    sagDocumentIds: readonly string[];
+    sagVersionNosByDocumentId?: ReadonlyMap<string, number>;
+  }): Promise<
+    Map<
+      string,
+      Awaited<
+        ReturnType<WorkNotesService['resolveContinuumSourceBySagDocumentId']>
+      >
+    >
+  > {
+    const uniqueDocIds = Array.from(
+      new Set(
+        params.sagDocumentIds
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    const out = new Map<
+      string,
+      Awaited<
+        ReturnType<WorkNotesService['resolveContinuumSourceBySagDocumentId']>
+      >
+    >();
+    if (uniqueDocIds.length === 0 || !this.workNotes) {
+      return out;
+    }
+    const viewer = {
+      userId: params.session.actorId,
+      isLeader: params.session.isLeader,
+      isManager: params.session.isManager,
+      isProjectMember: true,
+    };
+    try {
+      if (
+        typeof this.workNotes.resolveContinuumSourcesBySagDocumentIds ===
+        'function'
+      ) {
+        return await this.workNotes.resolveContinuumSourcesBySagDocumentIds({
+          organizationId: params.session.organizationId,
+          projectIds: params.projectIds,
+          sagDocumentIds: uniqueDocIds,
+          sagVersionNosByDocumentId: params.sagVersionNosByDocumentId,
+          viewer,
+        });
+      }
+      if (
+        typeof this.workNotes.resolveContinuumSourceBySagDocumentId ===
+          'function' &&
+        params.projectIds.length === 1
+      ) {
+        const singleProjectId = params.projectIds[0];
+        const entries = await Promise.all(
+          uniqueDocIds.map(async (sagDocumentId) => {
+            const res =
+              await this.workNotes!.resolveContinuumSourceBySagDocumentId({
+                organizationId: params.session.organizationId,
+                projectId: singleProjectId,
+                sagDocumentId,
+                sagVersionNo:
+                  params.sagVersionNosByDocumentId?.get(sagDocumentId),
+                viewer,
+              });
+            return [sagDocumentId, res] as const;
+          }),
+        );
+        for (const [id, res] of entries) {
+          out.set(id, res);
+        }
+        return out;
+      }
+      throw new Error('Continuum source resolver unavailable.');
+    } catch {
+      throw new ServiceUnavailableException({
+        code: 'KNOWLEDGE_SOURCE_AUTHORIZATION_UNAVAILABLE',
+        message: 'Unable to verify knowledge source authorization.',
+      });
+    }
+  }
+
+  private resolveKnowledgeUniverseTargetProjectId(
+    session: {
+      resolvedProjectId: string;
+      allowedProjectIds: readonly string[];
+    },
+    bodyRecord: Record<string, unknown>,
+    resourceLabel: string,
+  ): string {
+    const bodyProjectId =
+      typeof bodyRecord.project_id === 'string'
+        ? bodyRecord.project_id.trim()
+        : '';
+    if (session.resolvedProjectId !== AI_CHAT_ALL_PROJECTS_ID) {
+      if (
+        bodyProjectId &&
+        bodyProjectId.toLowerCase() !== session.resolvedProjectId.toLowerCase()
+      ) {
+        throw new ForbiddenException({
+          code: 'KNOWLEDGE_SOURCE_FORBIDDEN',
+          message: `You do not have permission to view this ${resourceLabel}.`,
+        });
+      }
+      return session.resolvedProjectId;
+    }
+    if (!bodyProjectId) {
+      throw new ServiceUnavailableException({
+        code: 'KNOWLEDGE_SOURCE_AUTHORIZATION_UNAVAILABLE',
+        message: `Unable to determine project scope for ${resourceLabel}.`,
+      });
+    }
+    const allowedLower = new Set(
+      session.allowedProjectIds.map((id) => id.trim().toLowerCase()),
+    );
+    if (!allowedLower.has(bodyProjectId.toLowerCase())) {
+      throw new ForbiddenException({
+        code: 'KNOWLEDGE_SOURCE_FORBIDDEN',
+        message: `You do not have permission to view this ${resourceLabel}.`,
+      });
+    }
+    return bodyProjectId;
+  }
+
+  private isContinuumResolutionHidden(
+    resolution:
+      | Awaited<
+          ReturnType<WorkNotesService['resolveContinuumSourceBySagDocumentId']>
+        >
+      | undefined,
+  ): boolean {
+    if (!resolution) return true;
+    if (resolution.outcome === 'DENIED') return true;
+    if (resolution.outcome === 'AUTHORIZED' && resolution.source.isRevoked) {
+      return true;
+    }
+    return false;
+  }
+
   async getKnowledgeUniverseOverview(
     headers: AiChatRequestHeaders,
     projectId: string,
   ): Promise<unknown> {
-    const { bearerHeaders, cacheKey } = await this.resolveSagSession(
-      headers,
-      projectId,
-    );
+    const session = await this.resolveSagSession(headers, projectId);
+    const { bearerHeaders, cacheKey } = session;
     const params = new URLSearchParams({
       project_id: projectId,
     });
+    let body: unknown;
     try {
       const result = await this.aiEngine.request<unknown>({
         path: `/api/v1/universe/knowledge/overview?${params.toString()}`,
         method: 'GET',
         headers: bearerHeaders,
       });
-      return result.body;
+      body = result.body;
     } catch (error) {
       this.evictSessionIfAuthOrTransportError(cacheKey, error);
       throw error;
     }
+
+    if (
+      body &&
+      typeof body === 'object' &&
+      !Array.isArray(body) &&
+      Array.isArray((body as Record<string, unknown>).trees)
+    ) {
+      const bodyRecord = body as Record<string, unknown>;
+      const allowedSet = new Set(
+        (session.resolvedProjectId === AI_CHAT_ALL_PROJECTS_ID
+          ? session.allowedProjectIds
+          : [session.resolvedProjectId]
+        ).map((id) => id.toLowerCase()),
+      );
+      const filteredTrees = (bodyRecord.trees as unknown[]).filter((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          return false;
+        }
+        const treeProjectId =
+          typeof (entry as Record<string, unknown>).project_id === 'string'
+            ? ((entry as Record<string, unknown>).project_id as string)
+                .trim()
+                .toLowerCase()
+            : '';
+        if (!treeProjectId) return true;
+        return allowedSet.has(treeProjectId);
+      });
+      if (filteredTrees.length !== (bodyRecord.trees as unknown[]).length) {
+        return {
+          ...bodyRecord,
+          trees: filteredTrees,
+        };
+      }
+    }
+    return body;
   }
 
   async getKnowledgeUniverseCluster(
@@ -1577,10 +1776,8 @@ export class AiChatService {
       relatedTo?: string;
     }>,
   ): Promise<unknown> {
-    const { bearerHeaders, cacheKey } = await this.resolveSagSession(
-      headers,
-      projectId,
-    );
+    const session = await this.resolveSagSession(headers, projectId);
+    const { bearerHeaders, cacheKey } = session;
     const params = new URLSearchParams({
       project_id: projectId,
       tree_version: query.treeVersion,
@@ -1593,17 +1790,203 @@ export class AiChatService {
     if (query.relatedTo) {
       params.set('related_to', query.relatedTo);
     }
+    let body: unknown;
     try {
       const result = await this.aiEngine.request<unknown>({
         path: `/api/v1/universe/knowledge/cluster?${params.toString()}`,
         method: 'GET',
         headers: bearerHeaders,
       });
-      return result.body;
+      body = result.body;
     } catch (error) {
       this.evictSessionIfAuthOrTransportError(cacheKey, error);
       throw error;
     }
+
+    if (
+      !this.workNotes ||
+      (typeof this.workNotes.resolveContinuumSourcesBySagDocumentIds !==
+        'function' &&
+        typeof this.workNotes.resolveContinuumSourceBySagDocumentId !==
+          'function') ||
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body)
+    ) {
+      return body;
+    }
+
+    const bodyRecord = body as Record<string, unknown>;
+    const targetProjectId = this.resolveKnowledgeUniverseTargetProjectId(
+      session,
+      bodyRecord,
+      'knowledge cluster',
+    );
+
+    const rawUnits = Array.isArray(bodyRecord.units) ? bodyRecord.units : [];
+    const rawEdges = Array.isArray(bodyRecord.edges) ? bodyRecord.edges : [];
+    const sagDocIds: string[] = [];
+    const sagVersionNosByDocId = new Map<string, number>();
+
+    for (const rawUnit of rawUnits) {
+      if (!rawUnit || typeof rawUnit !== 'object' || Array.isArray(rawUnit)) {
+        continue;
+      }
+      const unitRec = rawUnit as Record<string, unknown>;
+      const docId =
+        typeof unitRec.document_id === 'string'
+          ? unitRec.document_id.trim()
+          : '';
+      if (docId) {
+        sagDocIds.push(docId);
+        if (
+          typeof unitRec.version_no === 'number' &&
+          Number.isFinite(unitRec.version_no) &&
+          unitRec.version_no >= 1
+        ) {
+          sagVersionNosByDocId.set(docId, unitRec.version_no);
+        }
+      }
+    }
+    for (const rawEdge of rawEdges) {
+      if (!rawEdge || typeof rawEdge !== 'object' || Array.isArray(rawEdge)) {
+        continue;
+      }
+      const edgeRec = rawEdge as Record<string, unknown>;
+      if (
+        typeof edgeRec.source_document_id === 'string' &&
+        edgeRec.source_document_id.trim()
+      ) {
+        sagDocIds.push(edgeRec.source_document_id.trim());
+      }
+      if (
+        typeof edgeRec.target_document_id === 'string' &&
+        edgeRec.target_document_id.trim()
+      ) {
+        sagDocIds.push(edgeRec.target_document_id.trim());
+      }
+    }
+
+    const resolutions =
+      sagDocIds.length > 0
+        ? await this.resolveContinuumSourcesBatchFailClosed({
+            session,
+            projectIds: [targetProjectId],
+            sagDocumentIds: sagDocIds,
+            sagVersionNosByDocumentId: sagVersionNosByDocId,
+          })
+        : new Map<
+            string,
+            Awaited<
+              ReturnType<
+                WorkNotesService['resolveContinuumSourceBySagDocumentId']
+              >
+            >
+          >();
+
+    const removedUnitIds = new Set<string>();
+    const filteredUnits: unknown[] = [];
+    for (const rawUnit of rawUnits) {
+      if (!rawUnit || typeof rawUnit !== 'object' || Array.isArray(rawUnit)) {
+        continue;
+      }
+      const unitRec = rawUnit as Record<string, unknown>;
+      const unitId = typeof unitRec.id === 'string' ? unitRec.id.trim() : '';
+      const unitProjectId =
+        typeof unitRec.project_id === 'string' ? unitRec.project_id.trim() : '';
+      if (
+        unitProjectId &&
+        unitProjectId.toLowerCase() !== targetProjectId.toLowerCase()
+      ) {
+        if (unitId) removedUnitIds.add(unitId);
+        continue;
+      }
+      const docId =
+        typeof unitRec.document_id === 'string'
+          ? unitRec.document_id.trim()
+          : '';
+      if (docId && this.isContinuumResolutionHidden(resolutions.get(docId))) {
+        if (unitId) removedUnitIds.add(unitId);
+        continue;
+      }
+      filteredUnits.push(rawUnit);
+    }
+
+    const filteredEdges = rawEdges.filter((rawEdge) => {
+      if (!rawEdge || typeof rawEdge !== 'object' || Array.isArray(rawEdge)) {
+        return false;
+      }
+      const edgeRec = rawEdge as Record<string, unknown>;
+      const srcUnit =
+        typeof edgeRec.source === 'string'
+          ? edgeRec.source.trim()
+          : typeof edgeRec.source_unit_id === 'string'
+            ? edgeRec.source_unit_id.trim()
+            : typeof edgeRec.from_id === 'string'
+              ? edgeRec.from_id.trim()
+              : '';
+      const tgtUnit =
+        typeof edgeRec.target === 'string'
+          ? edgeRec.target.trim()
+          : typeof edgeRec.target_unit_id === 'string'
+            ? edgeRec.target_unit_id.trim()
+            : typeof edgeRec.to_id === 'string'
+              ? edgeRec.to_id.trim()
+              : '';
+      if (
+        (srcUnit && removedUnitIds.has(srcUnit)) ||
+        (tgtUnit && removedUnitIds.has(tgtUnit))
+      ) {
+        return false;
+      }
+      const srcDocId =
+        typeof edgeRec.source_document_id === 'string'
+          ? edgeRec.source_document_id.trim()
+          : '';
+      const tgtDocId =
+        typeof edgeRec.target_document_id === 'string'
+          ? edgeRec.target_document_id.trim()
+          : '';
+      if (
+        (srcDocId &&
+          this.isContinuumResolutionHidden(resolutions.get(srcDocId))) ||
+        (tgtDocId &&
+          this.isContinuumResolutionHidden(resolutions.get(tgtDocId)))
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const removedUnitsCount = rawUnits.length - filteredUnits.length;
+    const adjustedTotals: Record<string, unknown> = {};
+    if (
+      typeof bodyRecord.total === 'number' &&
+      Number.isFinite(bodyRecord.total) &&
+      removedUnitsCount > 0
+    ) {
+      adjustedTotals.total = Math.max(
+        filteredUnits.length,
+        bodyRecord.total - removedUnitsCount,
+      );
+    }
+    if (
+      typeof bodyRecord.total_units === 'number' &&
+      Number.isFinite(bodyRecord.total_units) &&
+      removedUnitsCount > 0
+    ) {
+      adjustedTotals.total_units = Math.max(
+        filteredUnits.length,
+        bodyRecord.total_units - removedUnitsCount,
+      );
+    }
+
+    return {
+      ...bodyRecord,
+      units: filteredUnits,
+      edges: filteredEdges,
+      ...adjustedTotals,
+    };
   }
 
   async getKnowledgeUniverseUnit(
@@ -1612,25 +1995,191 @@ export class AiChatService {
     unitId: string,
     treeVersion: string,
   ): Promise<unknown> {
-    const { bearerHeaders, cacheKey } = await this.resolveSagSession(
-      headers,
-      projectId,
-    );
+    const session = await this.resolveSagSession(headers, projectId);
+    const { bearerHeaders, cacheKey } = session;
     const params = new URLSearchParams({
       project_id: projectId,
       tree_version: treeVersion,
     });
+    let body: unknown;
     try {
       const result = await this.aiEngine.request<unknown>({
         path: `/api/v1/universe/knowledge/units/${encodeURIComponent(unitId)}?${params.toString()}`,
         method: 'GET',
         headers: bearerHeaders,
       });
-      return result.body;
+      body = result.body;
     } catch (error) {
       this.evictSessionIfAuthOrTransportError(cacheKey, error);
       throw error;
     }
+
+    if (
+      !this.workNotes ||
+      typeof this.workNotes.resolveContinuumSourceBySagDocumentId !==
+        'function' ||
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body)
+    ) {
+      return body;
+    }
+
+    const bodyRecord = body as Record<string, unknown>;
+    const targetProjectId = this.resolveKnowledgeUniverseTargetProjectId(
+      session,
+      bodyRecord,
+      'knowledge source',
+    );
+    const sagDocumentId =
+      typeof bodyRecord.document_id === 'string'
+        ? bodyRecord.document_id.trim()
+        : '';
+    if (!sagDocumentId) {
+      return body;
+    }
+
+    const sagVersionNo =
+      typeof bodyRecord.version_no === 'number' &&
+      Number.isFinite(bodyRecord.version_no)
+        ? bodyRecord.version_no
+        : undefined;
+
+    let resolution: Awaited<
+      ReturnType<WorkNotesService['resolveContinuumSourceBySagDocumentId']>
+    >;
+    try {
+      resolution = await this.workNotes.resolveContinuumSourceBySagDocumentId({
+        organizationId: session.organizationId,
+        projectId: targetProjectId,
+        sagDocumentId,
+        sagVersionNo,
+        viewer: {
+          userId: session.actorId,
+          isLeader: session.isLeader,
+          isManager: session.isManager,
+          isProjectMember: true,
+        },
+      });
+    } catch {
+      throw new ServiceUnavailableException({
+        code: 'KNOWLEDGE_SOURCE_AUTHORIZATION_UNAVAILABLE',
+        message: 'Unable to verify knowledge source authorization.',
+      });
+    }
+
+    if (resolution.outcome === 'DENIED') {
+      throw new ForbiddenException({
+        code: 'KNOWLEDGE_SOURCE_FORBIDDEN',
+        message: 'You do not have permission to view this knowledge source.',
+      });
+    }
+
+    if (resolution.outcome === 'AUTHORIZED' && resolution.source.isRevoked) {
+      const continuumSource = resolution.source;
+      // Do not leak revoked content or metadata even if SAG's universe snapshot cache is briefly stale.
+      return {
+        ...bodyRecord,
+        label: '',
+        heading: '',
+        document_name: '',
+        source_name: '',
+        content: '',
+        preview: '',
+        entities: [],
+        evidence: [],
+        evidence_count: 0,
+        synapses: [],
+        cross_doc_synapse_count: 0,
+        continuumSource: {
+          kind: continuumSource.kind,
+          id: continuumSource.id,
+          ...(continuumSource.version !== undefined
+            ? { version: continuumSource.version }
+            : {}),
+          ...(continuumSource.taskId ? { taskId: continuumSource.taskId } : {}),
+          ...(continuumSource.status ? { status: continuumSource.status } : {}),
+          isRevoked: true,
+        },
+      };
+    }
+
+    let sanitizedBody: Record<string, unknown> = bodyRecord;
+    if (
+      Array.isArray(bodyRecord.synapses) &&
+      bodyRecord.synapses.length > 0 &&
+      typeof this.workNotes.resolveContinuumSourcesBySagDocumentIds ===
+        'function'
+    ) {
+      const synapseDocIds: string[] = [];
+      for (const rawSyn of bodyRecord.synapses) {
+        if (!rawSyn || typeof rawSyn !== 'object' || Array.isArray(rawSyn)) {
+          continue;
+        }
+        const tDocId =
+          typeof (rawSyn as Record<string, unknown>).target_document_id ===
+          'string'
+            ? (
+                (rawSyn as Record<string, unknown>).target_document_id as string
+              ).trim()
+            : '';
+        if (tDocId) synapseDocIds.push(tDocId);
+      }
+      if (synapseDocIds.length > 0) {
+        const synResolutions =
+          await this.resolveContinuumSourcesBatchFailClosed({
+            session,
+            projectIds: [targetProjectId],
+            sagDocumentIds: synapseDocIds,
+          });
+        let removedCrossDoc = 0;
+        const filteredSynapses = bodyRecord.synapses.filter((rawSyn) => {
+          if (!rawSyn || typeof rawSyn !== 'object' || Array.isArray(rawSyn)) {
+            return false;
+          }
+          const synRec = rawSyn as Record<string, unknown>;
+          const tDocId =
+            typeof synRec.target_document_id === 'string'
+              ? synRec.target_document_id.trim()
+              : '';
+          if (
+            tDocId &&
+            this.isContinuumResolutionHidden(synResolutions.get(tDocId))
+          ) {
+            if (synRec.cross_document === true) {
+              removedCrossDoc += 1;
+            }
+            return false;
+          }
+          return true;
+        });
+        if (filteredSynapses.length !== bodyRecord.synapses.length) {
+          sanitizedBody = {
+            ...bodyRecord,
+            synapses: filteredSynapses,
+            ...(typeof bodyRecord.cross_doc_synapse_count === 'number' &&
+            Number.isFinite(bodyRecord.cross_doc_synapse_count) &&
+            removedCrossDoc > 0
+              ? {
+                  cross_doc_synapse_count: Math.max(
+                    0,
+                    bodyRecord.cross_doc_synapse_count - removedCrossDoc,
+                  ),
+                }
+              : {}),
+          };
+        }
+      }
+    }
+
+    if (resolution.outcome === 'NOT_CONTINUUM_SOURCE') {
+      return sanitizedBody;
+    }
+
+    return {
+      ...sanitizedBody,
+      continuumSource: resolution.source,
+    };
   }
 
   async resolveKnowledgeUniverseReferences(
@@ -1643,10 +2192,9 @@ export class AiChatService {
       block_id?: string | null;
     }>,
   ): Promise<unknown> {
-    const { bearerHeaders, cacheKey } = await this.resolveSagSession(
-      headers,
-      projectId,
-    );
+    const session = await this.resolveSagSession(headers, projectId);
+    const { bearerHeaders, cacheKey } = session;
+    let body: unknown;
     try {
       const result = await this.aiEngine.request<unknown>({
         path: '/api/v1/universe/knowledge/resolve',
@@ -1654,11 +2202,48 @@ export class AiChatService {
         headers: bearerHeaders,
         body: { references },
       });
-      return result.body;
+      body = result.body;
     } catch (error) {
       this.evictSessionIfAuthOrTransportError(cacheKey, error);
       throw error;
     }
+
+    if (
+      body &&
+      typeof body === 'object' &&
+      !Array.isArray(body) &&
+      Array.isArray((body as Record<string, unknown>).matches)
+    ) {
+      const bodyRecord = body as Record<string, unknown>;
+      const allowedSet = new Set(
+        (session.resolvedProjectId === AI_CHAT_ALL_PROJECTS_ID
+          ? session.allowedProjectIds
+          : [session.resolvedProjectId]
+        ).map((id) => id.toLowerCase()),
+      );
+      const filteredMatches = (bodyRecord.matches as unknown[]).filter(
+        (entry) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            return false;
+          }
+          const matchProjectId =
+            typeof (entry as Record<string, unknown>).project_id === 'string'
+              ? ((entry as Record<string, unknown>).project_id as string)
+                  .trim()
+                  .toLowerCase()
+              : '';
+          if (!matchProjectId) return true;
+          return allowedSet.has(matchProjectId);
+        },
+      );
+      if (filteredMatches.length !== (bodyRecord.matches as unknown[]).length) {
+        return {
+          ...bodyRecord,
+          matches: filteredMatches,
+        };
+      }
+    }
+    return body;
   }
 
   async searchKnowledge(
@@ -1783,10 +2368,8 @@ export class AiChatService {
       }
     }
 
-    const { bearerHeaders, cacheKey } = await this.resolveSagSession(
-      headers,
-      input.projectId,
-    );
+    const session = await this.resolveSagSession(headers, input.projectId);
+    const { bearerHeaders, cacheKey } = session;
 
     let result: { status: number; body: Record<string, unknown> };
     try {
@@ -1911,24 +2494,94 @@ export class AiChatService {
       ];
     });
 
+    let filteredSections = sections;
+    let filteredCitations = citations;
+    let aclFilteredCount = 0;
+
+    if (
+      this.workNotes &&
+      (typeof this.workNotes.resolveContinuumSourcesBySagDocumentIds ===
+        'function' ||
+        typeof this.workNotes.resolveContinuumSourceBySagDocumentId ===
+          'function')
+    ) {
+      const searchDocIds: string[] = [];
+      const versionHints = new Map<string, number>();
+      for (const sec of sections) {
+        const docId = sec.documentId?.trim();
+        if (docId) {
+          searchDocIds.push(docId);
+          if (typeof sec.versionNo === 'number' && sec.versionNo >= 1) {
+            versionHints.set(docId, sec.versionNo);
+          }
+        }
+      }
+      for (const cit of citations) {
+        const docId = cit.documentId.trim();
+        if (docId) {
+          searchDocIds.push(docId);
+          if (typeof cit.versionNo === 'number' && cit.versionNo >= 1) {
+            versionHints.set(docId, cit.versionNo);
+          }
+        }
+      }
+      if (searchDocIds.length > 0) {
+        const scopeProjectIds =
+          session.resolvedProjectId === AI_CHAT_ALL_PROJECTS_ID
+            ? session.allowedProjectIds
+            : [session.resolvedProjectId];
+        const resolutions = await this.resolveContinuumSourcesBatchFailClosed({
+          session,
+          projectIds: scopeProjectIds,
+          sagDocumentIds: searchDocIds,
+          sagVersionNosByDocumentId: versionHints,
+        });
+        filteredSections = sections.filter((sec) => {
+          const docId = sec.documentId?.trim();
+          if (!docId) return true;
+          return !this.isContinuumResolutionHidden(resolutions.get(docId));
+        });
+        filteredCitations = citations.filter((cit) => {
+          const docId = cit.documentId.trim();
+          if (!docId) return true;
+          return !this.isContinuumResolutionHidden(resolutions.get(docId));
+        });
+        aclFilteredCount =
+          sections.length -
+          filteredSections.length +
+          (citations.length - filteredCitations.length);
+      }
+    }
+
     return {
       query: typeof payload.query === 'string' ? payload.query : trimmedQuery,
-      summary: typeof payload.summary === 'string' ? payload.summary : '',
+      summary:
+        aclFilteredCount > 0
+          ? ''
+          : typeof payload.summary === 'string'
+            ? payload.summary
+            : '',
       answerStatus:
-        typeof payload.answer_status === 'string'
-          ? payload.answer_status
-          : 'skipped',
+        aclFilteredCount > 0
+          ? filteredSections.length === 0
+            ? 'no_answer'
+            : 'skipped'
+          : typeof payload.answer_status === 'string'
+            ? payload.answer_status
+            : 'skipped',
       noAnswerReason:
         typeof payload.no_answer_reason === 'string'
           ? payload.no_answer_reason
           : null,
-      degraded: Boolean(payload.degraded),
+      degraded: Boolean(payload.degraded) || aclFilteredCount > 0,
       degradedReason:
-        typeof payload.degraded_reason === 'string'
-          ? payload.degraded_reason
-          : null,
-      sections,
-      citations,
+        aclFilteredCount > 0
+          ? 'ACL_FILTERED'
+          : typeof payload.degraded_reason === 'string'
+            ? payload.degraded_reason
+            : null,
+      sections: filteredSections,
+      citations: filteredCitations,
     };
   }
 

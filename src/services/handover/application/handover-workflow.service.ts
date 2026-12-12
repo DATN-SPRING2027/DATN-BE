@@ -23,6 +23,7 @@ import { HandoverTaskAssignmentService } from '../../task/workspace/handover-tas
 import { RedisService } from '../infrastructure/redis/redis.service';
 import { HandoverAiService } from './handover-ai.service';
 import {
+  canonicalizeJson,
   collectItemDependencyRefs,
   computeCommandFingerprint,
   computeDependencyFingerprint,
@@ -35,14 +36,19 @@ import {
   projectRevisionItemForViewer,
   resolveHandoverCapabilities,
   resolveItemBindingState,
+  sha256Hex,
   sourceRefKey,
+  type CompletionBlocker,
 } from './handover.domain';
 import { HandoverRepository } from './handover.repository';
 import { HandoverSourcesService } from './handover-sources.service';
 import { HandoverTransferService } from './handover-transfer.service';
 import type {
+  AutoBundlePreflightDto,
   CitationDto,
   DepartingMemberPreviewDto,
+  DepartingMemberSourceDto,
+  DepartingMemberTaskDto,
   DraftItemDto,
   DraftProjectionDto,
   EvidenceReceiptDto,
@@ -56,10 +62,25 @@ import type {
   HandoverQaPackageContext,
   HandoverReadinessSummaryDto,
   HandoverRequestHeaders,
+  HandoverSourceKnowledgeAvailabilityDto,
+  HandoverSourceKnowledgeIndexState,
+  HandoverSourceKnowledgeProjection,
   HandoverSummaryDto,
   HandoverSummaryProgressDto,
   ItemEvidenceDetailDto,
   JobDto,
+  PostAcceptanceLifecycleStage,
+  PostAcceptanceNextAction,
+  PostAcceptanceSafeConflictCode,
+  PostAcceptanceTaskAssigneeScope,
+  PostAcceptanceTaskTransferState,
+  PostAcceptanceWorkspaceDto,
+  PostAcceptanceWorkspaceFollowUpItemDto,
+  PostAcceptanceWorkspaceTaskItemDto,
+  PreflightExcludedSourceDto,
+  PreflightIssueDto,
+  PreflightMissingNoteTaskDto,
+  PreflightSourceExclusionReason,
   ReceiptDto,
   RevisionProjectionDto,
   SourceCandidatesDto,
@@ -85,10 +106,12 @@ import {
   parseRequiredIfMatch,
   validateAcceptRequest,
   validateAcknowledgeRequest,
+  validateAutoBundlePreflightRequest,
   validateAutoBundleRequest,
   validateCancelRequest,
   validateCompleteRequest,
   validateCreateHandover,
+  validateDepartingPreviewPreflightRequest,
   validateDraftRequest,
   validateGenerateRequest,
   validateIdempotencyKeyHeader,
@@ -111,6 +134,70 @@ import {
 
 const LEGACY_AUTO_BUNDLE = 'AUTO_BUNDLED_AND_PUBLISHED';
 const SAFE_AUTO_BUNDLE = 'AUTO_BUNDLE_SAFE_V2';
+
+const CRITICAL_OR_HIGH_PRIORITIES = new Set([
+  'CRITICAL',
+  'URGENT',
+  'HIGH',
+  'P0',
+  'P1',
+]);
+
+const ALLOWED_SAFE_BLOCKER_CODES = new Set([
+  'HANDOVER_NOT_OPEN',
+  'SUCCESSOR_NOT_ASSIGNED',
+  'NO_PUBLISHED_REVISION',
+  'PACKAGE_NOT_ACCEPTED_BY_CURRENT_SUCCESSOR',
+  'REQUIRED_ITEM_DEPENDENCY_UNAVAILABLE',
+  'REQUIRED_ITEM_SOURCE_OUTDATED',
+  'REQUIRED_ITEM_GAP_REMAINS',
+  'REQUIRED_ITEM_NOT_UNDERSTOOD',
+  'REQUIRED_ITEM_EVIDENCE_UNAPPROVED',
+  'OPTIONAL_ITEM_UNRESOLVED_WITHOUT_EXCEPTION',
+  'TASK_TRANSFER_PENDING',
+  'TASK_TRANSFER_DISPATCHED',
+  'TASK_TRANSFER_UNKNOWN',
+  'TASK_TRANSFER_PARTIAL',
+  'TASK_TRANSFER_CONFLICT',
+  'SELECTED_TASK_TRANSFER_NOT_CONFIRMED',
+  'SELECTED_TASK_NOT_FOUND',
+  'SELECTED_TASK_ASSIGNEE_DRIFTED',
+]);
+
+type ExtendedEvaluatedHandoverSource = EvaluatedHandoverSource & {
+  isRevoked?: boolean;
+  knowledgeIndexState?: HandoverSourceKnowledgeIndexState;
+  knowledgeAvailability?: HandoverSourceKnowledgeAvailabilityDto;
+};
+
+type LiveTaskSnapshot = {
+  exists: boolean;
+  version: number | null;
+  assigneeId: string | null;
+  status: string | null;
+  key?: string | null;
+  title?: string | null;
+  priority?: string | null;
+  dueDate?: string | null;
+};
+
+interface EvaluatedAutoBundlePreflightResult {
+  preflight: AutoBundlePreflightDto;
+  selectedTasks: StoredHandoverTaskRef[];
+  taskDescriptions: string[];
+  normalizedSelectedSources: SourceRefDto[];
+  itemSources: SourceRefDto[];
+  itemCitations: CitationDto[];
+  sourceLines: string[];
+  noteCounts: Map<string, number>;
+  sourceRecipientStatus: Map<
+    string,
+    {
+      recipientReadable: boolean;
+      recipientExclusionReason?: PreflightSourceExclusionReason;
+    }
+  >;
+}
 
 type HandoverRateLimitBucket = 'read' | 'mutate' | 'ai' | 'preview';
 
@@ -322,6 +409,63 @@ export class HandoverWorkflowService {
       unique.map((v) => this.sourcesService.evaluateSourceRefsMap(v, refs)),
     );
     return mapIdx.map((idx) => uniqueResults[idx]);
+  }
+
+  private isEvaluatedSourceRevoked(
+    ev: EvaluatedHandoverSource | undefined,
+  ): boolean {
+    if (!ev) return false;
+    const ext = ev as ExtendedEvaluatedHandoverSource;
+    return (
+      ext.isRevoked === true ||
+      ext.knowledgeIndexState === 'REVOKED' ||
+      ext.knowledgeAvailability?.indexState === 'REVOKED'
+    );
+  }
+
+  private extractKnowledgeProjection(
+    ev: EvaluatedHandoverSource | undefined,
+  ): HandoverSourceKnowledgeProjection {
+    if (!ev) return {};
+    const ext = ev as ExtendedEvaluatedHandoverSource;
+    const indexState: HandoverSourceKnowledgeIndexState | undefined =
+      ext.isRevoked === true
+        ? 'REVOKED'
+        : (ext.knowledgeIndexState ?? ext.knowledgeAvailability?.indexState);
+    return {
+      ...(indexState ? { knowledgeIndexState: indexState } : {}),
+      ...(ext.knowledgeAvailability
+        ? { knowledgeAvailability: ext.knowledgeAvailability }
+        : {}),
+    };
+  }
+
+  private enforceRevokedFailClosed(
+    map: Map<string, EvaluatedHandoverSource>,
+  ): Map<string, EvaluatedHandoverSource> {
+    let hasRevoked = false;
+    for (const ev of map.values()) {
+      if (this.isEvaluatedSourceRevoked(ev) && (ev.eligible || ev.readable)) {
+        hasRevoked = true;
+        break;
+      }
+    }
+    if (!hasRevoked) return map;
+    const sanitized = new Map<string, EvaluatedHandoverSource>();
+    for (const [key, ev] of map.entries()) {
+      if (this.isEvaluatedSourceRevoked(ev)) {
+        sanitized.set(key, {
+          ...ev,
+          eligible: false,
+          readable: false,
+          title: '',
+          excerpts: [],
+        });
+      } else {
+        sanitized.set(key, ev);
+      }
+    }
+    return sanitized;
   }
 
   private async resolveActor(
@@ -865,8 +1009,14 @@ export class HandoverWorkflowService {
       departingUserId,
       successorUserId,
       search,
+      taskId,
+      sourceKind,
+      sourceId,
     } = parseHandoverListQuery(query);
-    if (participantRole && !actor.isProjectMember) {
+    if (
+      (participantRole || taskId || sourceKind || sourceId) &&
+      !actor.isProjectMember
+    ) {
       throw new ForbiddenException({
         code: 'HANDOVER_FORBIDDEN',
         message: 'Active project membership is required.',
@@ -927,6 +1077,158 @@ export class HandoverWorkflowService {
       andClauses.push({
         title: { $regex: escapedSearch, $options: 'i' },
       });
+    }
+    if (taskId) {
+      const taskObjId = new Types.ObjectId(taskId);
+      let revisionHandoverIds: Types.ObjectId[] = [];
+      if (typeof this.repository.revisions?.find === 'function') {
+        const revMatches = await this.repository.revisions
+          .find({
+            schemaVersion: 2,
+            organizationId: orgObj,
+            projectId: projObj,
+            'selectedTasks.taskId': taskObjId,
+          })
+          .select({ handoverId: 1 })
+          .lean<Array<{ handoverId: Types.ObjectId }>>()
+          .exec();
+        revisionHandoverIds = revMatches.map((r) => r.handoverId);
+      }
+      andClauses.push(
+        revisionHandoverIds.length > 0
+          ? {
+              $or: [
+                { 'selectedTasks.taskId': taskObjId },
+                { _id: { $in: revisionHandoverIds } },
+              ],
+            }
+          : { 'selectedTasks.taskId': taskObjId },
+      );
+    }
+    if (sourceKind || sourceId) {
+      const sourceClause: Record<string, unknown> =
+        sourceKind && sourceId
+          ? {
+              selectedSources: {
+                $elemMatch: { kind: sourceKind, id: sourceId },
+              },
+            }
+          : sourceId
+            ? { 'selectedSources.id': sourceId }
+            : { 'selectedSources.kind': sourceKind };
+      const refMatchesFilter = (ref: SourceRefDto): boolean =>
+        (!sourceKind || ref.kind === sourceKind) &&
+        (!sourceId || ref.id.toLowerCase() === sourceId);
+
+      const [matchedHandovers, matchedRevisions] = await Promise.all([
+        this.repository.handovers
+          .find({
+            schemaVersion: 2,
+            organizationId: orgObj,
+            projectId: projObj,
+            ...sourceClause,
+          })
+          .select({ _id: 1, selectedSources: 1 })
+          .lean<
+            Array<{ _id: Types.ObjectId; selectedSources?: SourceRefDto[] }>
+          >()
+          .exec(),
+        typeof this.repository.revisions?.find === 'function'
+          ? this.repository.revisions
+              .find({
+                schemaVersion: 2,
+                organizationId: orgObj,
+                projectId: projObj,
+                ...sourceClause,
+              })
+              .select({ handoverId: 1, selectedSources: 1 })
+              .lean<
+                Array<{
+                  handoverId: Types.ObjectId;
+                  selectedSources?: SourceRefDto[];
+                }>
+              >()
+              .exec()
+          : Promise.resolve([]),
+      ]);
+
+      const refsByHandoverId = new Map<string, SourceRefDto[]>();
+      const uniqueMatchedRefs = new Map<string, SourceRefDto>();
+      const registerMatchedRefs = (
+        handoverIdObj: Types.ObjectId,
+        sources: readonly SourceRefDto[] | undefined,
+      ) => {
+        if (!sources || sources.length === 0) return;
+        const hex = handoverIdObj.toHexString();
+        for (const ref of sources) {
+          if (!refMatchesFilter(ref)) continue;
+          const key = sourceRefKey(ref);
+          uniqueMatchedRefs.set(key, ref);
+          const list = refsByHandoverId.get(hex);
+          if (list) list.push(ref);
+          else refsByHandoverId.set(hex, [ref]);
+        }
+      };
+
+      for (const row of matchedHandovers) {
+        registerMatchedRefs(row._id, row.selectedSources);
+      }
+      for (const row of matchedRevisions) {
+        registerMatchedRefs(row.handoverId, row.selectedSources);
+      }
+
+      if (uniqueMatchedRefs.size === 0) {
+        return {
+          body: { data: [], nextCursor: null },
+          etag: formatHandoverEtag(actor.projectId, 1),
+        };
+      }
+
+      const viewer: HandoverSourceViewer = {
+        organizationId: actor.organizationId,
+        projectId: actor.projectId,
+        userId: actor.userId,
+        isProjectMember: actor.isProjectMember,
+        isProjectLeader: actor.isProjectLeader,
+      };
+      const hasSourceEvaluator =
+        typeof this.sourcesService?.evaluateSourceRefsMapForViewers ===
+          'function' ||
+        typeof this.sourcesService?.evaluateSourceRefsMap === 'function';
+      const [rawViewerSourceMap] = hasSourceEvaluator
+        ? await this.evaluateSourceRefsForViewers(
+            [viewer],
+            [...uniqueMatchedRefs.values()],
+          )
+        : [new Map<string, EvaluatedHandoverSource>()];
+      const viewerSourceMap = this.enforceRevokedFailClosed(
+        rawViewerSourceMap ?? new Map<string, EvaluatedHandoverSource>(),
+      );
+
+      const readableHandoverIds: Types.ObjectId[] = [];
+      for (const [handoverHex, refs] of refsByHandoverId.entries()) {
+        const hasReadableMatch = refs.some((ref) => {
+          const ev = viewerSourceMap.get(sourceRefKey(ref));
+          return Boolean(
+            ev &&
+            ev.eligible &&
+            ev.readable &&
+            !this.isEvaluatedSourceRevoked(ev),
+          );
+        });
+        if (hasReadableMatch) {
+          readableHandoverIds.push(new Types.ObjectId(handoverHex));
+        }
+      }
+
+      if (readableHandoverIds.length === 0) {
+        return {
+          body: { data: [], nextCursor: null },
+          etag: formatHandoverEtag(actor.projectId, 1),
+        };
+      }
+
+      andClauses.push({ _id: { $in: readableHandoverIds } });
     }
 
     if (cursor) {
@@ -1318,21 +1620,13 @@ export class HandoverWorkflowService {
     requiredPendingCount: number;
     canComplete: boolean;
     packageAccepted: boolean;
+    acceptances: StoredAcceptanceDoc[];
+    transfers: StoredOperationDoc[];
     children: StoredOperationDoc[];
     followUps: StoredFollowUpDoc[];
-    liveTaskStateMap?: Map<
-      string,
-      {
-        exists: boolean;
-        version: number | null;
-        assigneeId: string | null;
-        status: string | null;
-        key?: string | null;
-        title?: string | null;
-        priority?: string | null;
-        dueDate?: string | null;
-      }
-    >;
+    readinessBlockers: CompletionBlocker[];
+    provenanceUnverifiedCount: number;
+    liveTaskStateMap?: Map<string, LiveTaskSnapshot>;
     viewerSourceMap: Map<string, EvaluatedHandoverSource>;
     hasFullContentReadAccess: boolean;
   }> {
@@ -1517,18 +1811,21 @@ export class HandoverWorkflowService {
         : Promise.resolve(undefined),
     ]);
 
-    const viewerSourceMap =
+    const viewerSourceMap = this.enforceRevokedFailClosed(
       viewerBatchIdx >= 0
         ? (sourceMaps[viewerBatchIdx] ??
-          new Map<string, EvaluatedHandoverSource>())
-        : new Map<string, EvaluatedHandoverSource>();
-    const leaderSourceMap =
-      sourceMaps[leaderBatchIdx] ?? new Map<string, EvaluatedHandoverSource>();
-    const successorSourceMap =
+            new Map<string, EvaluatedHandoverSource>())
+        : new Map<string, EvaluatedHandoverSource>(),
+    );
+    const leaderSourceMap = this.enforceRevokedFailClosed(
+      sourceMaps[leaderBatchIdx] ?? new Map<string, EvaluatedHandoverSource>(),
+    );
+    const successorSourceMap = this.enforceRevokedFailClosed(
       successorBatchIdx >= 0
         ? (sourceMaps[successorBatchIdx] ??
-          new Map<string, EvaluatedHandoverSource>())
-        : new Map<string, EvaluatedHandoverSource>();
+            new Map<string, EvaluatedHandoverSource>())
+        : new Map<string, EvaluatedHandoverSource>(),
+    );
 
     const reviewByItem = new Map(
       input.revision.reviews.map((r) => [r.itemId.toHexString(), r]),
@@ -1557,12 +1854,24 @@ export class HandoverWorkflowService {
       });
       const contentReview =
         reviewByItem.get(itemHex)?.decision ?? 'GAP_REMAINS';
-      return projectRevisionItemForViewer({
+      const projected = projectRevisionItemForViewer({
         item,
         contentReviewDecision: contentReview,
         bindingState,
         viewerSourceMap,
       });
+      if (projected.access !== 'AVAILABLE') {
+        return projected;
+      }
+      return {
+        ...projected,
+        sources: projected.sources.map((src) => {
+          const proj = this.extractKnowledgeProjection(
+            viewerSourceMap.get(sourceRefKey(src)),
+          );
+          return Object.keys(proj).length > 0 ? { ...src, ...proj } : src;
+        }),
+      };
     });
 
     const readiness = evaluateCompletionReadiness({
@@ -1595,8 +1904,12 @@ export class HandoverWorkflowService {
         readiness.canComplete &&
         provenance.unverified.size === 0,
       packageAccepted: readiness.packageAccepted,
+      acceptances,
+      transfers,
       children,
       followUps,
+      readinessBlockers: readiness.blockers,
+      provenanceUnverifiedCount: provenance.unverified.size,
       liveTaskStateMap,
       viewerSourceMap,
       hasFullContentReadAccess,
@@ -1709,14 +2022,24 @@ export class HandoverWorkflowService {
         ? Promise.resolve([])
         : this.sourcesService
             .discoverDepartingMemberFullScope(actor, actor.userId, taskIds)
-            .then(({ sources }) =>
-              sources.map(({ kind, id, version, title }) => ({
-                kind,
-                id,
-                version,
-                title,
-                isCurrent: true,
-              })),
+            .then(({ sources, evaluatedMap }) =>
+              sources.flatMap(({ kind, id, version, title }) => {
+                const ev = evaluatedMap.get(
+                  sourceRefKey({ kind, id, version }),
+                );
+                if (this.isEvaluatedSourceRevoked(ev)) return [];
+                const proj = this.extractKnowledgeProjection(ev);
+                return [
+                  {
+                    kind,
+                    id,
+                    version,
+                    title,
+                    isCurrent: true,
+                    ...(Object.keys(proj).length > 0 ? proj : {}),
+                  },
+                ];
+              }),
             ),
       taskIds.length === 0
         ? Promise.resolve(new Map<string, number>())
@@ -1778,9 +2101,23 @@ export class HandoverWorkflowService {
     const sources =
       revision?.selectedSources.flatMap((ref) => {
         const source = sourceMap.get(sourceRefKey(ref));
-        return source?.eligible && source.readable
-          ? [{ ...ref, title: source.title, isCurrent: source.isCurrent }]
-          : [];
+        if (
+          !source ||
+          !source.eligible ||
+          !source.readable ||
+          this.isEvaluatedSourceRevoked(source)
+        ) {
+          return [];
+        }
+        const proj = this.extractKnowledgeProjection(source);
+        return [
+          {
+            ...ref,
+            title: source.title,
+            isCurrent: source.isCurrent,
+            ...(Object.keys(proj).length > 0 ? proj : {}),
+          },
+        ];
       }) ?? draftSources;
     return {
       role,
@@ -1847,23 +2184,13 @@ export class HandoverWorkflowService {
     let requiredPendingCount = 0;
     let canComplete = false;
     let packageAccepted = false;
+    let preloadedAcceptances: StoredAcceptanceDoc[] = [];
+    let preloadedTransfers: StoredOperationDoc[] = [];
     let preloadedChildren: StoredOperationDoc[] | undefined;
     let preloadedFollowUps: StoredFollowUpDoc[] = [];
-    let preloadedLiveTasks:
-      | Map<
-          string,
-          {
-            exists: boolean;
-            version: number | null;
-            assigneeId: string | null;
-            status: string | null;
-            key?: string | null;
-            title?: string | null;
-            priority?: string | null;
-            dueDate?: string | null;
-          }
-        >
-      | undefined;
+    let preloadedReadinessBlockers: CompletionBlocker[] = [];
+    let provenanceUnverifiedCount = 0;
+    let preloadedLiveTasks: Map<string, LiveTaskSnapshot> | undefined;
     let preloadedViewerSources:
       Map<string, EvaluatedHandoverSource> | undefined;
     const actorLower = actor.userId.toLowerCase();
@@ -1896,8 +2223,12 @@ export class HandoverWorkflowService {
         requiredPendingCount = built.requiredPendingCount;
         canComplete = built.canComplete;
         packageAccepted = built.packageAccepted;
+        preloadedAcceptances = built.acceptances;
+        preloadedTransfers = built.transfers;
         preloadedChildren = built.children;
         preloadedFollowUps = built.followUps;
+        preloadedReadinessBlockers = built.readinessBlockers;
+        provenanceUnverifiedCount = built.provenanceUnverifiedCount;
         preloadedLiveTasks = built.liveTaskStateMap;
         preloadedViewerSources = built.viewerSourceMap;
         hasFullContentReadAccess = built.hasFullContentReadAccess;
@@ -2048,7 +2379,12 @@ export class HandoverWorkflowService {
       if (currentRevision && preloadedViewerSources) {
         for (const ref of currentRevision.selectedSources) {
           const ev = preloadedViewerSources.get(sourceRefKey(ref));
-          if (!ev || !ev.eligible || !ev.readable) {
+          if (
+            !ev ||
+            !ev.eligible ||
+            !ev.readable ||
+            this.isEvaluatedSourceRevoked(ev)
+          ) {
             revokedSourceCount += 1;
           } else if (!ev.isCurrent) {
             driftedSourceCount += 1;
@@ -2068,6 +2404,37 @@ export class HandoverWorkflowService {
         revokedSourceCount,
       };
     }
+
+    const isLeaderOrCurrentSuccessor =
+      actor.isProjectMember &&
+      (actor.isProjectLeader ||
+        handover.successorUserId?.toLowerCase() === actorLower);
+    let postAcceptanceWorkspace: PostAcceptanceWorkspaceDto | undefined;
+    let taskTransferSummary: HandoverDetailDto['taskTransfer'];
+    if (currentRevision && publishedRevision && isLeaderOrCurrentSuccessor) {
+      const builtWorkspace = this.buildPostAcceptanceWorkspace({
+        actor,
+        handover,
+        currentRevision,
+        publishedRevision,
+        packageAccepted,
+        canComplete,
+        requiredPendingCount,
+        verified,
+        acceptances: preloadedAcceptances,
+        transfers: preloadedTransfers,
+        children: preloadedChildren ?? [],
+        followUps: preloadedFollowUps,
+        readinessBlockers: preloadedReadinessBlockers,
+        provenanceUnverifiedCount,
+        liveTaskStateMap: preloadedLiveTasks,
+        viewerSourceMap: preloadedViewerSources,
+        noteCounts: preloadedNoteCounts,
+      });
+      postAcceptanceWorkspace = builtWorkspace.workspace;
+      taskTransferSummary = builtWorkspace.taskTransfer;
+    }
+
     const etagVer = etagVersionOverride ?? handover.version;
     return {
       body: {
@@ -2077,18 +2444,500 @@ export class HandoverWorkflowService {
         requiredPendingCount,
         canComplete,
         ...(participantView ? { participantView } : {}),
-        ...(actor.isProjectLeader && currentRevision
-          ? {
-              taskTransfer: {
-                selectedCount: currentRevision.selectedTasks.length,
-                verifiedCount: verified.size,
-              },
-            }
-          : {}),
+        ...(taskTransferSummary ? { taskTransfer: taskTransferSummary } : {}),
         ...(qaSourceScope ? { qaSourceScope } : {}),
         ...(readinessSummary ? { readinessSummary } : {}),
+        ...(postAcceptanceWorkspace ? { postAcceptanceWorkspace } : {}),
       },
       etag: formatHandoverEtag(handover._id.toHexString(), etagVer),
+    };
+  }
+
+  private mapSafeTaskConflictCode(
+    rawCode: string | null | undefined,
+    liveAssigneeScope: PostAcceptanceTaskAssigneeScope,
+  ): PostAcceptanceSafeConflictCode {
+    if (rawCode === 'TASK_NOT_FOUND' || liveAssigneeScope === 'UNAVAILABLE') {
+      return 'TASK_NOT_FOUND';
+    }
+    if (
+      rawCode === 'TASK_REASSIGNED_AFTER_DISPATCH' ||
+      liveAssigneeScope === 'THIRD_PARTY'
+    ) {
+      return 'TASK_REASSIGNED_AFTER_DISPATCH';
+    }
+    if (rawCode === 'TASK_VERSION_CONFLICT' || rawCode === 'VERSION_CONFLICT') {
+      return 'TASK_VERSION_CONFLICT';
+    }
+    return 'SELECTED_TASK_ASSIGNEE_DRIFTED';
+  }
+
+  private buildPostAcceptanceWorkspace(input: {
+    actor: HandoverProjectActorContext;
+    handover: StoredHandoverDoc;
+    currentRevision: StoredRevisionDoc;
+    publishedRevision: RevisionProjectionDto;
+    packageAccepted: boolean;
+    canComplete: boolean;
+    requiredPendingCount: number;
+    verified: Map<string, 'TRANSFERRED' | 'ALREADY_ASSIGNED'>;
+    acceptances: readonly StoredAcceptanceDoc[];
+    transfers: readonly StoredOperationDoc[];
+    children: readonly StoredOperationDoc[];
+    followUps: readonly StoredFollowUpDoc[];
+    readinessBlockers: readonly CompletionBlocker[];
+    provenanceUnverifiedCount: number;
+    liveTaskStateMap?: Map<string, LiveTaskSnapshot>;
+    viewerSourceMap?: Map<string, EvaluatedHandoverSource>;
+    noteCounts?: Map<string, number>;
+  }): {
+    workspace: PostAcceptanceWorkspaceDto;
+    taskTransfer: NonNullable<HandoverDetailDto['taskTransfer']>;
+  } {
+    const revHex = input.currentRevision._id.toHexString();
+    const actorLower = input.actor.userId.toLowerCase();
+    const departingLower = input.handover.departingUserId.toLowerCase();
+    const leaderLower = input.handover.assignedLeaderId.toLowerCase();
+    const succLower = input.handover.successorUserId?.toLowerCase() ?? null;
+    const isCurrentSuccessor = succLower !== null && actorLower === succLower;
+
+    // 1. Strict acceptance binding to current (revisionId, successorUserId, assignmentVersion)
+    const matchingPkgAcceptance = succLower
+      ? input.acceptances
+          .filter(
+            (a) =>
+              a.kind === 'PACKAGE' &&
+              a.decision === 'ACCEPTED' &&
+              a.revisionId.toHexString() === revHex &&
+              a.successorUserId.toLowerCase() === succLower &&
+              a.assignmentVersion === input.handover.assignmentVersion,
+          )
+          .sort((a, b) => b.sequence - a.sequence)[0]
+      : undefined;
+
+    const accepted = Boolean(input.packageAccepted && matchingPkgAcceptance);
+    const acceptance = {
+      accepted,
+      acceptedAt: matchingPkgAcceptance?.occurredAt
+        ? matchingPkgAcceptance.occurredAt.toISOString()
+        : null,
+      revisionId: revHex,
+      revisionNumber: input.currentRevision.number,
+      assignmentVersion: Math.max(1, input.handover.assignmentVersion),
+    };
+
+    // 2. Per-task live + transfer child projection (fixes A10 silent drop with zero unauthorized third-party leakage)
+    const childrenByTaskId = new Map<string, StoredOperationDoc[]>();
+    for (const child of input.children) {
+      if (
+        !child.taskIntent?.taskId ||
+        child.revisionId?.toHexString() !== revHex ||
+        child.assignmentVersion !== input.handover.assignmentVersion ||
+        !succLower ||
+        child.successorUserId?.toLowerCase() !== succLower
+      ) {
+        continue;
+      }
+      const taskHex = child.taskIntent.taskId.toHexString();
+      const list = childrenByTaskId.get(taskHex);
+      if (list) list.push(child);
+      else childrenByTaskId.set(taskHex, [child]);
+    }
+    for (const list of childrenByTaskId.values()) {
+      list.sort((a, b) =>
+        b._id.toHexString().localeCompare(a._id.toHexString()),
+      );
+    }
+
+    const taskItems: PostAcceptanceWorkspaceTaskItemDto[] =
+      input.currentRevision.selectedTasks.map((selected) => {
+        const taskId = selected.taskId.toHexString();
+        const live =
+          input.liveTaskStateMap?.get(taskId) ??
+          input.liveTaskStateMap?.get(taskId.toLowerCase());
+        const liveAssigneeLower = live?.assigneeId?.toLowerCase() ?? null;
+
+        let liveAssigneeScope: PostAcceptanceTaskAssigneeScope;
+        if (!live || !live.exists) {
+          liveAssigneeScope = 'UNAVAILABLE';
+        } else if (!liveAssigneeLower) {
+          liveAssigneeScope = 'UNASSIGNED';
+        } else if (succLower && liveAssigneeLower === succLower) {
+          liveAssigneeScope = 'SUCCESSOR';
+        } else if (liveAssigneeLower === departingLower) {
+          liveAssigneeScope = 'DEPARTING';
+        } else {
+          liveAssigneeScope = 'THIRD_PARTY';
+        }
+
+        const ownedBySuccessor = Boolean(
+          live?.exists && succLower && liveAssigneeLower === succLower,
+        );
+        const taskChildren = childrenByTaskId.get(taskId) ?? [];
+        const verifiedDisp = input.verified.get(taskId);
+        const committedChild = taskChildren.find(
+          (c) =>
+            c.state === 'COMMITTED' && c.taskOutcome?.state === 'COMMITTED',
+        );
+        const pendingChild = taskChildren.find(
+          (c) => c.state === 'PENDING' || c.state === 'DISPATCHED',
+        );
+        const unknownChild = taskChildren.find((c) => c.state === 'UNKNOWN');
+        const latestChild = taskChildren[0];
+
+        let transferState: PostAcceptanceTaskTransferState;
+        let safeConflictCode: PostAcceptanceSafeConflictCode | undefined;
+
+        if (verifiedDisp === 'ALREADY_ASSIGNED' && ownedBySuccessor) {
+          transferState = 'ALREADY_ASSIGNED';
+        } else if (verifiedDisp === 'TRANSFERRED' && ownedBySuccessor) {
+          transferState = 'COMMITTED';
+        } else if (!live || !live.exists) {
+          transferState = 'CONFLICT';
+          safeConflictCode = 'TASK_NOT_FOUND';
+        } else if (pendingChild) {
+          transferState = 'PENDING';
+        } else if (unknownChild) {
+          transferState = 'UNKNOWN';
+        } else if (committedChild) {
+          if (!ownedBySuccessor) {
+            transferState = 'DRIFTED';
+            safeConflictCode =
+              liveAssigneeScope === 'THIRD_PARTY'
+                ? 'TASK_REASSIGNED_AFTER_DISPATCH'
+                : 'SELECTED_TASK_ASSIGNEE_DRIFTED';
+          } else {
+            transferState =
+              committedChild.taskOutcome?.taskVersion ===
+              committedChild.taskIntent?.expectedVersion
+                ? 'ALREADY_ASSIGNED'
+                : 'COMMITTED';
+          }
+        } else if (
+          latestChild &&
+          (latestChild.state === 'CONFLICT' ||
+            latestChild.state === 'FAILED' ||
+            latestChild.state === 'REJECTED')
+        ) {
+          transferState = 'CONFLICT';
+          safeConflictCode = this.mapSafeTaskConflictCode(
+            latestChild.safeErrorCode ?? latestChild.taskOutcome?.safeErrorCode,
+            liveAssigneeScope,
+          );
+        } else if (
+          liveAssigneeScope === 'THIRD_PARTY' ||
+          liveAssigneeScope === 'UNASSIGNED'
+        ) {
+          transferState = 'CONFLICT';
+          safeConflictCode = 'SELECTED_TASK_ASSIGNEE_DRIFTED';
+        } else if (
+          liveAssigneeScope === 'SUCCESSOR' &&
+          input.handover.status === 'COMPLETED'
+        ) {
+          transferState = 'ALREADY_ASSIGNED';
+        } else if (
+          liveAssigneeScope === 'DEPARTING' &&
+          (live.status === 'DONE' || live.status === 'CANCELLED')
+        ) {
+          transferState = 'SKIPPED';
+        } else {
+          transferState = 'PENDING';
+        }
+
+        // SEC-AUTH-010: Non-leader successor B must never see unauthorized third-party task title/key/status/notes.
+        const canReadTaskDetails =
+          Boolean(live?.exists) &&
+          (input.actor.isProjectLeader ||
+            liveAssigneeScope === 'SUCCESSOR' ||
+            liveAssigneeScope === 'DEPARTING');
+
+        return {
+          taskId,
+          key: canReadTaskDetails
+            ? (live?.key ?? taskId.slice(-6).toUpperCase())
+            : taskId.slice(-6).toUpperCase(),
+          title: canReadTaskDetails ? (live?.title ?? '') : '',
+          liveStatus: canReadTaskDetails ? (live?.status ?? null) : null,
+          liveAssigneeScope,
+          ownedBySuccessor,
+          transferState,
+          ...(safeConflictCode ? { safeConflictCode } : {}),
+          noteCount: canReadTaskDetails
+            ? (input.noteCounts?.get(taskId.toLowerCase()) ?? 0)
+            : 0,
+        };
+      });
+
+    const taskSummary = {
+      selectedCount: taskItems.length,
+      transferredCount: taskItems.filter((t) => t.transferState === 'COMMITTED')
+        .length,
+      pendingCount: taskItems.filter((t) => t.transferState === 'PENDING')
+        .length,
+      alreadyAssignedCount: taskItems.filter(
+        (t) => t.transferState === 'ALREADY_ASSIGNED',
+      ).length,
+      conflictCount: taskItems.filter(
+        (t) => t.transferState === 'CONFLICT' || t.transferState === 'DRIFTED',
+      ).length,
+      unknownCount: taskItems.filter((t) => t.transferState === 'UNKNOWN')
+        .length,
+      liveTerminalCount: taskItems.filter(
+        (t) => t.liveStatus === 'DONE' || t.liveStatus === 'CANCELLED',
+      ).length,
+    };
+
+    // 3. Source health (revoked sources are strictly count-only opaque — zero title/ID/excerpt leakage)
+    let readableCurrentCount = 0;
+    let driftedCount = 0;
+    let revokedCount = 0;
+    let indexedCount = 0;
+    let pendingIndexCount = 0;
+
+    for (const ref of input.currentRevision.selectedSources) {
+      const ev = input.viewerSourceMap?.get(sourceRefKey(ref));
+      if (
+        !ev ||
+        !ev.eligible ||
+        !ev.readable ||
+        this.isEvaluatedSourceRevoked(ev)
+      ) {
+        revokedCount += 1;
+        continue;
+      }
+      if (!ev.isCurrent) {
+        driftedCount += 1;
+      } else {
+        readableCurrentCount += 1;
+      }
+      const proj = this.extractKnowledgeProjection(ev);
+      if (proj.knowledgeIndexState === 'INDEXED') {
+        indexedCount += 1;
+      } else if (
+        proj.knowledgeIndexState &&
+        proj.knowledgeIndexState !== 'NOT_ELIGIBLE' &&
+        proj.knowledgeIndexState !== 'REVOKED'
+      ) {
+        pendingIndexCount += 1;
+      }
+    }
+
+    const sourceHealth = {
+      totalPinnedCount: input.currentRevision.selectedSources.length,
+      readableCurrentCount,
+      driftedCount,
+      revokedCount,
+      indexedCount,
+      pendingIndexCount,
+    };
+
+    // 4. Follow-up summary (respecting R2-BE02 item dependency ACL via AVAILABLE items only)
+    const availableItemTitleById = new Map<string, string>();
+    let availableItemsPendingOrClarification = 0;
+    for (const item of input.publishedRevision.items) {
+      if (item.access === 'AVAILABLE') {
+        availableItemTitleById.set(item.itemId, item.title);
+        if (
+          item.acknowledgement === 'PENDING' ||
+          item.acknowledgement === 'NEEDS_CLARIFICATION'
+        ) {
+          availableItemsPendingOrClarification += 1;
+        }
+      }
+    }
+
+    const authorizedFollowUps = input.followUps.filter((f) =>
+      availableItemTitleById.has(f.itemId.toHexString()),
+    );
+    const openFollowUps = authorizedFollowUps.filter(
+      (f) => f.status === 'OPEN',
+    );
+    const resolvedFollowUps = authorizedFollowUps.filter(
+      (f) => f.status === 'RESOLVED',
+    );
+    const myOpenCount = openFollowUps.filter(
+      (f) => f.ownerUserId.toLowerCase() === actorLower,
+    ).length;
+
+    const sortedFollowUps = [...authorizedFollowUps].sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'OPEN' ? -1 : 1;
+      const dueA = a.dueAt ? a.dueAt.getTime() : Number.MAX_SAFE_INTEGER;
+      const dueB = b.dueAt ? b.dueAt.getTime() : Number.MAX_SAFE_INTEGER;
+      return dueA - dueB;
+    });
+
+    const followUpItems: PostAcceptanceWorkspaceFollowUpItemDto[] =
+      sortedFollowUps.slice(0, 50).map((f) => {
+        const ownerLower = f.ownerUserId.toLowerCase();
+        const ownerRole: PostAcceptanceWorkspaceFollowUpItemDto['ownerRole'] =
+          ownerLower === departingLower
+            ? 'DEPARTING'
+            : succLower && ownerLower === succLower
+              ? 'SUCCESSOR'
+              : ownerLower === leaderLower
+                ? 'LEADER'
+                : 'OTHER';
+        const fallbackTitle =
+          availableItemTitleById.get(f.itemId.toHexString()) ?? 'Follow-up';
+        return {
+          id: f._id.toHexString(),
+          title: (f.reason?.trim() || fallbackTitle).slice(0, 255),
+          status: f.status,
+          ownerRole,
+          assignedToMe: ownerLower === actorLower,
+          dueDate: f.dueAt ? f.dueAt.toISOString() : null,
+        };
+      });
+
+    const followUpSummary = {
+      openCount: openFollowUps.length,
+      myOpenCount,
+      resolvedCount: resolvedFollowUps.length,
+      items: followUpItems,
+    };
+
+    // 5. Safe allowlisted blockers from evaluateCompletionReadiness
+    const blockerSet = new Set<string>();
+    for (const blocker of input.readinessBlockers) {
+      if (ALLOWED_SAFE_BLOCKER_CODES.has(blocker.code)) {
+        blockerSet.add(blocker.code);
+      }
+    }
+    if (input.provenanceUnverifiedCount > 0) {
+      blockerSet.add('REQUIRED_ITEM_DEPENDENCY_UNAVAILABLE');
+    }
+    const blockers = [...blockerSet];
+
+    // 6. Task transfer summary counts (safe for both Leader D and Successor B)
+    const nonCompleteTaskCount = taskItems.filter(
+      (t) =>
+        !(
+          t.ownedBySuccessor &&
+          (t.transferState === 'COMMITTED' ||
+            t.transferState === 'ALREADY_ASSIGNED')
+        ),
+    ).length;
+    const hasUnresolvedTransferOp = input.transfers.some(
+      (op) =>
+        op.state === 'PENDING' ||
+        op.state === 'DISPATCHED' ||
+        op.state === 'UNKNOWN',
+    );
+    const blockingCount =
+      nonCompleteTaskCount > 0
+        ? nonCompleteTaskCount
+        : hasUnresolvedTransferOp
+          ? 1
+          : 0;
+    const isComplete =
+      taskSummary.selectedCount === 0
+        ? !hasUnresolvedTransferOp
+        : blockingCount === 0 &&
+          input.verified.size >= taskSummary.selectedCount;
+
+    // 7. Deterministic lifecycleStage separating acceptance != transfer != completion
+    // Note: evaluateCompletionReadiness emits SELECTED_TASK_ASSIGNEE_DRIFTED whenever a task
+    // is still assigned to departingUserId before transfer; true conflict/drift is captured by
+    // taskSummary.conflictCount/unknownCount and transfer operation attention states.
+    const hasTransferAttentionBlocker =
+      taskSummary.conflictCount > 0 ||
+      taskSummary.unknownCount > 0 ||
+      blockerSet.has('TASK_TRANSFER_CONFLICT') ||
+      blockerSet.has('TASK_TRANSFER_PARTIAL') ||
+      blockerSet.has('TASK_TRANSFER_UNKNOWN') ||
+      blockerSet.has('SELECTED_TASK_NOT_FOUND');
+
+    const hasPendingTransfer =
+      taskSummary.selectedCount > 0 &&
+      (taskSummary.pendingCount > 0 ||
+        !isComplete ||
+        blockerSet.has('SELECTED_TASK_TRANSFER_NOT_CONFIRMED') ||
+        blockerSet.has('TASK_TRANSFER_PENDING') ||
+        blockerSet.has('TASK_TRANSFER_DISPATCHED'));
+
+    let lifecycleStage: PostAcceptanceLifecycleStage;
+    if (input.handover.status === 'COMPLETED') {
+      lifecycleStage = 'COMPLETED';
+    } else if (input.handover.status === 'CANCELLED') {
+      lifecycleStage = 'CANCELLED';
+    } else if (!accepted) {
+      lifecycleStage = 'AWAITING_ACCEPTANCE';
+    } else if (hasTransferAttentionBlocker) {
+      lifecycleStage = 'TRANSFER_ATTENTION_REQUIRED';
+    } else if (hasPendingTransfer) {
+      lifecycleStage = 'ACCEPTED_PENDING_TRANSFER';
+    } else if (!input.canComplete) {
+      lifecycleStage = 'IN_PROGRESS_FOLLOW_UPS';
+    } else {
+      lifecycleStage = 'READY_TO_COMPLETE';
+    }
+
+    // 8. Deterministic role-scoped nextActions
+    const actions: PostAcceptanceNextAction[] = [];
+    const pushAction = (action: PostAcceptanceNextAction) => {
+      if (!actions.includes(action)) actions.push(action);
+    };
+
+    if (input.handover.status === 'COMPLETED') {
+      if (followUpSummary.openCount > 0) {
+        pushAction('RESOLVE_FOLLOW_UPS');
+      }
+    } else if (input.handover.status === 'OPEN') {
+      if (!accepted) {
+        if (isCurrentSuccessor) {
+          pushAction('ACCEPT_PACKAGE');
+          pushAction('REVIEW_CHECKLIST');
+          pushAction('ASK_CLARIFICATION');
+        } else {
+          pushAction('REVIEW_CHECKLIST');
+        }
+      } else {
+        if (hasTransferAttentionBlocker) {
+          pushAction('RECONCILE_CONFLICT');
+        } else if (hasPendingTransfer) {
+          pushAction('REQUEST_LEADER_TRANSFER');
+        }
+        if (
+          taskSummary.transferredCount > 0 ||
+          taskSummary.alreadyAssignedCount > 0
+        ) {
+          pushAction('REVIEW_TRANSFERRED_TASKS');
+        }
+        if (
+          input.requiredPendingCount > 0 ||
+          availableItemsPendingOrClarification > 0
+        ) {
+          pushAction('REVIEW_CHECKLIST');
+          if (isCurrentSuccessor) {
+            pushAction('ASK_CLARIFICATION');
+          }
+        }
+        if (followUpSummary.openCount > 0) {
+          pushAction('RESOLVE_FOLLOW_UPS');
+        }
+        if (input.canComplete && input.actor.isProjectLeader) {
+          pushAction('COMPLETE_HANDOVER');
+        }
+      }
+    }
+
+    return {
+      workspace: {
+        acceptance,
+        lifecycleStage,
+        taskSummary,
+        taskItems,
+        sourceHealth,
+        followUpSummary,
+        blockers,
+        nextActions: actions,
+      },
+      taskTransfer: {
+        selectedCount: taskSummary.selectedCount,
+        verifiedCount: input.verified.size,
+        blockingCount,
+        isComplete,
+      },
     };
   }
 
@@ -6611,6 +7460,657 @@ export class HandoverWorkflowService {
 
   // --- Streamlined 5-Step Handover Workflow Endpoints ---
 
+  private async evaluateAutoBundlePreflight(input: {
+    actor: HandoverProjectActorContext;
+    departingUserId: string;
+    successorUserId: string | null;
+    explicitTaskIds?: string[];
+    explicitSelectedSources?: SourceRefDto[];
+    preloadedDiscoveredTasks?: DepartingMemberTaskDto[];
+    preloadedDiscoveredSources?: {
+      sources: DepartingMemberSourceDto[];
+      evaluatedMap: Map<string, EvaluatedHandoverSource>;
+    };
+    extraNoteCountTaskIds?: string[];
+    allowProspectiveOrgSuccessor?: boolean;
+  }): Promise<EvaluatedAutoBundlePreflightResult> {
+    const { actor, departingUserId, successorUserId } = input;
+    const departingLower = departingUserId.toLowerCase();
+    const viewer: HandoverSourceViewer = {
+      organizationId: actor.organizationId,
+      projectId: actor.projectId,
+      userId: actor.userId,
+      isProjectMember: actor.isProjectMember,
+      isProjectLeader: actor.isProjectLeader,
+    };
+
+    const hardBlockers: PreflightIssueDto[] = [];
+    const warnings: PreflightIssueDto[] = [];
+    const excludedSources: PreflightExcludedSourceDto[] = [];
+    const sourceRecipientStatus = new Map<
+      string,
+      {
+        recipientReadable: boolean;
+        recipientExclusionReason?: PreflightSourceExclusionReason;
+      }
+    >();
+
+    // 1. Resolve & validate tasks
+    const selectedTasks: StoredHandoverTaskRef[] = [];
+    const taskDescriptions: string[] = [];
+    const validTaskMeta: Array<{
+      taskId: string;
+      expectedVersion: number;
+      key: string;
+      title: string;
+      status: string;
+      priority: string | null;
+    }> = [];
+
+    if (input.explicitTaskIds !== undefined) {
+      const inspectedMap =
+        input.explicitTaskIds.length > 0 &&
+        typeof this.taskAssignmentService?.inspectTasksCurrentState ===
+          'function'
+          ? await this.taskAssignmentService.inspectTasksCurrentState(
+              actor.organizationId,
+              actor.projectId,
+              input.explicitTaskIds,
+            )
+          : null;
+      for (const taskId of input.explicitTaskIds) {
+        const taskInfo = inspectedMap
+          ? inspectedMap.get(taskId.toLowerCase())
+          : await this.taskAssignmentService.verifyProjectTaskExists(
+              actor.organizationId,
+              actor.projectId,
+              taskId,
+            );
+        if (
+          !taskInfo ||
+          !taskInfo.exists ||
+          taskInfo.version === null ||
+          taskInfo.assigneeId?.toLowerCase() !== departingLower ||
+          taskInfo.status === 'DONE' ||
+          taskInfo.status === 'CANCELLED'
+        ) {
+          hardBlockers.push({
+            code: 'TASK_NOT_IN_HANDOVER_SELECTION',
+            severity: 'HARD_BLOCKER',
+            message:
+              'Refresh the preview and select unfinished tasks of the departing member.',
+            taskId,
+          });
+          continue;
+        }
+        const keyLabel =
+          'key' in taskInfo && typeof taskInfo.key === 'string' && taskInfo.key
+            ? taskInfo.key
+            : taskId.slice(-6).toUpperCase();
+        const titleLabel =
+          'title' in taskInfo &&
+          typeof taskInfo.title === 'string' &&
+          taskInfo.title.trim()
+            ? taskInfo.title.trim()
+            : '';
+        const priorityLabel =
+          'priority' in taskInfo && typeof taskInfo.priority === 'string'
+            ? taskInfo.priority
+            : null;
+        selectedTasks.push({
+          taskId: new Types.ObjectId(taskId),
+          expectedVersion: taskInfo.version,
+          expectedAssigneeId: taskInfo.assigneeId,
+        });
+        validTaskMeta.push({
+          taskId: taskId.toLowerCase(),
+          expectedVersion: taskInfo.version,
+          key: keyLabel,
+          title: titleLabel,
+          status: taskInfo.status ?? 'UNKNOWN',
+          priority: priorityLabel,
+        });
+        taskDescriptions.push(
+          `- **[${keyLabel}]**${titleLabel ? ` ${titleLabel}` : ''} (\`${taskInfo.status}\`)`,
+        );
+      }
+    } else {
+      const discoveredTasks =
+        input.preloadedDiscoveredTasks ??
+        (typeof this.taskAssignmentService
+          ?.listDepartingMemberTasksForHandover === 'function'
+          ? await this.taskAssignmentService.listDepartingMemberTasksForHandover(
+              actor.organizationId,
+              actor.projectId,
+              departingUserId,
+            )
+          : []);
+      for (const t of discoveredTasks) {
+        if (
+          t.status !== 'DONE' &&
+          t.status !== 'CANCELLED' &&
+          (t.assigneeId === null ||
+            t.assigneeId.toLowerCase() === departingLower)
+        ) {
+          selectedTasks.push({
+            taskId: new Types.ObjectId(t.id),
+            expectedVersion: t.version,
+            expectedAssigneeId: t.assigneeId,
+          });
+          validTaskMeta.push({
+            taskId: t.id.toLowerCase(),
+            expectedVersion: t.version,
+            key: t.key,
+            title: t.title,
+            status: t.status,
+            priority: t.priority ?? null,
+          });
+          taskDescriptions.push(
+            `- **[${t.key}]** ${t.title} (\`${t.status}\` · ${t.priority})`,
+          );
+        }
+      }
+    }
+
+    // 2. Count confirmed task notes across selected tasks (+ any extra preview tasks)
+    const noteCountTaskIds = [
+      ...new Set([
+        ...validTaskMeta.map((t) => t.taskId),
+        ...(input.extraNoteCountTaskIds ?? []).map((id) => id.toLowerCase()),
+      ]),
+    ];
+    const noteCounts =
+      noteCountTaskIds.length > 0 &&
+      typeof this.sourcesService?.countConfirmedNotesByTaskIds === 'function'
+        ? await this.sourcesService.countConfirmedNotesByTaskIds(
+            actor.organizationId,
+            actor.projectId,
+            noteCountTaskIds,
+          )
+        : new Map<string, number>();
+
+    const missingNoteTasks: PreflightMissingNoteTaskDto[] = [];
+    let tasksWithNotesCount = 0;
+    let criticalOrHighMissingNotesCount = 0;
+
+    for (const task of validTaskMeta) {
+      const noteCount = noteCounts.get(task.taskId) ?? 0;
+      if (noteCount > 0) {
+        tasksWithNotesCount += 1;
+      } else {
+        const isCriticalOrHigh = Boolean(
+          task.priority &&
+          CRITICAL_OR_HIGH_PRIORITIES.has(task.priority.toUpperCase()),
+        );
+        if (isCriticalOrHigh) {
+          criticalOrHighMissingNotesCount += 1;
+        }
+        missingNoteTasks.push({
+          taskId: task.taskId,
+          key: task.key,
+          title: task.title,
+          status: task.status,
+          priority: task.priority,
+          isCriticalOrHigh,
+        });
+      }
+    }
+
+    // 3. Resolve & validate sources
+    const normalizedSelectedSources: SourceRefDto[] = [];
+    let leaderSourceMap = new Map<string, EvaluatedHandoverSource>();
+
+    if (input.explicitSelectedSources !== undefined) {
+      if (input.explicitSelectedSources.length > 0) {
+        const [evaluatedLeaderMap] = await this.evaluateSourceRefsForViewers(
+          [viewer],
+          input.explicitSelectedSources,
+        );
+        leaderSourceMap =
+          evaluatedLeaderMap ?? new Map<string, EvaluatedHandoverSource>();
+      }
+      for (const src of input.explicitSelectedSources) {
+        const verNum = parseSourceVersionNumber(src.version);
+        const key = sourceRefKey(src);
+        const ev = leaderSourceMap.get(key);
+        if (this.isEvaluatedSourceRevoked(ev)) {
+          hardBlockers.push({
+            code: 'SOURCE_REVOKED',
+            severity: 'HARD_BLOCKER',
+            message:
+              'One or more selected sources have been revoked and cannot be bundled.',
+            sourceKind: src.kind,
+            sourceId: src.id.toLowerCase(),
+            reason: 'SOURCE_REVOKED',
+          });
+          excludedSources.push({
+            kind: src.kind,
+            id: src.id.toLowerCase(),
+            version: src.version,
+            reason: 'SOURCE_REVOKED',
+          });
+          sourceRecipientStatus.set(key, {
+            recipientReadable: false,
+            recipientExclusionReason: 'SOURCE_REVOKED',
+          });
+          continue;
+        }
+        if (!verNum || !ev || !ev.eligible || !ev.readable) {
+          hardBlockers.push({
+            code: 'SOURCE_NOT_ELIGIBLE',
+            severity: 'HARD_BLOCKER',
+            message:
+              'One or more selected sources are ineligible or inaccessible.',
+            sourceKind: src.kind,
+            sourceId: src.id.toLowerCase(),
+          });
+          continue;
+        }
+        if (!ev.isCurrent) {
+          hardBlockers.push({
+            code: 'SOURCE_VERSION_NOT_CURRENT',
+            severity: 'HARD_BLOCKER',
+            message:
+              'Refresh the preview and select the current version of each source.',
+            sourceKind: src.kind,
+            sourceId: src.id.toLowerCase(),
+          });
+          continue;
+        }
+        normalizedSelectedSources.push({
+          kind: src.kind,
+          id: src.id.toLowerCase(),
+          version: String(verNum),
+        });
+      }
+    } else {
+      const discovered =
+        input.preloadedDiscoveredSources ??
+        (typeof this.sourcesService?.discoverDepartingMemberFullScope ===
+        'function'
+          ? await this.sourcesService.discoverDepartingMemberFullScope(
+              viewer,
+              departingUserId,
+              selectedTasks.map((t) => t.taskId.toHexString()),
+              50,
+            )
+          : {
+              sources: [] as DepartingMemberSourceDto[],
+              evaluatedMap: new Map<string, EvaluatedHandoverSource>(),
+            });
+      leaderSourceMap = discovered.evaluatedMap;
+      for (const src of discovered.sources) {
+        const ref: SourceRefDto = {
+          kind: src.kind,
+          id: src.id.toLowerCase(),
+          version: src.version,
+        };
+        const key = sourceRefKey(ref);
+        const ev = discovered.evaluatedMap.get(key);
+        if (this.isEvaluatedSourceRevoked(ev)) {
+          sourceRecipientStatus.set(key, {
+            recipientReadable: false,
+            recipientExclusionReason: 'SOURCE_REVOKED',
+          });
+          continue;
+        }
+        if (ev && ev.eligible && ev.readable && ev.isCurrent) {
+          normalizedSelectedSources.push(ref);
+        }
+      }
+    }
+
+    // 4. Always validate assigned successor active project membership independent of source count,
+    //    then evaluate recipient readability (assigned successor B or least-privilege project member)
+    let successorScope: {
+      isProjectMember: boolean;
+      isProjectLeader: boolean;
+      isActiveOrgMember?: boolean;
+    } | null = null;
+    let successorNotActiveMember = false;
+    let isProspectiveOrgSuccessor = false;
+    if (
+      successorUserId &&
+      typeof this.iamScope?.resolveActiveProjectMemberScope === 'function'
+    ) {
+      successorScope = await this.iamScope.resolveActiveProjectMemberScope(
+        actor.organizationId,
+        actor.projectId,
+        successorUserId,
+      );
+      isProspectiveOrgSuccessor = Boolean(
+        !successorScope?.isProjectMember &&
+        input.allowProspectiveOrgSuccessor === true &&
+        successorScope?.isActiveOrgMember === true,
+      );
+      if (!successorScope?.isProjectMember && !isProspectiveOrgSuccessor) {
+        successorNotActiveMember = true;
+        hardBlockers.push({
+          code: 'SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER',
+          severity: 'HARD_BLOCKER',
+          message:
+            'The assigned successor is no longer an active member of this project and cannot accept the handover package.',
+        });
+      }
+    }
+
+    let bundleRecipientSourceMap = new Map<string, EvaluatedHandoverSource>();
+    if (normalizedSelectedSources.length > 0) {
+      const hasSourceEvaluator =
+        typeof this.sourcesService?.evaluateSourceRefsMapForViewers ===
+          'function' ||
+        typeof this.sourcesService?.evaluateSourceRefsMap === 'function';
+      if (hasSourceEvaluator) {
+        if (successorUserId) {
+          const resolvedSuccessorScope = isProspectiveOrgSuccessor
+            ? { isProjectMember: true, isProjectLeader: false }
+            : (successorScope ?? {
+                isProjectMember: false,
+                isProjectLeader: false,
+              });
+          if (resolvedSuccessorScope.isProjectMember) {
+            const [succMap] = await this.evaluateSourceRefsForViewers(
+              [
+                {
+                  ...viewer,
+                  isProjectMember: resolvedSuccessorScope.isProjectMember,
+                  isProjectLeader: resolvedSuccessorScope.isProjectLeader,
+                  userId: successorUserId,
+                },
+              ],
+              normalizedSelectedSources,
+            );
+            bundleRecipientSourceMap =
+              succMap ?? new Map<string, EvaluatedHandoverSource>();
+          }
+        } else {
+          const [leastPrivilegeMap] = await this.evaluateSourceRefsForViewers(
+            [
+              {
+                organizationId: actor.organizationId,
+                projectId: actor.projectId,
+                userId: '000000000000000000000000',
+                isProjectMember: true,
+                isProjectLeader: false,
+              },
+            ],
+            normalizedSelectedSources,
+          );
+          bundleRecipientSourceMap =
+            leastPrivilegeMap ?? new Map<string, EvaluatedHandoverSource>();
+        }
+      } else {
+        bundleRecipientSourceMap = leaderSourceMap;
+      }
+    }
+
+    const itemSources: SourceRefDto[] = [];
+    const itemCitations: CitationDto[] = [];
+    const sourceLines: string[] = [];
+    let nonIndexedOfficialSourceCount = 0;
+
+    for (const ref of normalizedSelectedSources) {
+      const key = sourceRefKey(ref);
+      const leaderEv = leaderSourceMap.get(key);
+      const source = bundleRecipientSourceMap.get(key);
+
+      if (
+        this.isEvaluatedSourceRevoked(source) ||
+        this.isEvaluatedSourceRevoked(leaderEv)
+      ) {
+        hardBlockers.push({
+          code: 'SOURCE_REVOKED',
+          severity: 'HARD_BLOCKER',
+          message:
+            'One or more selected sources have been revoked and cannot be bundled.',
+          sourceKind: ref.kind,
+          sourceId: ref.id,
+          reason: 'SOURCE_REVOKED',
+        });
+        excludedSources.push({
+          kind: ref.kind,
+          id: ref.id,
+          version: ref.version,
+          reason: 'SOURCE_REVOKED',
+        });
+        sourceRecipientStatus.set(key, {
+          recipientReadable: false,
+          recipientExclusionReason: 'SOURCE_REVOKED',
+        });
+        continue;
+      }
+
+      const safeLeaderTitle =
+        leaderEv &&
+        leaderEv.eligible &&
+        leaderEv.readable &&
+        !this.isEvaluatedSourceRevoked(leaderEv) &&
+        leaderEv.title
+          ? leaderEv.title
+          : undefined;
+
+      if (
+        !source ||
+        !source.eligible ||
+        !source.readable ||
+        !source.isCurrent
+      ) {
+        excludedSources.push({
+          kind: ref.kind,
+          id: ref.id,
+          version: ref.version,
+          ...(safeLeaderTitle ? { title: safeLeaderTitle } : {}),
+          reason: 'RECIPIENT_ACL_DENIED',
+        });
+        sourceRecipientStatus.set(key, {
+          recipientReadable: false,
+          recipientExclusionReason: 'RECIPIENT_ACL_DENIED',
+        });
+        continue;
+      }
+
+      const excerpt = source.excerpts[0];
+      if (!excerpt) {
+        excludedSources.push({
+          kind: ref.kind,
+          id: ref.id,
+          version: ref.version,
+          ...(safeLeaderTitle ? { title: safeLeaderTitle } : {}),
+          reason: 'NO_EXCERPT',
+        });
+        sourceRecipientStatus.set(key, {
+          recipientReadable: false,
+          recipientExclusionReason: 'NO_EXCERPT',
+        });
+        continue;
+      }
+
+      if (itemSources.length >= 50) {
+        excludedSources.push({
+          kind: ref.kind,
+          id: ref.id,
+          version: ref.version,
+          ...(safeLeaderTitle ? { title: safeLeaderTitle } : {}),
+          reason: 'CAP_EXCEEDED',
+        });
+        sourceRecipientStatus.set(key, {
+          recipientReadable: false,
+          recipientExclusionReason: 'CAP_EXCEEDED',
+        });
+        continue;
+      }
+
+      sourceRecipientStatus.set(key, { recipientReadable: true });
+      itemSources.push(ref);
+      itemCitations.push({
+        source: ref,
+        locator: { kind: excerpt.locatorKind, value: excerpt.locatorValue },
+      });
+      const snippet = excerpt.content.replace(/\s+/g, ' ').trim().slice(0, 220);
+      sourceLines.push(
+        `- **[${ref.kind} v${ref.version}]** ${source.title}: ${snippet}`,
+      );
+
+      if (ref.kind !== 'TASK_NOTE') {
+        const proj = this.extractKnowledgeProjection(source ?? leaderEv);
+        if (
+          proj.knowledgeIndexState &&
+          proj.knowledgeIndexState !== 'INDEXED'
+        ) {
+          nonIndexedOfficialSourceCount += 1;
+        }
+      }
+    }
+
+    // 5. Hard blockers & warnings synthesis
+    if (
+      selectedTasks.length === 0 &&
+      itemSources.length === 0 &&
+      hardBlockers.length === 0
+    ) {
+      hardBlockers.push({
+        code: 'HANDOVER_EMPTY_SCOPE',
+        severity: 'HARD_BLOCKER',
+        message:
+          'At least one unfinished task or one recipient-readable source is required to publish a handover package.',
+      });
+    }
+
+    const tasksMissingNotesCount = missingNoteTasks.length;
+    if (criticalOrHighMissingNotesCount > 0) {
+      warnings.push({
+        code: 'CRITICAL_TASKS_MISSING_NOTES',
+        severity: 'WARNING',
+        count: criticalOrHighMissingNotesCount,
+        message: `${criticalOrHighMissingNotesCount} critical/high-priority task(s) do not have a confirmed work note yet.`,
+      });
+    }
+    if (tasksMissingNotesCount > criticalOrHighMissingNotesCount) {
+      warnings.push({
+        code: 'TASKS_MISSING_NOTES',
+        severity: 'WARNING',
+        count: tasksMissingNotesCount,
+        message: `${tasksMissingNotesCount} selected task(s) do not have a confirmed work note yet.`,
+      });
+    }
+
+    const nonRevokedExcluded = excludedSources.filter(
+      (s) => s.reason !== 'SOURCE_REVOKED',
+    );
+    if (nonRevokedExcluded.length > 0) {
+      warnings.push({
+        code: 'SOURCES_EXCLUDED_FOR_RECIPIENT',
+        severity: 'WARNING',
+        count: nonRevokedExcluded.length,
+        message: `${nonRevokedExcluded.length} selected source(s) cannot be embedded for the current recipient scope and will be excluded from the bundled summary.`,
+      });
+    }
+
+    if (!successorUserId) {
+      warnings.push({
+        code: 'SUCCESSOR_UNASSIGNED',
+        severity: 'WARNING',
+        message:
+          'No successor B is assigned yet; only least-privilege project-wide sources will be embedded.',
+      });
+    }
+
+    if (nonIndexedOfficialSourceCount > 0) {
+      warnings.push({
+        code: 'SOURCES_NOT_INDEXED_IN_AI',
+        severity: 'WARNING',
+        count: nonIndexedOfficialSourceCount,
+        message: `${nonIndexedOfficialSourceCount} approved source(s) are not yet indexed for AI search.`,
+      });
+    }
+
+    const preflightHash = sha256Hex(
+      canonicalizeJson({
+        departingUserId: departingLower,
+        successorUserId: successorUserId?.toLowerCase() ?? null,
+        successorNotActiveMember,
+        selectedTasks: [...validTaskMeta]
+          .map((t) => ({
+            taskId: t.taskId,
+            expectedVersion: t.expectedVersion,
+            noteCount: noteCounts.get(t.taskId) ?? 0,
+            priority: t.priority ?? null,
+          }))
+          .sort((a, b) => a.taskId.localeCompare(b.taskId)),
+        selectedSources: [...normalizedSelectedSources]
+          .map((s) => ({ kind: s.kind, id: s.id, version: s.version }))
+          .sort((a, b) =>
+            `${a.kind}:${a.id}:${a.version}`.localeCompare(
+              `${b.kind}:${b.id}:${b.version}`,
+            ),
+          ),
+        bundledSources: [...itemSources]
+          .map((s) => ({ kind: s.kind, id: s.id, version: s.version }))
+          .sort((a, b) =>
+            `${a.kind}:${a.id}:${a.version}`.localeCompare(
+              `${b.kind}:${b.id}:${b.version}`,
+            ),
+          ),
+        excludedSources: [...excludedSources]
+          .map((s) => ({
+            kind: s.kind,
+            id: s.id,
+            version: s.version,
+            reason: s.reason,
+          }))
+          .sort((a, b) =>
+            `${a.kind}:${a.id}:${a.version}:${a.reason}`.localeCompare(
+              `${b.kind}:${b.id}:${b.version}:${b.reason}`,
+            ),
+          ),
+        hardBlockers: hardBlockers
+          .map(
+            (b) =>
+              `${b.code}:${b.taskId ?? ''}:${b.sourceKind ?? ''}:${b.sourceId ?? ''}`,
+          )
+          .sort(),
+        warnings: warnings.map((w) => `${w.code}:${w.count ?? 0}`).sort(),
+      }),
+    );
+
+    const counts = {
+      selectedTaskCount: selectedTasks.length,
+      criticalOrHighMissingNotesCount,
+      tasksWithNotesCount,
+      tasksMissingNotesCount,
+      selectedSourceCount: normalizedSelectedSources.length,
+      recipientReadableSourceCount: itemSources.length,
+      excludedSourceCount: excludedSources.length,
+    };
+
+    const preflight: AutoBundlePreflightDto = {
+      preflightHash,
+      readyToPublish: hardBlockers.length === 0 && warnings.length === 0,
+      requiresFullDraftHint:
+        hardBlockers.length > 0 ||
+        criticalOrHighMissingNotesCount > 0 ||
+        excludedSources.length > 0 ||
+        (selectedTasks.length > 0 && tasksWithNotesCount === 0),
+      hardBlockers,
+      warnings,
+      excludedSources,
+      missingNoteTasks,
+      counts,
+    };
+
+    return {
+      preflight,
+      selectedTasks,
+      taskDescriptions,
+      normalizedSelectedSources,
+      itemSources,
+      itemCitations,
+      sourceLines,
+      noteCounts,
+      sourceRecipientStatus,
+    };
+  }
+
   async previewDepartingMember(
     projectId: string,
     query: Record<string, unknown>,
@@ -6642,6 +8142,21 @@ export class HandoverWorkflowService {
       departingUserId,
     );
 
+    let previewSuccessorUserId: string | null = null;
+    if (query.successorUserId !== undefined && query.successorUserId !== '') {
+      if (typeof query.successorUserId !== 'string') {
+        throw new BadRequestException({
+          code: 'VALIDATION_FAILED',
+          message: 'successorUserId must be a 24-character hex identifier.',
+          details: { field: 'successorUserId' },
+        });
+      }
+      previewSuccessorUserId = assertHexId(
+        query.successorUserId.trim().toLowerCase(),
+        'successorUserId',
+      );
+    }
+
     let extraTaskIds: string[] = [];
     if (query.handoverId !== undefined) {
       const handoverId = assertHexId(query.handoverId, 'handoverId');
@@ -6658,6 +8173,9 @@ export class HandoverWorkflowService {
       extraTaskIds = handover.selectedTasks.map((task) =>
         task.taskId.toHexString(),
       );
+      if (!previewSuccessorUserId && handover.successorUserId) {
+        previewSuccessorUserId = handover.successorUserId;
+      }
     }
 
     const viewer: HandoverSourceViewer = {
@@ -6726,41 +8244,151 @@ export class HandoverWorkflowService {
       ),
     ]);
 
-    const relatedProjects = await Promise.all(
-      accessibleRelated.map(async ({ project, scope }) => {
-        const pid = project.projectId;
-        const sources =
-          pid.toLowerCase() === actor.projectId.toLowerCase()
-            ? scopeResult.sources
-            : (
-                await this.sourcesService.discoverDepartingMemberFullScope(
-                  scope,
-                  departingUserId,
-                )
-              ).sources;
-        return {
-          ...project,
-          unfinishedTaskCount: taskCountsMap.get(pid) ?? 0,
-          taskNoteCount: sources.filter((source) => source.kind === 'TASK_NOTE')
-            .length,
-          documentCount: sources.filter(
-            (source) => source.kind === 'PROJECT_DOCUMENT',
-          ).length,
-          workReportCount: sources.filter(
-            (source) => source.kind === 'WORK_REPORT',
-          ).length,
-        };
+    const [relatedProjects, preflightEval] = await Promise.all([
+      Promise.all(
+        accessibleRelated.map(async ({ project, scope }) => {
+          const pid = project.projectId;
+          const sources =
+            pid.toLowerCase() === actor.projectId.toLowerCase()
+              ? scopeResult.sources
+              : (
+                  await this.sourcesService.discoverDepartingMemberFullScope(
+                    scope,
+                    departingUserId,
+                  )
+                ).sources;
+          return {
+            ...project,
+            unfinishedTaskCount: taskCountsMap.get(pid) ?? 0,
+            taskNoteCount: sources.filter(
+              (source) => source.kind === 'TASK_NOTE',
+            ).length,
+            documentCount: sources.filter(
+              (source) => source.kind === 'PROJECT_DOCUMENT',
+            ).length,
+            workReportCount: sources.filter(
+              (source) => source.kind === 'WORK_REPORT',
+            ).length,
+          };
+        }),
+      ),
+      this.evaluateAutoBundlePreflight({
+        actor,
+        departingUserId,
+        successorUserId: previewSuccessorUserId,
+        preloadedDiscoveredTasks: tasks,
+        preloadedDiscoveredSources: scopeResult,
+        extraNoteCountTaskIds: tasks.map((t) => t.id),
+        allowProspectiveOrgSuccessor: query.handoverId === undefined,
       }),
-    );
+    ]);
+
+    const enrichedTasks: DepartingMemberTaskDto[] = tasks.map((task) => {
+      const confirmedNoteCount =
+        preflightEval.noteCounts.get(task.id.toLowerCase()) ?? 0;
+      return {
+        ...task,
+        hasConfirmedNote: confirmedNoteCount > 0,
+        confirmedNoteCount,
+      };
+    });
+
+    const enrichedSources: DepartingMemberSourceDto[] =
+      scopeResult.sources.flatMap((src) => {
+        const key = sourceRefKey({
+          kind: src.kind,
+          id: src.id,
+          version: src.version,
+        });
+        const evaluated = scopeResult.evaluatedMap.get(key);
+        if (this.isEvaluatedSourceRevoked(evaluated)) {
+          return [];
+        }
+        const recip = preflightEval.sourceRecipientStatus.get(key);
+        const proj = this.extractKnowledgeProjection(evaluated);
+        return [
+          {
+            ...src,
+            recipientReadable: recip?.recipientReadable ?? false,
+            ...(recip?.recipientExclusionReason
+              ? { recipientExclusionReason: recip.recipientExclusionReason }
+              : {}),
+            ...(Object.keys(proj).length > 0 ? proj : {}),
+          },
+        ];
+      });
 
     return {
       body: {
         departingUserId,
         projectId: actor.projectId,
         relatedProjects,
-        tasks,
-        sources: scopeResult.sources,
+        tasks: enrichedTasks,
+        sources: enrichedSources,
+        preflight: preflightEval.preflight,
       },
+    };
+  }
+
+  async preflightDepartingMemberPreview(
+    projectId: string,
+    rawBody: unknown,
+    headers: HandoverRequestHeaders,
+  ): Promise<HttpPayloadWithHeaders<AutoBundlePreflightDto>> {
+    const actor = await this.resolveActor(projectId, headers, true, 'preview');
+    const dto = validateDepartingPreviewPreflightRequest(rawBody);
+    this.assertLeaderAuthority(actor);
+
+    // SEC-AUTH-009: Verify departingUserId is/was a project member before reading scope.
+    await this.iamScope.assertHistoricalDepartingMember(
+      actor.organizationId,
+      actor.projectId,
+      dto.departingUserId,
+    );
+
+    const { preflight } = await this.evaluateAutoBundlePreflight({
+      actor,
+      departingUserId: dto.departingUserId,
+      successorUserId: dto.successorUserId ?? null,
+      explicitTaskIds: dto.taskIds,
+      explicitSelectedSources: dto.selectedSources,
+      allowProspectiveOrgSuccessor: true,
+    });
+
+    return { body: preflight };
+  }
+
+  async preflightAutoBundle(
+    projectId: string,
+    handoverId: string,
+    rawBody: unknown,
+    headers: HandoverRequestHeaders,
+  ): Promise<HttpPayloadWithHeaders<AutoBundlePreflightDto>> {
+    const actor = await this.resolveActor(projectId, headers, true, 'preview');
+    const cleanHandoverId = assertHexId(handoverId, 'handoverId');
+    const dto = validateAutoBundlePreflightRequest(rawBody);
+    this.assertLeaderAuthority(actor);
+
+    const handover = await this.loadHandoverOrNotFound(actor, cleanHandoverId);
+    if (handover.status !== 'OPEN') {
+      throw new ConflictException({
+        code: 'HANDOVER_NOT_OPEN',
+        message: 'Cannot preflight auto-bundle for a closed handover.',
+        details: {},
+      });
+    }
+
+    const { preflight } = await this.evaluateAutoBundlePreflight({
+      actor,
+      departingUserId: handover.departingUserId,
+      successorUserId: handover.successorUserId,
+      explicitTaskIds: dto.taskIds,
+      explicitSelectedSources: dto.selectedSources,
+    });
+
+    return {
+      body: preflight,
+      etag: formatHandoverEtag(handover._id.toHexString(), handover.version),
     };
   }
 
@@ -6837,210 +8465,88 @@ export class HandoverWorkflowService {
     };
     await this.assertNoTaskTransferFence(handover);
 
-    // 1. Resolve tasks for handover
-    const selectedTasks: StoredHandoverTaskRef[] = [];
-    const taskDescriptions: string[] = [];
-    if (dto.taskIds !== undefined) {
-      const inspectedMap =
-        dto.taskIds.length > 0 &&
-        typeof this.taskAssignmentService?.inspectTasksCurrentState ===
-          'function'
-          ? await this.taskAssignmentService.inspectTasksCurrentState(
-              actor.organizationId,
-              actor.projectId,
-              dto.taskIds,
-            )
-          : null;
-      for (const taskId of dto.taskIds) {
-        const taskInfo = inspectedMap
-          ? inspectedMap.get(taskId.toLowerCase())
-          : await this.taskAssignmentService.verifyProjectTaskExists(
-              actor.organizationId,
-              actor.projectId,
-              taskId,
-            );
-        if (
-          !taskInfo ||
-          !taskInfo.exists ||
-          taskInfo.version === null ||
-          taskInfo.assigneeId?.toLowerCase() !==
-            handover.departingUserId.toLowerCase() ||
-          taskInfo.status === 'DONE' ||
-          taskInfo.status === 'CANCELLED'
-        ) {
-          throw new UnprocessableEntityException({
-            code: 'TASK_NOT_IN_HANDOVER_SELECTION',
-            message:
-              'Refresh the preview and select unfinished tasks of the departing member.',
-            details: { taskId },
-          });
-        }
-        selectedTasks.push({
-          taskId: new Types.ObjectId(taskId),
-          expectedVersion: taskInfo.version,
-          expectedAssigneeId: taskInfo.assigneeId,
-        });
-        const keyLabel =
-          'key' in taskInfo && typeof taskInfo.key === 'string' && taskInfo.key
-            ? taskInfo.key
-            : taskId.slice(-6).toUpperCase();
-        const titleLabel =
-          'title' in taskInfo &&
-          typeof taskInfo.title === 'string' &&
-          taskInfo.title.trim()
-            ? ` ${taskInfo.title.trim()}`
-            : '';
-        taskDescriptions.push(
-          `- **[${keyLabel}]**${titleLabel} (\`${taskInfo.status}\`)`,
-        );
-      }
-    } else if (
-      typeof this.taskAssignmentService.listDepartingMemberTasksForHandover ===
-      'function'
-    ) {
-      const discoveredTasks =
-        await this.taskAssignmentService.listDepartingMemberTasksForHandover(
+    // Validate optional declaredGaps owners before preflight/commit
+    if (dto.declaredGaps && dto.declaredGaps.length > 0) {
+      for (const gap of dto.declaredGaps) {
+        await this.iamScope.assertEligibleActiveProjectMember(
           actor.organizationId,
           actor.projectId,
-          handover.departingUserId,
+          gap.ownerUserId,
+          'GAP_OWNER_NOT_ELIGIBLE',
         );
-      for (const t of discoveredTasks) {
-        if (t.status !== 'DONE' && t.status !== 'CANCELLED') {
-          selectedTasks.push({
-            taskId: new Types.ObjectId(t.id),
-            expectedVersion: t.version,
-            expectedAssigneeId: t.assigneeId,
-          });
-          taskDescriptions.push(
-            `- **[${t.key}]** ${t.title} (\`${t.status}\` · ${t.priority})`,
-          );
-        }
       }
     }
 
-    // 2. Resolve sources for handover
-    const viewer: HandoverSourceViewer = {
-      organizationId: actor.organizationId,
-      projectId: actor.projectId,
-      userId: actor.userId,
-      isProjectMember: actor.isProjectMember,
-      isProjectLeader: actor.isProjectLeader,
-    };
+    // Re-run live preflight right before committing (no check-then-act race).
+    const preflightEval = await this.evaluateAutoBundlePreflight({
+      actor,
+      departingUserId: handover.departingUserId,
+      successorUserId: handover.successorUserId,
+      explicitTaskIds: dto.taskIds,
+      explicitSelectedSources: dto.selectedSources,
+    });
+    const {
+      preflight,
+      selectedTasks,
+      taskDescriptions,
+      normalizedSelectedSources,
+      itemSources,
+      itemCitations,
+      sourceLines,
+    } = preflightEval;
 
-    const normalizedSelectedSources: SourceRefDto[] = [];
-
-    if (dto.selectedSources !== undefined) {
-      const map = await this.sourcesService.evaluateSourceRefsMap(
-        viewer,
-        dto.selectedSources,
-      );
-      for (const src of dto.selectedSources) {
-        const verNum = parseSourceVersionNumber(src.version);
-        const ev = map.get(sourceRefKey(src));
-        if (!verNum || !ev || !ev.eligible || !ev.readable) {
-          throw new UnprocessableEntityException({
-            code: 'SOURCE_NOT_ELIGIBLE',
-            message:
-              'One or more selected sources are ineligible or inaccessible.',
-            details: { sourceKind: src.kind, sourceId: src.id },
-          });
-        }
-        if (!ev.isCurrent) {
-          throw new UnprocessableEntityException({
-            code: 'SOURCE_VERSION_NOT_CURRENT',
-            message:
-              'Refresh the preview and select the current version of each source.',
-            details: { sourceKind: src.kind, sourceId: src.id },
-          });
-        }
-        const ref: SourceRefDto = {
-          kind: src.kind,
-          id: src.id.toLowerCase(),
-          version: String(verNum),
-        };
-        normalizedSelectedSources.push(ref);
-      }
-    } else if (
-      typeof this.sourcesService.discoverDepartingMemberFullScope === 'function'
-    ) {
-      const discovered =
-        await this.sourcesService.discoverDepartingMemberFullScope(
-          viewer,
-          handover.departingUserId,
-          selectedTasks.map((t) => t.taskId.toHexString()),
-          50,
-        );
-      for (const src of discovered.sources) {
-        const ref: SourceRefDto = {
-          kind: src.kind,
-          id: src.id.toLowerCase(),
-          version: src.version,
-        };
-        const ev = discovered.evaluatedMap.get(sourceRefKey(ref));
-        if (ev && ev.eligible && ev.readable && ev.isCurrent) {
-          normalizedSelectedSources.push(ref);
-        }
-      }
-    }
-
-    const successorScope = handover.successorUserId
-      ? await this.iamScope.resolveActiveProjectMemberScope(
-          actor.organizationId,
-          actor.projectId,
-          handover.successorUserId,
-        )
-      : { isProjectMember: false, isProjectLeader: false };
-
-    // When a successor B is assigned, embed only sources B can currently read.
-    // When no successor is assigned yet (null), evaluate with a least-privilege
-    // standard active project member viewer so project-wide readable sources
-    // (approved docs, confirmed notes, project-level KOs) are still bundled
-    // without ever leaking leader-only reports or RESTRICTED/TEAM KOs.
-    const bundleRecipientSourceMap = handover.successorUserId
-      ? successorScope.isProjectMember
-        ? await this.sourcesService.evaluateSourceRefsMap(
-            {
-              ...viewer,
-              ...successorScope,
-              userId: handover.successorUserId,
-            },
-            normalizedSelectedSources,
-          )
-        : new Map<string, EvaluatedHandoverSource>()
-      : await this.sourcesService.evaluateSourceRefsMap(
-          {
-            organizationId: actor.organizationId,
-            projectId: actor.projectId,
-            userId: '000000000000000000000000',
-            isProjectMember: true,
-            isProjectLeader: false,
-          },
-          normalizedSelectedSources,
-        );
-    const itemSources: SourceRefDto[] = [];
-    const itemCitations: CitationDto[] = [];
-    const sourceLines: string[] = [];
-
-    for (const ref of normalizedSelectedSources) {
-      const source = bundleRecipientSourceMap.get(sourceRefKey(ref));
-      const excerpt = source?.excerpts[0];
-      if (
-        !source?.eligible ||
-        !source.readable ||
-        !source.isCurrent ||
-        !excerpt ||
-        itemSources.length === 50
-      )
-        continue;
-      itemSources.push(ref);
-      itemCitations.push({
-        source: ref,
-        locator: { kind: excerpt.locatorKind, value: excerpt.locatorValue },
+    // 1. Hard blockers are NEVER bypassable (even with acknowledgeWarnings: true)
+    if (preflight.hardBlockers.length > 0) {
+      const firstBlocker = preflight.hardBlockers[0];
+      throw new UnprocessableEntityException({
+        code: firstBlocker.code,
+        message: firstBlocker.message,
+        details: {
+          ...(firstBlocker.taskId ? { taskId: firstBlocker.taskId } : {}),
+          ...(firstBlocker.sourceKind
+            ? { sourceKind: firstBlocker.sourceKind }
+            : {}),
+          ...(firstBlocker.sourceId ? { sourceId: firstBlocker.sourceId } : {}),
+          preflight,
+        },
       });
-      const snippet = excerpt.content.replace(/\s+/g, ' ').trim().slice(0, 220);
-      sourceLines.push(
-        `- **[${ref.kind} v${ref.version}]** ${source.title}: ${snippet}`,
-      );
+    }
+
+    // 2. Stale preflight hash guard
+    if (
+      dto.expectedPreflightHash !== undefined &&
+      dto.expectedPreflightHash !== preflight.preflightHash
+    ) {
+      throw new ConflictException({
+        code: 'PREFLIGHT_STALE',
+        message:
+          'Handover preflight state changed since preview. Review the latest preflight report before publishing.',
+        details: { preflight },
+      });
+    }
+
+    // 3. Explicit warning acknowledgement required under G01-D1, bound to an authoritative
+    //    server preflightHash so callers can never blindly acknowledge unseen warnings.
+    if (preflight.warnings.length > 0) {
+      if (dto.acknowledgeWarnings !== true) {
+        throw new ConflictException({
+          code: 'PREFLIGHT_WARNINGS_UNACKNOWLEDGED',
+          message:
+            'Handover preflight warnings require explicit acknowledgement before publishing.',
+          details: { preflight },
+        });
+      }
+      if (
+        !dto.expectedPreflightHash ||
+        dto.expectedPreflightHash !== preflight.preflightHash
+      ) {
+        throw new ConflictException({
+          code: 'PREFLIGHT_STALE',
+          message:
+            'Acknowledging handover preflight warnings requires a matching expectedPreflightHash from the latest server preflight.',
+          details: { preflight },
+        });
+      }
     }
 
     const bodySections: string[] = [
@@ -7117,7 +8623,12 @@ export class HandoverWorkflowService {
           reason: 'Tự động tổng hợp và xuất bản theo luồng bàn giao 5 bước.',
         },
       ],
-      gaps: [],
+      gaps: (dto.declaredGaps ?? []).map((g) => ({
+        itemId: new Types.ObjectId(g.itemId ?? itemId.toHexString()),
+        ownerUserId: g.ownerUserId,
+        dueAt: new Date(g.dueAt),
+        reason: g.reason.trim(),
+      })),
       publishedBy: actor.userId,
       publishedAt: now,
       sourceFingerprint: sourceFp,

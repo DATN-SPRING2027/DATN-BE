@@ -8,24 +8,75 @@ paths:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/ExpectedOrganizationId'
     get:
-      description: Active departing member or project leader previews scope. Related project names require read access and source counts describe bounded, authorized preview results.
+      description: Active departing member or project leader previews scope. Related project names require read access and source counts describe bounded, authorized preview results. When `handoverId` is omitted, an active Organization Member chosen as prospective `successorUserId` is evaluated as an active non-leader project member so pre-draft preflight matches post-auto-add publish.
       parameters:
         - in: query
           name: departingUserId
           required: true
           schema: { $ref: '#/components/schemas/Id' }
         - in: query
+          name: successorUserId
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
           name: handoverId
           schema: { $ref: '#/components/schemas/Id' }
       responses:
         '200':
-          description: Departing member tasks, readable sources and authorized related projects.
+          description: Departing member tasks (with confirmed note counts), readable sources (with recipient readability and AI availability projection), authorized related projects, and live `preflight` readiness report.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  preflight:
+                    $ref: '#/components/schemas/AutoBundlePreflight'
         '403':
           description: Caller cannot preview the departing member.
         '404':
           description: Handover is outside the caller's scope or does not match the departing member.
         '409':
           description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
+  /api/v1/handover/projects/{projectId}/handovers/departing-preview/preflight:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
+    post:
+      description: Active Project Leader computes an authoritative pre-draft custom-scope preflight report and deterministic `preflightHash` for the selected departing member, optional successor (allowing active Organization Members not yet added to the project to be evaluated as prospective non-leader project members so `preflightHash` matches post-auto-add `auto-bundle` byte-for-byte), and custom `taskIds` / `selectedSources` before creating the handover draft.
+      parameters:
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [departingUserId]
+              properties:
+                departingUserId: { $ref: '#/components/schemas/Id' }
+                successorUserId:
+                  oneOf:
+                    - $ref: '#/components/schemas/Id'
+                    - type: 'null'
+                taskIds: { $ref: '#/components/schemas/TaskIds' }
+                selectedSources:
+                  type: array
+                  maxItems: 100
+                  items: { $ref: '#/components/schemas/SourceRef' }
+      responses:
+        '200':
+          description: Authoritative pre-draft auto-bundle preflight report with `preflightHash` matching `auto-bundle`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutoBundlePreflight'
+        '400':
+          description: Invalid request body or identifiers.
+        '403':
+          description: Active Project Leader authority or CSRF check failed.
+        '409':
+          description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
+        '422':
+          description: Departing member is not a historical or active member of this project.
   /api/v1/handover/projects/{projectId}/handovers:
     parameters:
       - $ref: '#/components/parameters/Project'
@@ -48,6 +99,15 @@ paths:
         - in: query
           name: search
           schema: { type: string, maxLength: 200 }
+        - in: query
+          name: taskId
+          schema: { $ref: '#/components/schemas/Id' }
+        - in: query
+          name: sourceKind
+          schema: { type: string, enum: [TASK_NOTE, PROJECT_DOCUMENT, WORK_REPORT, KNOWLEDGE_OBJECT] }
+        - in: query
+          name: sourceId
+          schema: { type: string, minLength: 1, maxLength: 200 }
         - in: query
           name: cursor
           schema: { type: string }
@@ -108,6 +168,10 @@ paths:
                     properties:
                       selectedCount: { type: integer, minimum: 0 }
                       verifiedCount: { type: integer, minimum: 0 }
+                      blockingCount: { type: integer, minimum: 0 }
+                      isComplete: { type: boolean }
+                  postAcceptanceWorkspace:
+                    $ref: '#/components/schemas/PostAcceptanceWorkspace'
                   qaSourceScope:
                     type: object
                     description: Viewer-scoped counts of eligible, readable published revision sources matching Handover Q&A eligibility.
@@ -170,13 +234,46 @@ paths:
           description: Handover outside readable scope.
         '409':
           description: Organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
+  /api/v1/handover/projects/{projectId}/handovers/{handoverId}/auto-bundle/preflight:
+    parameters:
+      - $ref: '#/components/parameters/Project'
+      - $ref: '#/components/parameters/Handover'
+      - $ref: '#/components/parameters/ExpectedOrganizationId'
+    post:
+      description: Read-only readiness preflight check for auto-bundle publishing. Evaluates task note coverage, recipient source ACL/excerpts/revocation, and emits a deterministic `preflightHash`.
+      parameters:
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                taskIds: { $ref: '#/components/schemas/TaskIds' }
+                selectedSources:
+                  type: array
+                  maxItems: 100
+                  items: { $ref: '#/components/schemas/SourceRef' }
+      responses:
+        '200':
+          description: Live auto-bundle preflight report.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutoBundlePreflight'
+        '403':
+          description: Active Project Leader authority or CSRF check failed.
+        '404':
+          description: Handover outside readable scope.
+        '409':
+          description: Handover is not OPEN (`HANDOVER_NOT_OPEN`) or organization context mismatch (`ORGANIZATION_CONTEXT_MISMATCH`).
   /api/v1/handover/projects/{projectId}/handovers/{handoverId}/auto-bundle:
     parameters:
       - $ref: '#/components/parameters/Project'
       - $ref: '#/components/parameters/Handover'
       - $ref: '#/components/parameters/ExpectedOrganizationId'
     post:
-      description: Project Leader publishes a snapshot. Omitted selections use discovery. Empty arrays explicitly select nothing. Explicit `selectedSources` must be eligible, readable, and current (`422 SOURCE_NOT_ELIGIBLE` or `422 SOURCE_VERSION_NOT_CURRENT`).
+      description: Project Leader publishes a snapshot. Re-runs live preflight server-side before committing. Hard blockers (`HANDOVER_EMPTY_SCOPE`, `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, `SOURCE_VERSION_NOT_CURRENT`, `SOURCE_REVOKED`, `SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER`) return `422` and cannot be bypassed. Mismatched `expectedPreflightHash` returns `409 PREFLIGHT_STALE`; unacknowledged warnings return `409 PREFLIGHT_WARNINGS_UNACKNOWLEDGED` unless `acknowledgeWarnings: true` AND a matching non-empty `expectedPreflightHash` are provided (missing `expectedPreflightHash` with `acknowledgeWarnings: true` when warnings exist returns `409 PREFLIGHT_STALE`).
       parameters: &command
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -192,15 +289,31 @@ paths:
                   type: array
                   maxItems: 100
                   items: { $ref: '#/components/schemas/SourceRef' }
+                expectedPreflightHash:
+                  type: string
+                  pattern: '^[a-f0-9]{64}$'
+                acknowledgeWarnings:
+                  type: boolean
+                declaredGaps:
+                  type: array
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [reason, ownerUserId, dueAt]
+                    properties:
+                      itemId: { $ref: '#/components/schemas/Id' }
+                      reason: { type: string, minLength: 1, maxLength: 2000 }
+                      ownerUserId: { $ref: '#/components/schemas/Id' }
+                      dueAt: { type: string, format: date-time }
       responses: &commandResponses
         '200':
           description: Authorized resource or transfer projection.
         '403':
           description: Role or CSRF check failed.
         '409':
-          description: Version, state, organization context, or idempotency conflict.
+          description: Version, state, organization context, idempotency, `PREFLIGHT_STALE`, or `PREFLIGHT_WARNINGS_UNACKNOWLEDGED` conflict.
         '422':
-          description: Selection violates a workflow rule (for example `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, or `SOURCE_VERSION_NOT_CURRENT`).
+          description: Selection violates a non-bypassable workflow rule (`HANDOVER_EMPTY_SCOPE`, `TASK_NOT_IN_HANDOVER_SELECTION`, `SOURCE_NOT_ELIGIBLE`, `SOURCE_VERSION_NOT_CURRENT`, `SOURCE_REVOKED`, `SUCCESSOR_NOT_ACTIVE_PROJECT_MEMBER`, or `GAP_OWNER_NOT_ELIGIBLE`).
         '428':
           description: Missing If-Match.
   /api/v1/handover/projects/{projectId}/handovers/{handoverId}/quick-transfer:
@@ -398,3 +511,168 @@ components:
                 properties:
                   title: { type: string }
                   isCurrent: { type: boolean }
+                  knowledgeIndexState:
+                    type: string
+                    enum: [NOT_ELIGIBLE, QUEUED, INDEXING, INDEXED, PAUSED, FAILED, REVOKED, UNVERIFIED]
+                  knowledgeAvailability:
+                    type: object
+    AutoBundlePreflight:
+      type: object
+      required: [preflightHash, readyToPublish, requiresFullDraftHint, hardBlockers, warnings, excludedSources, missingNoteTasks, counts]
+      properties:
+        preflightHash: { type: string, pattern: '^[a-f0-9]{64}$' }
+        readyToPublish: { type: boolean }
+        requiresFullDraftHint: { type: boolean }
+        hardBlockers:
+          type: array
+          items: { $ref: '#/components/schemas/PreflightIssue' }
+        warnings:
+          type: array
+          items: { $ref: '#/components/schemas/PreflightIssue' }
+        excludedSources:
+          type: array
+          items:
+            type: object
+            required: [kind, id, version, reason]
+            properties:
+              kind: { type: string, enum: [TASK_NOTE, PROJECT_DOCUMENT, WORK_REPORT, KNOWLEDGE_OBJECT] }
+              id: { type: string }
+              version: { type: string }
+              title: { type: string }
+              reason: { type: string, enum: [RECIPIENT_ACL_DENIED, NO_EXCERPT, CAP_EXCEEDED, SOURCE_REVOKED] }
+        missingNoteTasks:
+          type: array
+          items:
+            type: object
+            required: [taskId, key, title, status, priority, isCriticalOrHigh]
+            properties:
+              taskId: { $ref: '#/components/schemas/Id' }
+              key: { type: string }
+              title: { type: string }
+              status: { type: string }
+              priority: { type: [string, 'null'] }
+              isCriticalOrHigh: { type: boolean }
+        counts:
+          type: object
+          required:
+            - selectedTaskCount
+            - criticalOrHighMissingNotesCount
+            - tasksWithNotesCount
+            - tasksMissingNotesCount
+            - selectedSourceCount
+            - recipientReadableSourceCount
+            - excludedSourceCount
+          properties:
+            selectedTaskCount: { type: integer, minimum: 0 }
+            criticalOrHighMissingNotesCount: { type: integer, minimum: 0 }
+            tasksWithNotesCount: { type: integer, minimum: 0 }
+            tasksMissingNotesCount: { type: integer, minimum: 0 }
+            selectedSourceCount: { type: integer, minimum: 0 }
+            recipientReadableSourceCount: { type: integer, minimum: 0 }
+            excludedSourceCount: { type: integer, minimum: 0 }
+    PreflightIssue:
+      type: object
+      required: [code, severity, message]
+      properties:
+        code: { type: string }
+        severity: { type: string, enum: [HARD_BLOCKER, WARNING] }
+        message: { type: string }
+        count: { type: integer, minimum: 0 }
+        taskId: { $ref: '#/components/schemas/Id' }
+        sourceKind: { type: string, enum: [TASK_NOTE, PROJECT_DOCUMENT, WORK_REPORT, KNOWLEDGE_OBJECT] }
+        sourceId: { type: string }
+        reason: { type: string, enum: [RECIPIENT_ACL_DENIED, NO_EXCERPT, CAP_EXCEEDED, SOURCE_REVOKED] }
+    PostAcceptanceWorkspace:
+      type: object
+      required: [acceptance, lifecycleStage, taskSummary, taskItems, sourceHealth, followUpSummary, blockers, nextActions]
+      properties:
+        acceptance:
+          type: object
+          required: [accepted, acceptedAt, revisionId, revisionNumber, assignmentVersion]
+          properties:
+            accepted: { type: boolean }
+            acceptedAt: { type: [string, 'null'], format: date-time }
+            revisionId: { $ref: '#/components/schemas/Id' }
+            revisionNumber: { type: integer, minimum: 1 }
+            assignmentVersion: { type: integer, minimum: 1 }
+        lifecycleStage:
+          type: string
+          enum:
+            - AWAITING_ACCEPTANCE
+            - ACCEPTED_PENDING_TRANSFER
+            - TRANSFER_ATTENTION_REQUIRED
+            - IN_PROGRESS_FOLLOW_UPS
+            - READY_TO_COMPLETE
+            - COMPLETED
+            - CANCELLED
+        taskSummary:
+          type: object
+          required: [selectedCount, transferredCount, pendingCount, alreadyAssignedCount, conflictCount, unknownCount, liveTerminalCount]
+          properties:
+            selectedCount: { type: integer, minimum: 0 }
+            transferredCount: { type: integer, minimum: 0 }
+            pendingCount: { type: integer, minimum: 0 }
+            alreadyAssignedCount: { type: integer, minimum: 0 }
+            conflictCount: { type: integer, minimum: 0 }
+            unknownCount: { type: integer, minimum: 0 }
+            liveTerminalCount: { type: integer, minimum: 0 }
+        taskItems:
+          type: array
+          items:
+            type: object
+            required: [taskId, key, title, liveStatus, liveAssigneeScope, ownedBySuccessor, transferState, noteCount]
+            properties:
+              taskId: { $ref: '#/components/schemas/Id' }
+              key: { type: string }
+              title: { type: string }
+              liveStatus: { type: [string, 'null'] }
+              liveAssigneeScope: { type: string, enum: [DEPARTING, SUCCESSOR, THIRD_PARTY, UNASSIGNED, UNAVAILABLE] }
+              ownedBySuccessor: { type: boolean }
+              transferState: { type: string, enum: [PENDING, COMMITTED, ALREADY_ASSIGNED, CONFLICT, UNKNOWN, DRIFTED, SKIPPED] }
+              safeConflictCode: { type: string, enum: [TASK_REASSIGNED_AFTER_DISPATCH, SELECTED_TASK_ASSIGNEE_DRIFTED, TASK_VERSION_CONFLICT, TASK_NOT_FOUND] }
+              noteCount: { type: integer, minimum: 0 }
+        sourceHealth:
+          type: object
+          required: [totalPinnedCount, readableCurrentCount, driftedCount, revokedCount, indexedCount, pendingIndexCount]
+          properties:
+            totalPinnedCount: { type: integer, minimum: 0 }
+            readableCurrentCount: { type: integer, minimum: 0 }
+            driftedCount: { type: integer, minimum: 0 }
+            revokedCount: { type: integer, minimum: 0 }
+            indexedCount: { type: integer, minimum: 0 }
+            pendingIndexCount: { type: integer, minimum: 0 }
+        followUpSummary:
+          type: object
+          required: [openCount, myOpenCount, resolvedCount, items]
+          properties:
+            openCount: { type: integer, minimum: 0 }
+            myOpenCount: { type: integer, minimum: 0 }
+            resolvedCount: { type: integer, minimum: 0 }
+            items:
+              type: array
+              items:
+                type: object
+                required: [id, title, status, ownerRole, assignedToMe, dueDate]
+                properties:
+                  id: { $ref: '#/components/schemas/Id' }
+                  title: { type: string }
+                  status: { type: string, enum: [OPEN, RESOLVED] }
+                  ownerRole: { type: string, enum: [DEPARTING, SUCCESSOR, LEADER, OTHER] }
+                  assignedToMe: { type: boolean }
+                  dueDate: { type: [string, 'null'], format: date-time }
+        blockers:
+          type: array
+          items: { type: string }
+        nextActions:
+          type: array
+          items:
+            type: string
+            enum:
+              - ACCEPT_PACKAGE
+              - REVIEW_CHECKLIST
+              - REQUEST_LEADER_TRANSFER
+              - REVIEW_TRANSFERRED_TASKS
+              - RECONCILE_CONFLICT
+              - RESOLVE_FOLLOW_UPS
+              - ASK_CLARIFICATION
+              - COMPLETE_HANDOVER
