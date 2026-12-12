@@ -53,6 +53,7 @@ import {
   assertReviewerCanReview,
   calculateReportPeriod,
   getFrequencyDays,
+  nextFrequencyEffectiveAt,
   type WorkReportFrequency,
 } from './work-notes.domain';
 import {
@@ -6903,13 +6904,13 @@ export class WorkNotesService {
       active.effectiveAt instanceof Date
         ? active.effectiveAt
         : new Date(String(active.effectiveAt));
-    const existingHistory = this.extractSettingRowHistory(
-      active,
+    const nextEffectiveAt = nextFrequencyEffectiveAt(
       activeEffectiveAt,
-      actor.userId,
+      previousFrequency,
+      now,
     );
-
-    const scopeReportFilter =
+    const cancellingPendingChange = frequency === previousFrequency;
+    const pendingSettingsFilter =
       scope === 'LEADER'
         ? { reportScope: 'LEADER' }
         : {
@@ -6918,164 +6919,69 @@ export class WorkNotesService {
               { reportScope: { $exists: false } },
             ],
           };
-    const untouchedEmptyDraftCondition = {
-      status: 'DRAFT',
-      $and: [
-        { contentSchemaVersion: { $ne: 2 } },
-        {
-          $or: [{ title: '' }, { title: null }, { title: { $exists: false } }],
-        },
-        {
-          $or: [
-            { contentMarkdown: '' },
-            { contentMarkdown: null },
-            { contentMarkdown: { $exists: false } },
-          ],
-        },
-        {
-          $or: [
-            { accomplishments: '' },
-            { accomplishments: { $exists: false } },
-          ],
-        },
-        { $or: [{ approach: '' }, { approach: { $exists: false } }] },
-        { $or: [{ reason: '' }, { reason: { $exists: false } }] },
-        { $or: [{ blockers: '' }, { blockers: { $exists: false } }] },
-        { $or: [{ nextSteps: '' }, { nextSteps: { $exists: false } }] },
-        { $or: [{ file: null }, { file: { $exists: false } }] },
-        {
-          $or: [
-            { documentIds: { $size: 0 } },
-            { documentIds: { $exists: false } },
-          ],
-        },
-      ],
-    };
-    const authoredOrSubmittedCondition = {
-      $or: [
-        { status: { $ne: 'DRAFT' } },
-        { contentSchemaVersion: 2 },
-        { title: { $nin: ['', null] } },
-        { contentMarkdown: { $nin: ['', null] } },
-        { accomplishments: { $nin: ['', null] } },
-        { approach: { $nin: ['', null] } },
-        { reason: { $nin: ['', null] } },
-        { blockers: { $nin: ['', null] } },
-        { nextSteps: { $nin: ['', null] } },
-        { 'file.key': { $exists: true } },
-        { 'documentIds.0': { $exists: true } },
-      ],
-    };
-
-    let changeEffectiveAt = activeEffectiveAt;
+    const pendingSetting = scopeRows.find(
+      (row) => new Date(String(row.effectiveAt)).getTime() > now.getTime(),
+    );
+    if (cancellingPendingChange && !pendingSetting) {
+      return this.settingsRecord(
+        timelines,
+        actor,
+        now,
+        scope,
+        hasActiveLeaders,
+      );
+    }
+    const changeEffectiveAt = cancellingPendingChange ? now : nextEffectiveAt;
 
     await this.transaction(async (db, session) => {
       const settingsCollection = db.collection('work_report_settings');
-      const reportsCollection = db.collection('work_reports');
-
-      // BE-LOGIC-003: Perform authored-report existence check INSIDE the MongoDB
-      // transaction so concurrent draft creation/submission cannot race with cadence splitting.
-      const existingAuthoredReport = await reportsCollection.findOne(
-        {
-          organizationId: objectId(actor.organizationId),
-          projectId: objectId(projectId),
-          ...scopeReportFilter,
-          periodStart: { $gte: activeEffectiveAt },
-          ...authoredOrSubmittedCondition,
-        },
-        { session },
-      );
-      const shouldSplitSegment =
-        Boolean(existingAuthoredReport) &&
-        activeEffectiveAt.getTime() < now.getTime();
-      changeEffectiveAt = shouldSplitSegment ? now : activeEffectiveAt;
 
       await settingsCollection.deleteMany(
         {
           organizationId: objectId(actor.organizationId),
           projectId: objectId(projectId),
-          ...(scope === 'LEADER'
-            ? { reportScope: 'LEADER' }
-            : {
-                $or: [
-                  { reportScope: 'MEMBER' },
-                  { reportScope: { $exists: false } },
-                ],
-              }),
-          _id: { $ne: active._id },
+          ...pendingSettingsFilter,
           effectiveAt: { $gt: now },
         },
         { session },
       );
 
-      // Remove untouched auto-generated empty draft shells in the open window
-      // so the next obligation pass cleanly materializes the updated cadence period.
-      await reportsCollection.deleteMany(
-        {
-          organizationId: objectId(actor.organizationId),
-          projectId: objectId(projectId),
-          ...scopeReportFilter,
-          periodEnd: { $gt: now },
-          ...untouchedEmptyDraftCondition,
-        },
-        { session },
-      );
-
-      if (shouldSplitSegment) {
-        // Close open authored draft period windows at the cadence boundary WITHOUT
-        // truncating dueAt to now (preventing false instant OVERDUE transitions).
-        await reportsCollection.updateMany(
-          {
-            organizationId: objectId(actor.organizationId),
-            projectId: objectId(projectId),
-            ...scopeReportFilter,
-            status: 'DRAFT',
-            periodEnd: { $gt: now },
-          },
-          {
-            $set: {
-              periodEnd: now,
-              updatedAt: now,
-            },
-          },
-          { session },
+      if (scope === 'LEADER' && !timelines.hasExplicitLeaderRows) {
+        const historicalLeaderRows = scopeRows.filter(
+          (row) => new Date(String(row.effectiveAt)).getTime() <= now.getTime(),
         );
-
-        if (scope === 'LEADER' && !timelines.hasExplicitLeaderRows) {
+        for (const row of historicalLeaderRows) {
+          const rowEffectiveAt = new Date(String(row.effectiveAt));
+          const rowFrequency = (text(row.frequency) ||
+            'WEEKLY') as WorkReportFrequency;
+          const rowUpdater =
+            idText(row.updatedByUserId ?? row.createdByUserId) || actor.userId;
           await settingsCollection.insertOne(
             {
               _id: new Types.ObjectId(),
               organizationId: objectId(actor.organizationId),
               projectId: objectId(projectId),
               reportScope: 'LEADER',
-              frequency: previousFrequency,
-              effectiveAt: activeEffectiveAt,
-              createdByUserId:
-                active.createdByUserId instanceof Types.ObjectId
-                  ? active.createdByUserId
-                  : objectId(idText(active.createdByUserId) || actor.userId),
-              updatedByUserId:
-                active.updatedByUserId instanceof Types.ObjectId
-                  ? active.updatedByUserId
-                  : objectId(
-                      idText(
-                        active.updatedByUserId ?? active.createdByUserId,
-                      ) || actor.userId,
-                    ),
-              history: existingHistory.map((entry) => ({
-                frequency: entry.frequency,
-                effectiveAt: new Date(entry.effectiveAt),
-                updatedByUserId: validId(entry.updatedBy)
-                  ? objectId(entry.updatedBy)
-                  : objectId(actor.userId),
-              })),
+              frequency: rowFrequency,
+              effectiveAt: rowEffectiveAt,
+              createdByUserId: objectId(rowUpdater),
+              updatedByUserId: objectId(rowUpdater),
+              history: [
+                {
+                  frequency: rowFrequency,
+                  effectiveAt: rowEffectiveAt,
+                  updatedByUserId: objectId(rowUpdater),
+                },
+              ],
               createdAt: now,
               updatedAt: now,
             },
             { session },
           );
         }
+      }
 
+      if (!cancellingPendingChange) {
         await settingsCollection.insertOne(
           {
             _id: new Types.ObjectId(),
@@ -7083,13 +6989,13 @@ export class WorkNotesService {
             projectId: objectId(projectId),
             reportScope: scope,
             frequency,
-            effectiveAt: now,
+            effectiveAt: nextEffectiveAt,
             createdByUserId: objectId(actor.userId),
             updatedByUserId: objectId(actor.userId),
             history: [
               {
                 frequency,
-                effectiveAt: now,
+                effectiveAt: nextEffectiveAt,
                 updatedByUserId: objectId(actor.userId),
               },
             ],
@@ -7098,59 +7004,6 @@ export class WorkNotesService {
           },
           { session },
         );
-      } else {
-        const appendedHistory = [
-          ...existingHistory.map((entry) => ({
-            frequency: entry.frequency,
-            effectiveAt: new Date(entry.effectiveAt),
-            updatedByUserId: validId(entry.updatedBy)
-              ? objectId(entry.updatedBy)
-              : objectId(actor.userId),
-          })),
-          {
-            frequency,
-            effectiveAt: now,
-            updatedByUserId: objectId(actor.userId),
-          },
-        ];
-
-        if (scope === 'LEADER' && !timelines.hasExplicitLeaderRows) {
-          await settingsCollection.insertOne(
-            {
-              _id: new Types.ObjectId(),
-              organizationId: objectId(actor.organizationId),
-              projectId: objectId(projectId),
-              reportScope: 'LEADER',
-              frequency,
-              effectiveAt: activeEffectiveAt,
-              createdByUserId: objectId(actor.userId),
-              updatedByUserId: objectId(actor.userId),
-              history: appendedHistory,
-              createdAt: now,
-              updatedAt: now,
-            },
-            { session },
-          );
-        } else {
-          await settingsCollection.updateOne(
-            {
-              _id: active._id,
-              organizationId: objectId(actor.organizationId),
-              projectId: objectId(projectId),
-            },
-            {
-              $set: {
-                reportScope: scope,
-                frequency,
-                createdByUserId: objectId(actor.userId),
-                updatedByUserId: objectId(actor.userId),
-                history: appendedHistory,
-                updatedAt: now,
-              },
-            },
-            { session },
-          );
-        }
       }
 
       await this.appendOutbox(
@@ -7165,6 +7018,7 @@ export class WorkNotesService {
             previousFrequency,
             frequency,
             effectiveAt: changeEffectiveAt.toISOString(),
+            cancelledPendingChange: cancellingPendingChange,
           },
         },
         session,
@@ -7179,6 +7033,7 @@ export class WorkNotesService {
           previousFrequency,
           frequency,
           effectiveAt: changeEffectiveAt.toISOString(),
+          cancelledPendingChange: cancellingPendingChange,
         },
         session,
       );
@@ -7209,10 +7064,11 @@ export class WorkNotesService {
               scope === 'LEADER'
                 ? 'Leader reporting cadence updated'
                 : 'Work report schedule updated',
-            message:
-              scope === 'LEADER'
-                ? `Manager updated Leader work report schedule to every ${days} ${days === 1 ? 'day' : 'days'}.`
-                : `Project reporting cadence is now every ${days} ${days === 1 ? 'day' : 'days'}.`,
+            message: cancellingPendingChange
+              ? `The pending reporting cadence change was cancelled. The current cadence remains every ${getFrequencyDays(previousFrequency)} ${getFrequencyDays(previousFrequency) === 1 ? 'day' : 'days'}.`
+              : scope === 'LEADER'
+                ? `Manager scheduled Leader reports to change to every ${days} ${days === 1 ? 'day' : 'days'} after the current period on ${nextEffectiveAt.toISOString().slice(0, 10)}.`
+                : `Project reporting cadence is scheduled to change to every ${days} ${days === 1 ? 'day' : 'days'} after the current period on ${nextEffectiveAt.toISOString().slice(0, 10)}.`,
             organizationId: actor.organizationId,
             projectId,
             target: {

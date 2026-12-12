@@ -41,3 +41,11 @@
 - Release validation/holdout keeps its independent frozen-manifest rules and does not use the development response cache.
 - During implementation run the affected test group. Run the mandatory `npm run check` once on the stable final source before handoff, and repeat it only when a subsequent change or unresolved failure requires it.
 - Provider/quota failures are checkpoints. Resume only interrupted or unmeasured requests after an external-state change; keep the same approved global phase caps. Do not reset a ledger or repeatedly probe a blocked provider.
+
+## WorkNote live-QA remediation authorization (2026-12-11)
+
+- The project Leader's direct task authorization is recorded in Document at `research-docs/WorkNote-Agent/2026-12-11-governance-authorization.md`. It covers only existing Capture WorkNote/Work Report and Gateway Capture implementation, `scripts/work-note-agent/**`, and affected tests for cadence/scheduling, Agent proposal/clarification/reset/context/security gateway, Assessment, editor draft/save behavior, and history/restore.
+- This scope becomes effective for application-code changes only after this governance PR, the corresponding DATN-FE governance PR and Document governance PR are reviewed and merged, and the exact three-repository baseline in the Document governance authorization record is confirmed. Until all gates are met, do not edit application source.
+- Keep contract-first approval for any API contract change; keep every schema/model/collection/field/index/reference/default/validation/migration change in a separate DB branch and PR. Do not expand beyond the named WorkNote areas without new scope authorization.
+- Use an isolated QA project, identities and synthetic data only. No real/shared data changes, permanent deletion, production side effects or production provider calls are authorized.
+- All existing security, active-membership, authorization, architecture, ownership, audit, SAG, test/evaluation, branch-protection and review requirements remain. This record does not approve guarded decisions or bypass an existing gate.
