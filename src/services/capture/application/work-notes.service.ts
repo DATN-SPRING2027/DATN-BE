@@ -6251,17 +6251,7 @@ export class WorkNotesService {
           progress: 0,
           error: sanitizedError,
         };
-        await db
-          .collection('project_document_versions')
-          .updateOne(
-            { _id: targetVersionDoc._id },
-            { $set: { knowledgeSync: failedSync } },
-          );
-        if (targetVersionNumber === currentVersionNumber) {
-          await db
-            .collection('project_documents')
-            .updateOne({ _id: id }, { $set: { knowledgeSync: failedSync } });
-        }
+        // A stale outbox read must never overwrite a concurrent revoke or approval.
         return wrapResponse(failedSync);
       }
     }
@@ -12564,7 +12554,7 @@ export class WorkNotesService {
             pendingOutbox.lastError ?? 'SAG_UNKNOWN_ERROR',
           ),
         };
-        await persistSync(failedSync);
+        // Delivery failures are read-only projections of the outbox.
         return withAvailability(failedSync);
       }
     }

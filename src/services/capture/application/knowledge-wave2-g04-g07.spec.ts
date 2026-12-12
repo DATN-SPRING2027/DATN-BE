@@ -503,6 +503,7 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
     });
 
     it('sanitizes raw pendingOutbox.lastError and raw SAG live.error so stack traces/secrets never leak', async () => {
+      const updateOne = jest.fn().mockResolvedValue({ modifiedCount: 1 });
       const secretUrl =
         'SAG_UPLOAD_FAILED_503: ECONNREFUSED http://internal-sag:8000 Bearer secret-token-xyz';
       const service = new WorkNotesService(
@@ -530,7 +531,7 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
                 progress: 5,
               },
             }),
-            updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+            updateOne,
           },
           project_document_versions: {
             findOne: jest.fn().mockResolvedValue({
@@ -549,7 +550,7 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
                 progress: 5,
               },
             }),
-            updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+            updateOne,
           },
           outbox_events: {
             findOne: jest.fn().mockResolvedValue({
@@ -568,6 +569,7 @@ describe('Wave 2 G04 & G07 — Capture Knowledge Availability, AuthZ, Version-Aw
         projectId,
         docId,
       );
+      expect(updateOne).not.toHaveBeenCalled();
       expect(status.error).toEqual({
         code: 'SAG_UNAVAILABLE',
         message: 'Knowledge processing service is temporarily unavailable.',
