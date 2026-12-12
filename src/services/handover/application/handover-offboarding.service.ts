@@ -12,7 +12,7 @@ import {
 import { RedisService } from '../infrastructure/redis/redis.service';
 import { HandoverRepository } from './handover.repository';
 
-const MAX_OFFBOARDING_OPEN_HANDOVERS = 500;
+const MAX_OFFBOARDING_REFERENCES = 500;
 const OFFBOARDING_READ_RATE_LIMIT = { limit: 180, windowSeconds: 60 } as const;
 
 export interface OffboardingSummaryRequestHeaders {
@@ -135,9 +135,9 @@ export class HandoverOffboardingService {
 
     const targetLower = scope.targetUserId.toLowerCase();
 
-    // Single bounded metadata-only query: NEVER fetches handover titles,
+    // Stream metadata in bounded batches: NEVER fetches handover titles,
     // task titles, document titles, work notes, item bodies, or AI chat.
-    const openHandovers = await this.repository.handovers
+    const openHandovers = this.repository.handovers
       .find({
         schemaVersion: 2,
         organizationId: new Types.ObjectId(scope.organizationId),
@@ -156,9 +156,8 @@ export class HandoverOffboardingService {
         successorUserId: 1,
       })
       .sort({ _id: 1 })
-      .limit(MAX_OFFBOARDING_OPEN_HANDOVERS)
       .lean<OffboardingHandoverProjection[]>()
-      .exec();
+      .cursor({ batchSize: MAX_OFFBOARDING_REFERENCES });
 
     const visibleByProjectId = new Map<
       string,
@@ -201,7 +200,8 @@ export class HandoverOffboardingService {
     const coordinatorRecoveryRefs: CoordinatorRecoveryRefDto[] = [];
     const seenRecoveryHandoverIds = new Set<string>();
 
-    for (const handover of openHandovers) {
+    let referenceCount = 0;
+    for await (const handover of openHandovers) {
       const handoverId = handover._id.toHexString().toLowerCase();
       const projectId = handover.projectId.toHexString().toLowerCase();
 
@@ -248,8 +248,15 @@ export class HandoverOffboardingService {
         if (isPendingSuccessor) visibleBucket.pendingSuccessorCount += 1;
         if (isCoordinator) visibleBucket.openAsCoordinatorCount += 1;
         if (isSuccessor) visibleBucket.openAsSuccessorCount += 1;
+      }
+
+      // Cap only returned references. Every row contributes to readiness.
+      if (referenceCount >= MAX_OFFBOARDING_REFERENCES) continue;
+      if (visibleBucket) {
+        referenceCount += 1;
         visibleBucket.openHandoverIdSet.add(handoverId);
       } else if (isCoordinator && !seenRecoveryHandoverIds.has(handoverId)) {
+        referenceCount += 1;
         seenRecoveryHandoverIds.add(handoverId);
         coordinatorRecoveryRefs.push({
           projectId,

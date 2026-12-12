@@ -142,7 +142,7 @@ function createMockHandoversRepo(rows: Doc[]) {
     session: () => chain,
     lean: () => {
       leanSpy();
-      return { exec: execSpy };
+      return { exec: execSpy, cursor: () => rows };
     },
     exec: execSpy,
   };
@@ -435,7 +435,7 @@ describe('G03 Handover-Aware IAM Offboarding Safe Metadata Bridge', () => {
       assignedLeaderId: 1,
       successorUserId: 1,
     });
-    expect(repoMock.limitSpy).toHaveBeenCalledWith(500);
+    expect(repoMock.limitSpy).not.toHaveBeenCalled();
     expect(findCalls.map((c) => c.collection).sort()).toEqual([
       'project_memberships',
       'project_memberships',
@@ -543,117 +543,129 @@ describe('G03 Handover-Aware IAM Offboarding Safe Metadata Bridge', () => {
     expect(summary.coordinatorRecoveryRefs).toEqual([]);
   });
 
-  it('reports activeProjectsWithoutOpenHandoverCount === 2 when target has 0 open handovers and 2 active projects', async () => {
-    const orgId = oid();
-    const adminId = oid();
-    const targetId = oid();
-    const publicProjId = oid();
-    const privateProjId = oid();
+  it.each([0, 499, 500, 501, 1000])(
+    'counts all roles while bounding references for %i rows',
+    async (size) => {
+      const orgId = oid();
+      const adminId = oid();
+      const targetId = oid();
+      const publicProjId = oid();
+      const privateProjId = oid();
+      const ids = Array.from({ length: size }, () => oid());
 
-    const { service, repoMock } = createHarness({
-      actor: {
-        id: adminId.toHexString(),
-        email: 'admin@acme.test',
-        name: 'Admin',
-        organizationId: orgId.toHexString(),
-        roles: ['ADMIN'],
-      },
-      iam: {
-        users: [{ _id: adminId, status: 'ACTIVE' }],
-        organization_memberships: [
-          { organizationId: orgId, userId: adminId, status: 'ACTIVE' },
-          { organizationId: orgId, userId: targetId, status: 'ACTIVE' },
-        ],
-        role_assignments: [
-          {
-            organizationId: orgId,
-            projectId: null,
-            userId: adminId,
-            roleCode: 'ADMIN',
-          },
-          {
-            organizationId: orgId,
-            projectId: publicProjId,
-            userId: adminId,
-            roleCode: 'TEAM_LEADER',
-          },
-        ],
-        project_memberships: [
-          {
-            organizationId: orgId,
-            projectId: publicProjId,
-            userId: targetId,
-            status: 'ACTIVE',
-          },
-          {
-            organizationId: orgId,
-            projectId: privateProjId,
-            userId: targetId,
-            status: 'ACTIVE',
-          },
-          {
-            organizationId: orgId,
-            projectId: publicProjId,
-            userId: adminId,
-            status: 'ACTIVE',
-          },
-        ],
-        projects: [
-          {
-            _id: publicProjId,
-            organizationId: orgId,
-            code: 'PUB',
-            name: 'Public App',
-            visibility: 'PUBLIC',
-            status: 'ACTIVE',
-          },
-          {
-            _id: privateProjId,
-            organizationId: orgId,
-            code: 'VAULT',
-            name: 'Private Vault',
-            visibility: 'PRIVATE',
-            status: 'ACTIVE',
-          },
-        ],
-      },
-      openHandovers: [],
-    });
+      const { service, repoMock } = createHarness({
+        actor: {
+          id: adminId.toHexString(),
+          email: 'admin@acme.test',
+          name: 'Admin',
+          organizationId: orgId.toHexString(),
+          roles: ['ADMIN'],
+        },
+        iam: {
+          users: [{ _id: adminId, status: 'ACTIVE' }],
+          organization_memberships: [
+            { organizationId: orgId, userId: adminId, status: 'ACTIVE' },
+            { organizationId: orgId, userId: targetId, status: 'ACTIVE' },
+          ],
+          role_assignments: [
+            {
+              organizationId: orgId,
+              projectId: null,
+              userId: adminId,
+              roleCode: 'ADMIN',
+            },
+            {
+              organizationId: orgId,
+              projectId: publicProjId,
+              userId: adminId,
+              roleCode: 'TEAM_LEADER',
+            },
+          ],
+          project_memberships: [
+            {
+              organizationId: orgId,
+              projectId: publicProjId,
+              userId: targetId,
+              status: 'ACTIVE',
+            },
+            {
+              organizationId: orgId,
+              projectId: privateProjId,
+              userId: targetId,
+              status: 'ACTIVE',
+            },
+            {
+              organizationId: orgId,
+              projectId: publicProjId,
+              userId: adminId,
+              status: 'ACTIVE',
+            },
+          ],
+          projects: [
+            {
+              _id: publicProjId,
+              organizationId: orgId,
+              code: 'PUB',
+              name: 'Public App',
+              visibility: 'PUBLIC',
+              status: 'ACTIVE',
+            },
+            {
+              _id: privateProjId,
+              organizationId: orgId,
+              code: 'VAULT',
+              name: 'Private Vault',
+              visibility: 'PRIVATE',
+              status: 'ACTIVE',
+            },
+          ],
+        },
+        openHandovers: ids.map((_id, i) => ({
+          _id,
+          projectId: publicProjId,
+          assignedLeaderId: targetId.toHexString(),
+          departingUserId:
+            i >= 500 ? targetId.toHexString() : adminId.toHexString(),
+          successorUserId: ' ',
+        })),
+      });
 
-    const summary = await service.getMemberOffboardingSummary(
-      orgId.toHexString(),
-      targetId.toHexString(),
-      { authorization: 'Bearer valid-jwt' },
-    );
+      const summary = await service.getMemberOffboardingSummary(
+        orgId.toHexString(),
+        targetId.toHexString(),
+        { authorization: 'Bearer valid-jwt' },
+      );
 
-    expect(summary.counts).toEqual({
-      openAsDepartingCount: 0,
-      pendingSuccessorCount: 0,
-      openAsCoordinatorCount: 0,
-      openAsSuccessorCount: 0,
-      activeProjectCount: 2,
-      activeProjectsWithoutOpenHandoverCount: 2,
-      hiddenPrivateProjectCount: 1,
-    });
-    expect(summary.visibleProjects).toEqual([
-      {
-        projectId: publicProjId.toHexString(),
-        key: 'PUB',
-        name: 'Public App',
-        openAsDepartingCount: 0,
-        pendingSuccessorCount: 0,
-        openAsCoordinatorCount: 0,
+      const departing = Math.max(0, size - 500);
+      expect(summary.counts).toEqual({
+        openAsDepartingCount: departing,
+        pendingSuccessorCount: departing,
+        openAsCoordinatorCount: size,
         openAsSuccessorCount: 0,
-        openHandoverIds: [],
-        canInitiateHandover: true,
-        canOpenHandoverWorkspace: true,
-      },
-    ]);
-    expect(summary.coordinatorRecoveryRefs).toEqual([]);
-    expect(JSON.stringify(summary)).not.toContain('VAULT');
-    expect(JSON.stringify(summary)).not.toContain('Private Vault');
-    expect(repoMock.findSpy).toHaveBeenCalledTimes(1);
-  });
+        activeProjectCount: 2,
+        activeProjectsWithoutOpenHandoverCount: departing ? 1 : 2,
+        hiddenPrivateProjectCount: 1,
+      });
+      expect(summary.visibleProjects).toEqual([
+        {
+          projectId: publicProjId.toHexString(),
+          key: 'PUB',
+          name: 'Public App',
+          openAsDepartingCount: departing,
+          pendingSuccessorCount: departing,
+          openAsCoordinatorCount: size,
+          openAsSuccessorCount: 0,
+          openHandoverIds: ids.slice(0, 500).map((id) => id.toHexString()),
+          canInitiateHandover: departing === 0,
+          canOpenHandoverWorkspace: true,
+        },
+      ]);
+      expect(summary.coordinatorRecoveryRefs).toEqual([]);
+      expect(JSON.stringify(summary)).not.toContain('VAULT');
+      expect(JSON.stringify(summary)).not.toContain('Private Vault');
+      expect(repoMock.findSpy).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('denies non-admin callers (MEMBER and Project TEAM_LEADER without Org ADMIN) with 403 and never leaks target existence', async () => {
     const orgId = oid();
