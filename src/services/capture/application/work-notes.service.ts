@@ -13348,6 +13348,16 @@ export class WorkNotesService {
         },
       };
     }
+    // BE-01: Report the resolved cited version's approval status rather than the parent
+    // document's mutable draft/pending status when an approved v1 snapshot remains active
+    // while v2 is in DRAFT or PENDING_REVIEW. Fail closed if version status is unknown.
+    const approvedVer = resolveDocumentApprovedVersion(parentDoc);
+    const effectiveVersionStatus =
+      versionStatus ||
+      (docStatus === 'APPROVED' ||
+      (approvedVer !== null && versionNo <= approvedVer)
+        ? 'APPROVED'
+        : docStatus);
     const resolvedTitle = text(matchedVersion.title) || text(parentDoc.title);
     return {
       outcome: 'AUTHORIZED',
@@ -13356,7 +13366,7 @@ export class WorkNotesService {
         id: String(parentDoc._id),
         version: versionNo,
         ...(resolvedTitle ? { title: resolvedTitle } : {}),
-        ...(docStatus ? { status: docStatus } : {}),
+        ...(effectiveVersionStatus ? { status: effectiveVersionStatus } : {}),
         isRevoked: false,
       },
     };
@@ -13376,9 +13386,12 @@ export class WorkNotesService {
       approvedVer ??
       positiveInteger(matchedDoc.currentVersionNumber) ??
       1;
+    const isVersionApproved =
+      docStatus === 'APPROVED' ||
+      (approvedVer !== null && versionNo <= approvedVer);
     const isRevoked =
       docStatus === 'ARCHIVED' ||
-      (docStatus !== 'APPROVED' && approvedVer === null) ||
+      !isVersionApproved ||
       isKnowledgeSyncRevoked(matchedDoc.knowledgeSync);
     if (isRevoked) {
       return {
@@ -13392,6 +13405,7 @@ export class WorkNotesService {
         },
       };
     }
+    const effectiveStatus = isVersionApproved ? 'APPROVED' : docStatus;
     return {
       outcome: 'AUTHORIZED',
       source: {
@@ -13399,7 +13413,7 @@ export class WorkNotesService {
         id: String(matchedDoc._id),
         version: versionNo,
         ...(text(matchedDoc.title) ? { title: text(matchedDoc.title) } : {}),
-        ...(docStatus ? { status: docStatus } : {}),
+        ...(effectiveStatus ? { status: effectiveStatus } : {}),
         isRevoked: false,
       },
     };

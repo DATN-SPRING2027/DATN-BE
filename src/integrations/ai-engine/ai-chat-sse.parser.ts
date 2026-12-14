@@ -636,12 +636,22 @@ export async function* transformSagSseStream(
       const cognitiveTier = ALLOWED_COGNITIVE_TIERS.has(rawTier)
         ? (rawTier as AiChatCognitiveTier)
         : undefined;
-      const parsedCitations = Array.isArray(payload.citations)
-        ? payload.citations
+      const rawPayloadCitations = payload.citations;
+      const hasMalformedPayloadCitations =
+        (rawPayloadCitations !== undefined &&
+          rawPayloadCitations !== null &&
+          !Array.isArray(rawPayloadCitations)) ||
+        (Array.isArray(rawPayloadCitations) &&
+          rawPayloadCitations.length > 0 &&
+          rawPayloadCitations.some((item) => mapSagCitation(item) === null));
+      const effectiveRevokedBySecurityGuard =
+        revokedBySecurityGuard || hasMalformedPayloadCitations;
+      const parsedCitations = Array.isArray(rawPayloadCitations)
+        ? rawPayloadCitations
             .map(mapSagCitation)
             .filter((item): item is AiChatCitationDto => item !== null)
         : [];
-      const citations = revokedBySecurityGuard ? [] : parsedCitations;
+      const citations = effectiveRevokedBySecurityGuard ? [] : parsedCitations;
       const extracted = Array.isArray(payload.steps)
         ? extractSanitizedStepsAndSessionCitations(payload.steps)
         : null;
@@ -679,25 +689,44 @@ export async function* transformSagSseStream(
               totalTokens: usageTotalTokens,
             }
           : undefined;
+      const finalContent = effectiveRevokedBySecurityGuard ? '' : content;
+      const finalAnswerStatus = effectiveRevokedBySecurityGuard
+        ? 'no_answer'
+        : answerStatus;
+      const finalAnswerDisposition = effectiveRevokedBySecurityGuard
+        ? 'pure_abstention'
+        : answerDisposition;
+      const finalNoAnswerReason =
+        hasMalformedPayloadCitations && !noAnswerReason
+          ? 'malformed_citation_contract'
+          : noAnswerReason;
       yield {
         event: 'completed',
         data: {
           messageId,
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(regeneratedFromMessageId ? { regeneratedFromMessageId } : {}),
-          content,
-          answerStatus,
-          ...(answerDisposition ? { answerDisposition } : {}),
-          ...(abstentionExplanation ? { abstentionExplanation } : {}),
+          content: finalContent,
+          answerStatus: finalAnswerStatus,
+          ...(finalAnswerDisposition
+            ? { answerDisposition: finalAnswerDisposition }
+            : {}),
+          ...(!effectiveRevokedBySecurityGuard && abstentionExplanation
+            ? { abstentionExplanation }
+            : {}),
           ...(partial ? { partial } : {}),
-          ...(noAnswerReason ? { noAnswerReason } : {}),
+          ...(finalNoAnswerReason
+            ? { noAnswerReason: finalNoAnswerReason }
+            : {}),
           ...(degraded ? { degraded } : {}),
           ...(degradedReason ? { degradedReason } : {}),
-          ...(revokedBySecurityGuard ? { revokedBySecurityGuard: true } : {}),
+          ...(effectiveRevokedBySecurityGuard
+            ? { revokedBySecurityGuard: true }
+            : {}),
           ...(cognitiveTier ? { cognitiveTier } : {}),
           citations,
           sessionCitations:
-            revokedBySecurityGuard || !extracted
+            effectiveRevokedBySecurityGuard || !extracted
               ? []
               : extracted.sessionCitations,
           retrievalSteps:

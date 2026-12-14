@@ -12,10 +12,14 @@ import { AiChatService } from './ai-chat.service';
 import {
   type AiChatSseFrame,
   mapSagCitation,
+  mapSagMessage,
+  mapSagSharedAnswer,
   sanitizeContinuumActorDisplayName,
   sanitizeContinuumActorHeaderName,
 } from './ai-chat.types';
+import { transformSagSseStream } from './ai-chat-sse.parser';
 import type { AiEngineClient } from './ai-engine.port';
+import { WorkNotesService } from '../../services/capture/application/work-notes.service';
 import type { AuthenticationApplicationService } from '../../services/iam/application/authentication/authentication.application.service';
 import type { HandoverIamScopeService } from '../../services/iam/application/projects/handover-iam-scope.service';
 import type { IamActorContextService } from '../../services/iam/application/projects/iam-actor-context.service';
@@ -3711,9 +3715,12 @@ describe('AiChatService', () => {
           retrievalMs: 42,
           firstProgressMs: 24,
           firstRawProviderTokenMs: 110,
-          firstVerifiedAnswerMs: 150,
+          sagFirstVerifiedAnswerMs: 150,
           cancellationMs: null,
         });
+        expect(
+          completedA.data.timings!.firstVerifiedAnswerMs,
+        ).toBeGreaterThanOrEqual(150);
         expect(completedA.data.timings!.e2eMs).toBeGreaterThanOrEqual(180);
       }
 
@@ -3841,6 +3848,236 @@ describe('AiChatService', () => {
       expect(capturedDisconnectSignal?.aborted).toBe(true);
       const endC = await genC.next();
       expect(endC.done).toBe(true);
+    });
+
+    it('BE-01/BE-02/BE-03: preserves approved v1 during v2 draft, fails closed on malformed citations, and measures BE-released firstVerifiedAnswerMs', async () => {
+      // BE-01: Approved v1 remains APPROVED while parent document has v2 in DRAFT/PENDING_REVIEW; v2 DRAFT and ARCHIVED stay revoked.
+      const proto = WorkNotesService.prototype as unknown as {
+        evaluateResolvedProjectDocumentVersion: (
+          matchedVersion: Record<string, unknown>,
+          parentDoc: Record<string, unknown>,
+        ) => {
+          outcome: string;
+          source?: { status?: string; isRevoked?: boolean; version?: number };
+        };
+        evaluateResolvedProjectDocument: (
+          matchedDoc: Record<string, unknown>,
+        ) => {
+          outcome: string;
+          source?: { status?: string; isRevoked?: boolean; version?: number };
+        };
+      };
+
+      const parentDraftV2 = {
+        _id: '507f1f77bcf86cd799439101',
+        title: 'API Spec',
+        status: 'DRAFT',
+        latestApprovedVersionNumber: 1,
+        currentVersionNumber: 2,
+        knowledgeSync: { version: 1, status: 'SYNCED' },
+      };
+      expect(
+        proto.evaluateResolvedProjectDocumentVersion(
+          { versionNumber: 1, status: 'APPROVED', title: 'API Spec v1' },
+          parentDraftV2,
+        ),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 1, status: 'APPROVED', isRevoked: false },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocumentVersion(
+          { versionNumber: 1, status: '', title: 'API Spec v1' },
+          { ...parentDraftV2, status: 'PENDING_REVIEW' },
+        ),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 1, status: 'APPROVED', isRevoked: false },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocumentVersion(
+          { versionNumber: 2, status: 'DRAFT' },
+          parentDraftV2,
+        ),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 2, status: 'REVOKED', isRevoked: true },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocumentVersion(
+          { versionNumber: 1, status: 'APPROVED' },
+          { ...parentDraftV2, status: 'ARCHIVED' },
+        ),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 1, status: 'ARCHIVED', isRevoked: true },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocument(parentDraftV2),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 1, status: 'APPROVED', isRevoked: false },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocument({
+          ...parentDraftV2,
+          knowledgeSync: { version: 2 },
+        }),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 2, status: 'REVOKED', isRevoked: true },
+      });
+
+      // BE-02: Malformed citation entry in SSE / history / shared answer MUST fail closed (never drop silently and pass prose!)
+      const malformedMsg = mapSagMessage({
+        id: 'm-malformed',
+        role: 'assistant',
+        content: 'CANARY-MALFORMED-HISTORY-PROSE',
+        status: 'ok',
+        answer_status: 'answered',
+        created_at: '2026-12-14T10:00:00Z',
+        citations: [{ n: 1, document_id: '', source_id: '' }],
+      });
+      expect(malformedMsg?.revokedBySecurityGuard).toBe(true);
+      expect(malformedMsg?.noAnswerReason).toBe('malformed_citation_contract');
+      expect(malformedMsg?.content).toBe('');
+      expect(malformedMsg?.citations).toEqual([]);
+
+      const malformedShared = mapSagSharedAnswer({
+        share: {
+          id: 'sh-malformed',
+          project_id: sseProjectId,
+          message_id: 'm-malformed',
+          created_at: '2026-12-14T10:00:00Z',
+        },
+        question: { content: 'Q' },
+        answer: {
+          id: 'a-malformed',
+          content: 'CANARY-MALFORMED-SHARE-PROSE',
+          citations: 'not-an-array',
+        },
+      });
+      expect(malformedShared?.answer.revokedBySecurityGuard).toBe(true);
+      expect(malformedShared?.answer.content).toBe('');
+      expect(malformedShared?.answer.citations).toEqual([]);
+
+      const sseMalformedFrames: AiChatSseFrame[] = [];
+      for await (const frame of transformSagSseStream(
+        createSseStream(
+          `event: run.completed\ndata: ${JSON.stringify({
+            type: 'run.completed',
+            payload: {
+              message_id: 'm-sse-malformed',
+              output: 'CANARY-MALFORMED-SSE-PROSE',
+              answer_status: 'answered',
+              citations: [{ bad_field: 123 }],
+            },
+          })}\n\n`,
+        ),
+        { threadId: 'thr_malformed' },
+      )) {
+        sseMalformedFrames.push(frame);
+      }
+      const parsedMalformedSse = sseMalformedFrames.find(
+        (f) => f.event === 'completed',
+      );
+      expect(parsedMalformedSse?.event).toBe('completed');
+      if (parsedMalformedSse?.event === 'completed') {
+        expect(parsedMalformedSse.data.revokedBySecurityGuard).toBe(true);
+        expect(parsedMalformedSse.data.noAnswerReason).toBe(
+          'malformed_citation_contract',
+        );
+        expect(parsedMalformedSse.data.content).toBe('');
+        expect(parsedMalformedSse.data.citations).toEqual([]);
+      }
+      const validEmptyMsg = mapSagMessage({
+        id: 'm-valid-empty',
+        role: 'assistant',
+        content: 'General reply',
+        status: 'ok',
+        answer_status: 'answered',
+        created_at: '2026-12-14T10:00:00Z',
+        citations: [],
+      });
+      expect(validEmptyMsg?.revokedBySecurityGuard).toBeUndefined();
+      expect(validEmptyMsg?.content).toBe('General reply');
+
+      // BE-03: Delayed BE reauthorization advances firstVerifiedAnswerMs past upstream sagFirstVerifiedAnswerMs
+      const {
+        service,
+        requestStreamMock,
+        resolveContinuumSourcesBySagDocumentIds,
+      } = createSecurityHarness();
+      requestStreamMock.mockResolvedValueOnce({
+        stream: createSseStream(
+          'event: message.delta\ndata: {"type":"message.delta","payload":{"role":"assistant","delta":"Verified BE-03 answer [1]."}}\n\n' +
+            `event: run.completed\ndata: ${JSON.stringify({
+              type: 'run.completed',
+              payload: {
+                message_id: 'msg_be03_delay',
+                reply_to_message_id: 'u_be03',
+                output: 'Verified BE-03 answer [1].',
+                answer_status: 'answered',
+                citations: [
+                  {
+                    n: 1,
+                    source_id: 'src-ok',
+                    document_id: 'sag-doc-be03',
+                    document_name: 'Spec',
+                    version_no: 1,
+                  },
+                ],
+                steps: [],
+                timings: {
+                  retrieval_ms: 10,
+                  first_progress_ms: 5,
+                  first_raw_provider_token_ms: 15,
+                  first_verified_answer_ms: 20,
+                  e2e_ms: 25,
+                  cancellation_ms: null,
+                },
+              },
+            })}\n\n`,
+        ),
+      });
+      resolveContinuumSourcesBySagDocumentIds.mockImplementationOnce(
+        async () => {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          return new Map([
+            [
+              'sag-doc-be03',
+              {
+                outcome: 'AUTHORIZED',
+                source: {
+                  kind: 'PROJECT_DOCUMENT',
+                  id: '507f1f77bcf86cd799439099',
+                  version: 1,
+                  status: 'APPROVED',
+                  isRevoked: false,
+                },
+              },
+            ],
+          ]);
+        },
+      );
+      const genDelay = await service.openAskStream(
+        { authorization: 'Bearer peer-member-jwt' },
+        sseProjectId,
+        'thr_be03',
+        { query: 'Measure BE-03 verified release latency' },
+      );
+      const framesDelay: AiChatSseFrame[] = [];
+      for await (const frame of genDelay) {
+        framesDelay.push(frame);
+      }
+      const completedDelay = framesDelay.find((f) => f.event === 'completed');
+      expect(completedDelay?.event).toBe('completed');
+      if (completedDelay?.event === 'completed') {
+        expect(completedDelay.data.timings?.sagFirstVerifiedAnswerMs).toBe(20);
+        expect(
+          completedDelay.data.timings?.firstVerifiedAnswerMs,
+        ).toBeGreaterThanOrEqual(50);
+      }
     });
   });
 });

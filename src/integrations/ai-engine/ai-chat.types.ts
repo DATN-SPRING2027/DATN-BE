@@ -101,6 +101,7 @@ export type AiChatStreamTimingsDto = Readonly<{
   firstProgressMs: number | null;
   firstRawProviderTokenMs: number | null;
   firstVerifiedAnswerMs: number | null;
+  sagFirstVerifiedAnswerMs?: number | null;
   e2eMs: number;
   cancellationMs: number | null;
 }>;
@@ -1085,11 +1086,22 @@ export function mapSagMessage(raw: unknown): AiChatMessageDto | null {
     rawErrorCode && WHITELISTED_MESSAGE_ERROR_CODES.has(rawErrorCode)
       ? rawErrorCode
       : undefined;
-  const citations = Array.isArray(raw.citations)
-    ? raw.citations
-        .map(mapSagCitation)
-        .filter((item): item is AiChatCitationDto => item !== null)
+  const rawCitationsList = raw.citations;
+  const hasInvalidCitationsType =
+    rawCitationsList !== undefined &&
+    rawCitationsList !== null &&
+    !Array.isArray(rawCitationsList);
+  const mappedCitationsRaw = Array.isArray(rawCitationsList)
+    ? rawCitationsList.map(mapSagCitation)
     : [];
+  const hasMalformedCitations =
+    hasInvalidCitationsType ||
+    (Array.isArray(rawCitationsList) &&
+      rawCitationsList.length > 0 &&
+      mappedCitationsRaw.some((item) => item === null));
+  const citations = mappedCitationsRaw.filter(
+    (item): item is AiChatCitationDto => item !== null,
+  );
   const { retrievalSteps, sessionCitations } =
     extractSanitizedStepsAndSessionCitations(raw.steps);
 
@@ -1101,14 +1113,19 @@ export function mapSagMessage(raw: unknown): AiChatMessageDto | null {
   const rawDisposition = sanitizeAnswerDisposition(
     raw.answer_disposition ?? raw.answerDisposition,
   );
-  const noAnswerReason = sanitizeReasonToken(
+  const rawNoAnswerReason = sanitizeReasonToken(
     raw.no_answer_reason ?? raw.noAnswerReason,
   );
+  const noAnswerReason =
+    hasMalformedCitations && !rawNoAnswerReason
+      ? 'malformed_citation_contract'
+      : rawNoAnswerReason;
   const revokedBySecurityGuard =
     raw.revoked_by_security_guard === true ||
     raw.revokedBySecurityGuard === true ||
     noAnswerReason === 'source_revoked_in_flight' ||
-    noAnswerReason === 'membership_revoked_in_flight';
+    noAnswerReason === 'membership_revoked_in_flight' ||
+    hasMalformedCitations;
 
   const answerDisposition: AiChatAnswerDisposition | undefined =
     revokedBySecurityGuard ? 'pure_abstention' : rawDisposition;
@@ -1130,7 +1147,7 @@ export function mapSagMessage(raw: unknown): AiChatMessageDto | null {
     ...(regeneratedFromMessageId ? { regeneratedFromMessageId } : {}),
     ...(isInherited !== undefined ? { isInherited } : {}),
     role,
-    content,
+    content: hasMalformedCitations ? '' : content,
     status,
     ...(answerStatus ? { answerStatus } : {}),
     ...(answerDisposition ? { answerDisposition } : {}),
@@ -1217,22 +1234,34 @@ export function mapSagSharedAnswer(raw: unknown): AiChatSharedAnswerDto | null {
     return null;
   }
 
-  const citations = Array.isArray(answerRec.citations)
-    ? answerRec.citations
-        .map(mapSagCitation)
-        .filter((item): item is AiChatCitationDto => item !== null)
+  const rawSharedCitations = answerRec.citations;
+  const hasInvalidSharedCitationsType =
+    rawSharedCitations !== undefined &&
+    rawSharedCitations !== null &&
+    !Array.isArray(rawSharedCitations);
+  const mappedSharedCitationsRaw = Array.isArray(rawSharedCitations)
+    ? rawSharedCitations.map(mapSagCitation)
     : [];
+  const hasMalformedSharedCitations =
+    hasInvalidSharedCitationsType ||
+    (Array.isArray(rawSharedCitations) &&
+      rawSharedCitations.length > 0 &&
+      mappedSharedCitationsRaw.some((item) => item === null));
+  const citations = mappedSharedCitationsRaw.filter(
+    (item): item is AiChatCitationDto => item !== null,
+  );
 
   const revokedBySecurityGuard =
     answerRec.revoked_by_security_guard === true ||
-    answerRec.revokedBySecurityGuard === true;
+    answerRec.revokedBySecurityGuard === true ||
+    hasMalformedSharedCitations;
 
   return {
     share,
     question: { content: questionRec.content },
     answer: {
       id: answerId,
-      content: answerRec.content,
+      content: hasMalformedSharedCitations ? '' : answerRec.content,
       citations: revokedBySecurityGuard ? [] : citations,
       ...(revokedBySecurityGuard ? { revokedBySecurityGuard: true } : {}),
     },

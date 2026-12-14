@@ -1391,16 +1391,28 @@ export class AiChatService {
               }
             }
 
-            // All security checks passed: merge verified BE timing telemetry if upstream sent timings.
+            // All security checks passed: separate SAG upstream timing from BE post-authorization release timing (BE-03).
             const verifiedReleaseMs = elapsedNowMs();
             if (candidateCompleted.timings) {
               const upstreamTimings = candidateCompleted.timings;
-              const mergedFirstVerified =
-                candidateCompleted.answerStatus === 'answered'
-                  ? (upstreamTimings.firstVerifiedAnswerMs ?? verifiedReleaseMs)
-                  : upstreamTimings.firstVerifiedAnswerMs;
+              const hasVerifiedRelease =
+                !candidateCompleted.revokedBySecurityGuard &&
+                candidateCompleted.answerStatus === 'answered' &&
+                candidateCompleted.content.trim().length > 0;
+              const mergedFirstVerified = hasVerifiedRelease
+                ? Math.max(
+                    upstreamTimings.firstVerifiedAnswerMs ?? 0,
+                    verifiedReleaseMs,
+                  )
+                : null;
               const mergedTimings: AiChatStreamTimingsDto = {
                 ...upstreamTimings,
+                ...(upstreamTimings.firstVerifiedAnswerMs !== undefined
+                  ? {
+                      sagFirstVerifiedAnswerMs:
+                        upstreamTimings.firstVerifiedAnswerMs,
+                    }
+                  : {}),
                 firstProgressMs:
                   upstreamTimings.firstProgressMs ?? firstProgressAtMs,
                 firstVerifiedAnswerMs: mergedFirstVerified,
