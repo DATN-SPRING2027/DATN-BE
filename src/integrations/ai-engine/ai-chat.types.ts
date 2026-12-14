@@ -65,6 +65,46 @@ export type AiChatRetrievalStepDto = Readonly<{
   resultSummary?: string;
 }>;
 
+export type AiChatProgressPhase =
+  | 'searching_knowledge'
+  | 'selecting_evidence'
+  | 'generating_answer'
+  | 'verifying_answer'
+  | 'finalizing';
+
+export const SAFE_PROGRESS_PHASE_LABELS: Readonly<
+  Record<AiChatProgressPhase, string>
+> = {
+  searching_knowledge: 'Searching project knowledge',
+  selecting_evidence: 'Selecting verified evidence',
+  generating_answer: 'Generating grounded answer',
+  verifying_answer: 'Verifying citations and grounding',
+  finalizing: 'Finalizing response',
+};
+
+export type AiChatProgressEventData = Readonly<{
+  phase: AiChatProgressPhase;
+  label: string;
+  elapsedMs: number;
+}>;
+
+export type AiChatDeltaVerificationTier =
+  | 'deterministic_sentence_block'
+  | 'post_verification_buffered'
+  | 'unverified_open_chat';
+
+export type AiChatAnswerDisposition =
+  'answered' | 'partial_answered' | 'cited_abstention' | 'pure_abstention';
+
+export type AiChatStreamTimingsDto = Readonly<{
+  retrievalMs: number;
+  firstProgressMs: number | null;
+  firstRawProviderTokenMs: number | null;
+  firstVerifiedAnswerMs: number | null;
+  e2eMs: number;
+  cancellationMs: number | null;
+}>;
+
 export type AiChatMessageDto = Readonly<{
   id: string;
   replyToMessageId?: string;
@@ -73,10 +113,15 @@ export type AiChatMessageDto = Readonly<{
   role: 'user' | 'assistant';
   content: string;
   status: 'ok' | 'failed' | 'cancelled';
+  answerStatus?: 'answered' | 'no_answer';
+  answerDisposition?: AiChatAnswerDisposition;
+  noAnswerReason?: string;
+  abstentionExplanation?: string;
   errorCode?: string;
   citations: readonly AiChatCitationDto[];
   sessionCitations: readonly AiChatSessionCitationDto[];
   retrievalSteps: readonly AiChatRetrievalStepDto[];
+  revokedBySecurityGuard?: boolean;
   createdAt: string;
 }>;
 
@@ -96,6 +141,8 @@ export type AiChatStepEventData = AiChatRetrievalStepDto;
 
 export type AiChatDeltaEventData = Readonly<{
   text: string;
+  verified?: boolean;
+  verificationTier?: AiChatDeltaVerificationTier;
 }>;
 
 export type AiChatProviderUsageDto = Readonly<{
@@ -116,14 +163,18 @@ export type AiChatCompletedEventData = Readonly<{
   regeneratedFromMessageId?: string;
   content: string;
   answerStatus: 'answered' | 'no_answer';
+  answerDisposition?: AiChatAnswerDisposition;
+  abstentionExplanation?: string;
   partial?: boolean;
   noAnswerReason?: string;
   degraded?: boolean;
   degradedReason?: string;
+  revokedBySecurityGuard?: boolean;
   cognitiveTier?: AiChatCognitiveTier;
   citations: readonly AiChatCitationDto[];
   sessionCitations: readonly AiChatSessionCitationDto[];
   retrievalSteps: readonly AiChatRetrievalStepDto[];
+  timings?: AiChatStreamTimingsDto;
   usage?: AiChatProviderUsageDto;
 }>;
 
@@ -134,6 +185,8 @@ export type AiChatFailedEventData = Readonly<{
   messageId?: string;
   replyToMessageId?: string;
   regeneratedFromMessageId?: string;
+  revokedBySecurityGuard?: boolean;
+  timings?: AiChatStreamTimingsDto;
 }>;
 
 export type AiChatFeedbackRating = 'LIKE' | 'DISLIKE';
@@ -181,6 +234,7 @@ export type AiChatSharedAnswerDto = Readonly<{
     id: string;
     content: string;
     citations: readonly AiChatCitationDto[];
+    revokedBySecurityGuard?: boolean;
   }>;
 }>;
 
@@ -263,6 +317,7 @@ export type AiChatThoughtEventData = Readonly<{
 
 export type AiChatSseFrame =
   | Readonly<{ event: 'started'; data: AiChatStartedEventData }>
+  | Readonly<{ event: 'progress'; data: AiChatProgressEventData }>
   | Readonly<{ event: 'step'; data: AiChatStepEventData }>
   | Readonly<{ event: 'thought'; data: AiChatThoughtEventData }>
   | Readonly<{ event: 'delta'; data: AiChatDeltaEventData }>
@@ -652,6 +707,132 @@ export function sanitizeThoughtDelta(value: unknown): string | undefined {
   return cleaned.slice(0, 1000);
 }
 
+const ALLOWED_PROGRESS_PHASES = new Set<string>([
+  'searching_knowledge',
+  'selecting_evidence',
+  'generating_answer',
+  'verifying_answer',
+  'finalizing',
+]);
+
+const ALLOWED_DELTA_VERIFICATION_TIERS = new Set<string>([
+  'deterministic_sentence_block',
+  'post_verification_buffered',
+  'unverified_open_chat',
+]);
+
+const ALLOWED_ANSWER_DISPOSITIONS = new Set<string>([
+  'answered',
+  'partial_answered',
+  'cited_abstention',
+  'pure_abstention',
+]);
+
+export function sanitizeProgressPhase(
+  value: unknown,
+): AiChatProgressPhase | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return ALLOWED_PROGRESS_PHASES.has(trimmed)
+    ? (trimmed as AiChatProgressPhase)
+    : undefined;
+}
+
+export function sanitizeDeltaVerificationTier(
+  value: unknown,
+): AiChatDeltaVerificationTier | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return ALLOWED_DELTA_VERIFICATION_TIERS.has(trimmed)
+    ? (trimmed as AiChatDeltaVerificationTier)
+    : undefined;
+}
+
+export function sanitizeAnswerDisposition(
+  value: unknown,
+): AiChatAnswerDisposition | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return ALLOWED_ANSWER_DISPOSITIONS.has(trimmed)
+    ? (trimmed as AiChatAnswerDisposition)
+    : undefined;
+}
+
+export function sanitizeReasonToken(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.trim().slice(0, 64);
+  return /^[a-zA-Z0-9_.:-]+$/.test(cleaned) ? cleaned : undefined;
+}
+
+export function sanitizeAbstentionExplanation(
+  value: unknown,
+): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = redactSensitiveInline(
+    // eslint-disable-next-line no-control-regex
+    value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ''),
+  ).trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, 1200);
+}
+
+function nullableNonNegativeInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.round(value);
+  }
+  return null;
+}
+
+export function mapSagStreamTimings(
+  raw: unknown,
+): AiChatStreamTimingsDto | undefined {
+  if (!isRecord(raw)) return undefined;
+  const hasKnownKey =
+    'retrieval_ms' in raw ||
+    'retrievalMs' in raw ||
+    'first_progress_ms' in raw ||
+    'firstProgressMs' in raw ||
+    'first_raw_provider_token_ms' in raw ||
+    'firstRawProviderTokenMs' in raw ||
+    'first_verified_answer_ms' in raw ||
+    'firstVerifiedAnswerMs' in raw ||
+    'e2e_ms' in raw ||
+    'e2eMs' in raw ||
+    'cancellation_ms' in raw ||
+    'cancellationMs' in raw;
+  if (!hasKnownKey) return undefined;
+
+  const retrievalMs = nonNegativeInt(raw.retrieval_ms ?? raw.retrievalMs);
+  const firstProgressMs = nullableNonNegativeInt(
+    raw.first_progress_ms ?? raw.firstProgressMs,
+  );
+  const firstRawProviderTokenMs = nullableNonNegativeInt(
+    raw.first_raw_provider_token_ms ?? raw.firstRawProviderTokenMs,
+  );
+  const firstVerifiedAnswerMs = nullableNonNegativeInt(
+    raw.first_verified_answer_ms ?? raw.firstVerifiedAnswerMs,
+  );
+  const cancellationMs = nullableNonNegativeInt(
+    raw.cancellation_ms ?? raw.cancellationMs,
+  );
+  const rawE2eMs = nonNegativeInt(raw.e2e_ms ?? raw.e2eMs);
+  const e2eMs = Math.max(
+    rawE2eMs,
+    retrievalMs,
+    firstVerifiedAnswerMs ?? 0,
+    firstProgressMs ?? 0,
+  );
+
+  return {
+    retrievalMs,
+    firstProgressMs,
+    firstRawProviderTokenMs,
+    firstVerifiedAnswerMs,
+    e2eMs,
+    cancellationMs,
+  };
+}
+
 export function sanitizeResultSummary(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const cleaned = redactSensitiveInline(
@@ -868,6 +1049,8 @@ const WHITELISTED_MESSAGE_ERROR_CODES = new Set<string>([
   'CONFIGURATION_ERROR',
   'STREAM_INTERRUPTED',
   'STREAM_ERROR',
+  'SOURCE_REVOKED_IN_FLIGHT',
+  'MEMBERSHIP_REVOKED_IN_FLIGHT',
 ]);
 
 export function mapSagMessage(raw: unknown): AiChatMessageDto | null {
@@ -910,6 +1093,37 @@ export function mapSagMessage(raw: unknown): AiChatMessageDto | null {
   const { retrievalSteps, sessionCitations } =
     extractSanitizedStepsAndSessionCitations(raw.steps);
 
+  const rawAnswerStatus = raw.answer_status ?? raw.answerStatus;
+  const parsedAnswerStatus =
+    rawAnswerStatus === 'answered' || rawAnswerStatus === 'no_answer'
+      ? rawAnswerStatus
+      : undefined;
+  const rawDisposition = sanitizeAnswerDisposition(
+    raw.answer_disposition ?? raw.answerDisposition,
+  );
+  const noAnswerReason = sanitizeReasonToken(
+    raw.no_answer_reason ?? raw.noAnswerReason,
+  );
+  const revokedBySecurityGuard =
+    raw.revoked_by_security_guard === true ||
+    raw.revokedBySecurityGuard === true ||
+    noAnswerReason === 'source_revoked_in_flight' ||
+    noAnswerReason === 'membership_revoked_in_flight';
+
+  const answerDisposition: AiChatAnswerDisposition | undefined =
+    revokedBySecurityGuard ? 'pure_abstention' : rawDisposition;
+  const answerStatus: 'answered' | 'no_answer' | undefined =
+    revokedBySecurityGuard ||
+    answerDisposition === 'cited_abstention' ||
+    answerDisposition === 'pure_abstention'
+      ? 'no_answer'
+      : parsedAnswerStatus;
+  const abstentionExplanation = revokedBySecurityGuard
+    ? undefined
+    : sanitizeAbstentionExplanation(
+        raw.abstention_explanation ?? raw.abstentionExplanation,
+      );
+
   return {
     id,
     ...(replyToMessageId ? { replyToMessageId } : {}),
@@ -918,10 +1132,15 @@ export function mapSagMessage(raw: unknown): AiChatMessageDto | null {
     role,
     content,
     status,
+    ...(answerStatus ? { answerStatus } : {}),
+    ...(answerDisposition ? { answerDisposition } : {}),
+    ...(noAnswerReason ? { noAnswerReason } : {}),
+    ...(abstentionExplanation ? { abstentionExplanation } : {}),
     ...(errorCode ? { errorCode } : {}),
-    citations,
-    sessionCitations,
+    citations: revokedBySecurityGuard ? [] : citations,
+    sessionCitations: revokedBySecurityGuard ? [] : sessionCitations,
     retrievalSteps,
+    ...(revokedBySecurityGuard ? { revokedBySecurityGuard: true } : {}),
     createdAt,
   };
 }
@@ -1004,13 +1223,18 @@ export function mapSagSharedAnswer(raw: unknown): AiChatSharedAnswerDto | null {
         .filter((item): item is AiChatCitationDto => item !== null)
     : [];
 
+  const revokedBySecurityGuard =
+    answerRec.revoked_by_security_guard === true ||
+    answerRec.revokedBySecurityGuard === true;
+
   return {
     share,
     question: { content: questionRec.content },
     answer: {
       id: answerId,
       content: answerRec.content,
-      citations,
+      citations: revokedBySecurityGuard ? [] : citations,
+      ...(revokedBySecurityGuard ? { revokedBySecurityGuard: true } : {}),
     },
   };
 }

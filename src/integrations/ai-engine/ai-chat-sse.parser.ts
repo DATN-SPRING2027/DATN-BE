@@ -1,11 +1,19 @@
 import {
+  type AiChatAnswerDisposition,
   type AiChatCitationDto,
   type AiChatCognitiveTier,
   type AiChatRetrievalStepDto,
   type AiChatSseFrame,
+  SAFE_PROGRESS_PHASE_LABELS,
   extractSanitizedStepsAndSessionCitations,
   mapSagCitation,
+  mapSagStreamTimings,
+  sanitizeAbstentionExplanation,
+  sanitizeAnswerDisposition,
   sanitizeCognitivePhase,
+  sanitizeDeltaVerificationTier,
+  sanitizeProgressPhase,
+  sanitizeReasonToken,
   sanitizeResultSummary,
   sanitizeRetryReason,
   sanitizeStepRefs,
@@ -21,12 +29,6 @@ const ALLOWED_COGNITIVE_TIERS: ReadonlySet<string> =
     'tier2_deep_ooda',
   ]);
 
-function sanitizeReasonToken(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const cleaned = value.trim().slice(0, 64);
-  return /^[a-zA-Z0-9_.:-]+$/.test(cleaned) ? cleaned : undefined;
-}
-
 const SAFE_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   SEARCH_UNAVAILABLE:
     'Knowledge search index is temporarily unavailable. Please try again.',
@@ -36,6 +38,10 @@ const SAFE_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   CONFIGURATION_ERROR: 'AI Chat model is not configured on the engine.',
   STREAM_ERROR: 'AI response stream encountered an error. Please try again.',
   CANCELLED: 'Generation was stopped.',
+  SOURCE_REVOKED_IN_FLIGHT:
+    'This response was withheld because one or more referenced knowledge sources were revoked or are no longer authorized.',
+  MEMBERSHIP_REVOKED_IN_FLIGHT:
+    'This response was withheld because your active membership or access to this project changed.',
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -68,7 +74,27 @@ function sanitizeFailureEvent(
       ? payload.regenerated_from_message_id.trim().slice(0, 128)
       : undefined;
 
+  const revokedBySecurityGuard =
+    payload.revoked_by_security_guard === true ||
+    payload.revokedBySecurityGuard === true;
+  const timings = mapSagStreamTimings(payload.timings);
+
   if (eventType === 'run.cancelled') {
+    if (revokedBySecurityGuard) {
+      return {
+        event: 'failed',
+        data: {
+          code: 'SOURCE_REVOKED_IN_FLIGHT',
+          message: SAFE_ERROR_MESSAGES.SOURCE_REVOKED_IN_FLIGHT,
+          retryable: false,
+          revokedBySecurityGuard: true,
+          ...(messageId ? { messageId } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
+          ...(regeneratedFromMessageId ? { regeneratedFromMessageId } : {}),
+          ...(timings ? { timings } : {}),
+        },
+      };
+    }
     return {
       event: 'failed',
       data: {
@@ -78,6 +104,7 @@ function sanitizeFailureEvent(
         ...(messageId ? { messageId } : {}),
         ...(replyToMessageId ? { replyToMessageId } : {}),
         ...(regeneratedFromMessageId ? { regeneratedFromMessageId } : {}),
+        ...(timings ? { timings } : {}),
       },
     };
   }
@@ -103,6 +130,8 @@ function sanitizeFailureEvent(
       ...(messageId ? { messageId } : {}),
       ...(replyToMessageId ? { replyToMessageId } : {}),
       ...(regeneratedFromMessageId ? { regeneratedFromMessageId } : {}),
+      ...(revokedBySecurityGuard ? { revokedBySecurityGuard: true } : {}),
+      ...(timings ? { timings } : {}),
     },
   };
 }
@@ -270,6 +299,23 @@ export async function* transformSagSseStream(
           };
         }
       }
+      return;
+    }
+
+    if (effectiveType === 'stream.progress' || effectiveType === 'progress') {
+      const phase = sanitizeProgressPhase(payload.phase);
+      if (!phase) return;
+      const elapsedMs = extractDurationMs(
+        payload.elapsed_ms ?? payload.elapsedMs,
+      );
+      yield {
+        event: 'progress',
+        data: {
+          phase,
+          label: SAFE_PROGRESS_PHASE_LABELS[phase],
+          elapsedMs,
+        },
+      };
       return;
     }
 
@@ -520,9 +566,18 @@ export async function* transformSagSseStream(
           },
         };
       }
+      const verified =
+        typeof payload.verified === 'boolean' ? payload.verified : undefined;
+      const verificationTier = sanitizeDeltaVerificationTier(
+        payload.verification_tier ?? payload.verificationTier,
+      );
       yield {
         event: 'delta',
-        data: { text: payload.delta },
+        data: {
+          text: payload.delta,
+          ...(verified !== undefined ? { verified } : {}),
+          ...(verificationTier ? { verificationTier } : {}),
+        },
       };
       return;
     }
@@ -546,10 +601,32 @@ export async function* transformSagSseStream(
           ? payload.regenerated_from_message_id.trim().slice(0, 128)
           : undefined;
       const content = typeof payload.output === 'string' ? payload.output : '';
-      const answerStatus =
-        payload.answer_status === 'no_answer' ? 'no_answer' : 'answered';
       const partial = payload.partial === true ? true : undefined;
-      const noAnswerReason = sanitizeReasonToken(payload.no_answer_reason);
+      const noAnswerReason = sanitizeReasonToken(
+        payload.no_answer_reason ?? payload.noAnswerReason,
+      );
+      const rawDisposition = sanitizeAnswerDisposition(
+        payload.answer_disposition ?? payload.answerDisposition,
+      );
+      const revokedBySecurityGuard =
+        payload.revoked_by_security_guard === true ||
+        payload.revokedBySecurityGuard === true ||
+        noAnswerReason === 'source_revoked_in_flight' ||
+        noAnswerReason === 'membership_revoked_in_flight';
+      const answerDisposition: AiChatAnswerDisposition | undefined =
+        revokedBySecurityGuard ? 'pure_abstention' : rawDisposition;
+      const answerStatus: 'answered' | 'no_answer' =
+        revokedBySecurityGuard ||
+        answerDisposition === 'cited_abstention' ||
+        answerDisposition === 'pure_abstention' ||
+        payload.answer_status === 'no_answer'
+          ? 'no_answer'
+          : 'answered';
+      const abstentionExplanation = revokedBySecurityGuard
+        ? undefined
+        : sanitizeAbstentionExplanation(
+            payload.abstention_explanation ?? payload.abstentionExplanation,
+          );
       const degraded = payload.degraded === true ? true : undefined;
       const degradedReason = sanitizeReasonToken(payload.degraded_reason);
       const rawTier =
@@ -559,14 +636,16 @@ export async function* transformSagSseStream(
       const cognitiveTier = ALLOWED_COGNITIVE_TIERS.has(rawTier)
         ? (rawTier as AiChatCognitiveTier)
         : undefined;
-      const citations = Array.isArray(payload.citations)
+      const parsedCitations = Array.isArray(payload.citations)
         ? payload.citations
             .map(mapSagCitation)
             .filter((item): item is AiChatCitationDto => item !== null)
         : [];
+      const citations = revokedBySecurityGuard ? [] : parsedCitations;
       const extracted = Array.isArray(payload.steps)
         ? extractSanitizedStepsAndSessionCitations(payload.steps)
         : null;
+      const timings = mapSagStreamTimings(payload.timings);
       const rawUsage = isRecord(payload.usage) ? payload.usage : null;
       const usageInputTokens = rawUsage
         ? nonNegativeInt(rawUsage.input_tokens ?? rawUsage.inputTokens)
@@ -608,17 +687,24 @@ export async function* transformSagSseStream(
           ...(regeneratedFromMessageId ? { regeneratedFromMessageId } : {}),
           content,
           answerStatus,
+          ...(answerDisposition ? { answerDisposition } : {}),
+          ...(abstentionExplanation ? { abstentionExplanation } : {}),
           ...(partial ? { partial } : {}),
           ...(noAnswerReason ? { noAnswerReason } : {}),
           ...(degraded ? { degraded } : {}),
           ...(degradedReason ? { degradedReason } : {}),
+          ...(revokedBySecurityGuard ? { revokedBySecurityGuard: true } : {}),
           ...(cognitiveTier ? { cognitiveTier } : {}),
           citations,
-          sessionCitations: extracted ? extracted.sessionCitations : [],
+          sessionCitations:
+            revokedBySecurityGuard || !extracted
+              ? []
+              : extracted.sessionCitations,
           retrievalSteps:
             extracted && extracted.retrievalSteps.length > 0
               ? extracted.retrievalSteps
               : [...collectedSteps],
+          ...(timings ? { timings } : {}),
           ...(usage ? { usage } : {}),
         },
       };
@@ -631,8 +717,19 @@ export async function* transformSagSseStream(
     }
   }
 
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (context.signal) {
+    if (context.signal.aborted) {
+      onAbort();
+    } else {
+      context.signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
   try {
-    while (true) {
+    while (!terminalEmitted) {
       if (context.signal?.aborted) {
         return;
       }
@@ -643,7 +740,7 @@ export async function* transformSagSseStream(
       if (value) {
         buffer += normalizeChunk(decoder.decode(value, { stream: true }));
         let boundaryIdx = buffer.indexOf('\n\n');
-        while (boundaryIdx !== -1) {
+        while (boundaryIdx !== -1 && !terminalEmitted) {
           const rawBlock = buffer.slice(0, boundaryIdx);
           buffer = buffer.slice(boundaryIdx + 2);
           const parsedFrame = parseRawSseFrame(rawBlock);
@@ -701,6 +798,7 @@ export async function* transformSagSseStream(
       };
     }
   } finally {
+    context.signal?.removeEventListener('abort', onAbort);
     await reader.cancel().catch(() => undefined);
   }
 }
