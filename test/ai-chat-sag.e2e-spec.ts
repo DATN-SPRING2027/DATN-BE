@@ -352,7 +352,30 @@ describe('AI Chat <-> SAG BFF (e2e)', () => {
         },
         {
           provide: WorkNotesService,
-          useValue: { listAiChatProjectSources: jest.fn() },
+          useValue: {
+            listAiChatProjectSources: jest.fn(),
+            resolveContinuumSourcesBySagDocumentIds: jest.fn(
+              (input: { sagDocumentIds: string[] }) =>
+                Promise.resolve(
+                  new Map(
+                    input.sagDocumentIds.map((docId) => [
+                      docId,
+                      {
+                        outcome: 'AUTHORIZED',
+                        source: {
+                          kind: 'PROJECT_DOCUMENT',
+                          id: '507f1f77bcf86cd799439099',
+                          version: 1,
+                          title: 'Security Spec',
+                          status: 'APPROVED',
+                          isRevoked: false,
+                        },
+                      },
+                    ]),
+                  ),
+                ),
+            ),
+          },
         },
       ],
     }).compile();
@@ -481,7 +504,8 @@ describe('AI Chat <-> SAG BFF (e2e)', () => {
     expect(JSON.parse(loginCalls[0]?.body ?? '{}')).toEqual({
       displayName: 'Nguyễn Văn Thắng',
     });
-    expect(projectsMock.get).toHaveBeenCalledTimes(4);
+    // 4 route entry checks + 1 live GAP-SEC-01 pre-flush principal re-verification on /ask
+    expect(projectsMock.get).toHaveBeenCalledTimes(5);
 
     // Internal trace capture is authenticated between BFF and SAG. The service
     // token must stay out of the public SSE response checked above.
