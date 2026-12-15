@@ -798,4 +798,268 @@ describe('transformSagSseStream', () => {
     );
     expect(JSON.stringify(persisted)).not.toContain('topsecret');
   });
+
+  it('W35-07/W35-08: maps stream.progress to non-sensitive whitelisted progress frames, ignores malformed phases, and maps verified delta + answerDisposition + timings', async () => {
+    const encoder = new TextEncoder();
+    const rawSse =
+      'event: stream.progress\n' +
+      'data: {"type":"stream.progress","payload":{"phase":"searching_knowledge","label":"LEAKED_SECRET_DOC_TITLE_SHOULD_NOT_PASS","elapsed_ms":35}}\n\n' +
+      'event: stream.progress\n' +
+      'data: {"type":"stream.progress","payload":{"phase":"unknown_injected_phase","label":"drop me","elapsed_ms":40}}\n\n' +
+      'event: stream.progress\n' +
+      'data: {"type":"stream.progress","payload":{"phase":"verifying_answer","label":"secret","elapsed_ms":190}}\n\n' +
+      'event: message.delta\n' +
+      'data: {"type":"message.delta","payload":{"role":"assistant","delta":"Verified sentence [1].","verified":true,"verification_tier":"deterministic_sentence_block"}}\n\n' +
+      'event: run.completed\n' +
+      'data: ' +
+      JSON.stringify({
+        type: 'run.completed',
+        payload: {
+          message_id: 'msg-w35-1',
+          output: 'Verified sentence [1].',
+          answer_status: 'answered',
+          answer_disposition: 'partial_answered',
+          citations: [],
+          steps: [],
+          timings: {
+            retrieval_ms: 88,
+            first_progress_ms: 35,
+            first_raw_provider_token_ms: 140,
+            first_verified_answer_ms: 215,
+            e2e_ms: 260,
+            cancellation_ms: null,
+          },
+        },
+      }) +
+      '\n\n';
+
+    const frames: AiChatSseFrame[] = [];
+    for await (const frame of transformSagSseStream(
+      streamFromByteChunks([encoder.encode(rawSse)]),
+      { threadId: 't-w35' },
+    )) {
+      frames.push(frame);
+    }
+
+    expect(frames).toEqual([
+      {
+        event: 'progress',
+        data: {
+          phase: 'searching_knowledge',
+          label: 'Searching project knowledge',
+          elapsedMs: 35,
+        },
+      },
+      {
+        event: 'progress',
+        data: {
+          phase: 'verifying_answer',
+          label: 'Verifying citations and grounding',
+          elapsedMs: 190,
+        },
+      },
+      {
+        event: 'delta',
+        data: {
+          text: 'Verified sentence [1].',
+          verified: true,
+          verificationTier: 'deterministic_sentence_block',
+        },
+      },
+      {
+        event: 'completed',
+        data: {
+          messageId: 'msg-w35-1',
+          content: 'Verified sentence [1].',
+          answerStatus: 'answered',
+          answerDisposition: 'partial_answered',
+          citations: [],
+          sessionCitations: [],
+          retrievalSteps: [],
+          timings: {
+            retrievalMs: 88,
+            firstProgressMs: 35,
+            firstRawProviderTokenMs: 140,
+            firstVerifiedAnswerMs: 215,
+            e2eMs: 260,
+            cancellationMs: null,
+          },
+        },
+      },
+    ]);
+    expect(JSON.stringify(frames)).not.toContain('LEAKED_SECRET_DOC_TITLE');
+  });
+
+  it('W35-07/W35-08: enforces answerDisposition/no_answer consistency, revoked fail-closed redaction, duplicate terminal suppression, and signal abort cancellation', async () => {
+    const encoder = new TextEncoder();
+
+    // 1) cited_abstention ALWAYS forces answerStatus='no_answer' + preserves sanitized abstentionExplanation;
+    //    malformed JSON frames & duplicate run.completed inside the same chunk are dropped.
+    const citedAbstentionChunk = encoder.encode(
+      'event: stream.progress\ndata: {malformed-json\n\n' +
+        'event: run.completed\ndata: ' +
+        JSON.stringify({
+          type: 'run.completed',
+          payload: {
+            message_id: 'msg-abstain',
+            output:
+              'The available knowledge base does not contain enough traceable evidence to answer this question.',
+            answer_status: 'answered',
+            answer_disposition: 'cited_abstention',
+            no_answer_reason: 'insufficient_evidence',
+            abstention_explanation:
+              'Document [1] covers auth only, not billing (token=sk-leak123456).',
+            citations: [],
+            steps: [],
+          },
+        }) +
+        '\n\n' +
+        'event: run.completed\ndata: {"type":"run.completed","payload":{"message_id":"msg-dup","output":"SHOULD_BE_DROPPED"}}\n\n',
+    );
+    const abstainFrames: AiChatSseFrame[] = [];
+    for await (const frame of transformSagSseStream(
+      streamFromByteChunks([citedAbstentionChunk]),
+      { threadId: 't-abstain' },
+    )) {
+      abstainFrames.push(frame);
+    }
+    expect(abstainFrames).toHaveLength(1);
+    expect(abstainFrames[0]).toMatchObject({
+      event: 'completed',
+      data: {
+        messageId: 'msg-abstain',
+        answerStatus: 'no_answer',
+        answerDisposition: 'cited_abstention',
+        noAnswerReason: 'insufficient_evidence',
+      },
+    });
+    if (abstainFrames[0]?.event === 'completed') {
+      expect(abstainFrames[0].data.abstentionExplanation).toContain(
+        'Document [1] covers auth only',
+      );
+      expect(abstainFrames[0].data.abstentionExplanation).not.toContain(
+        'sk-leak123456',
+      );
+    }
+
+    // 2) run.cancelled with revoked_by_security_guard maps to SOURCE_REVOKED_IN_FLIGHT + timings
+    const revokedCancel = encoder.encode(
+      'event: run.cancelled\ndata: ' +
+        JSON.stringify({
+          type: 'run.cancelled',
+          payload: {
+            message_id: 'msg-rev-cancel',
+            revoked_by_security_guard: true,
+            timings: {
+              retrieval_ms: 45,
+              first_progress_ms: 15,
+              first_raw_provider_token_ms: null,
+              first_verified_answer_ms: null,
+              e2e_ms: 120,
+              cancellation_ms: 120,
+            },
+          },
+        }) +
+        '\n\n',
+    );
+    const cancelFrames: AiChatSseFrame[] = [];
+    for await (const frame of transformSagSseStream(
+      streamFromByteChunks([revokedCancel]),
+      { threadId: 't-rev-cancel' },
+    )) {
+      cancelFrames.push(frame);
+    }
+    expect(cancelFrames).toEqual([
+      {
+        event: 'failed',
+        data: {
+          code: 'SOURCE_REVOKED_IN_FLIGHT',
+          message:
+            'This response was withheld because one or more referenced knowledge sources were revoked or are no longer authorized.',
+          retryable: false,
+          revokedBySecurityGuard: true,
+          messageId: 'msg-rev-cancel',
+          timings: {
+            retrievalMs: 45,
+            firstProgressMs: 15,
+            firstRawProviderTokenMs: null,
+            firstVerifiedAnswerMs: null,
+            e2eMs: 120,
+            cancellationMs: 120,
+          },
+        },
+      },
+    ]);
+
+    // 3) Signal abort cancels blocked reader promptly without synthesizing STREAM_INTERRUPTED
+    const cancelSpy = jest.fn();
+    const hangingStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'event: stream.progress\ndata: {"type":"stream.progress","payload":{"phase":"searching_knowledge","elapsed_ms":10}}\n\n',
+          ),
+        );
+      },
+      cancel: cancelSpy,
+    });
+    const abortController = new AbortController();
+    const abortFrames: AiChatSseFrame[] = [];
+    for await (const frame of transformSagSseStream(hangingStream, {
+      threadId: 't-abort',
+      signal: abortController.signal,
+    })) {
+      abortFrames.push(frame);
+      if (frame.event === 'progress') {
+        abortController.abort();
+      }
+    }
+    expect(abortFrames).toHaveLength(1);
+    expect(abortFrames[0]?.event).toBe('progress');
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    // 4) mapSagMessage preserves answerDisposition and enforces revoked_by_security_guard fail-closed redaction
+    const persistedAbstain = mapSagMessage({
+      id: 'msg-hist-abstain',
+      role: 'assistant',
+      content:
+        'The available knowledge base does not contain enough traceable evidence to answer this question.',
+      status: 'ok',
+      answer_status: 'answered',
+      answer_disposition: 'cited_abstention',
+      no_answer_reason: 'insufficient_evidence',
+      abstention_explanation: 'Only deployment notes exist in [1].',
+      citations: [],
+      steps: [],
+      created_at: '2026-12-14T00:00:00Z',
+    });
+    expect(persistedAbstain).toMatchObject({
+      answerStatus: 'no_answer',
+      answerDisposition: 'cited_abstention',
+      noAnswerReason: 'insufficient_evidence',
+      abstentionExplanation: 'Only deployment notes exist in [1].',
+    });
+
+    const persistedRevoked = mapSagMessage({
+      id: 'msg-hist-revoked',
+      role: 'assistant',
+      content: 'Redacted by guard',
+      status: 'ok',
+      revoked_by_security_guard: true,
+      abstention_explanation: 'SHOULD_NOT_APPEAR',
+      citations: [
+        { n: 1, source_id: 's1', document_id: 'd1', document_name: 'Secret' },
+      ],
+      steps: [],
+      created_at: '2026-12-14T00:00:00Z',
+    });
+    expect(persistedRevoked).toMatchObject({
+      answerStatus: 'no_answer',
+      answerDisposition: 'pure_abstention',
+      revokedBySecurityGuard: true,
+      citations: [],
+      sessionCitations: [],
+    });
+    expect(persistedRevoked?.abstentionExplanation).toBeUndefined();
+  });
 });

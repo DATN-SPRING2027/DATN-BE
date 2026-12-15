@@ -9,6 +9,7 @@ import type { Connection } from 'mongoose';
 import type { ProjectDocumentStorage } from '../storage/project-document.storage';
 import {
   buildSagKnowledgeUploadMetadata,
+  deriveAuthoritativeKnowledgeEligible,
   HttpSagKnowledgeSyncTransport,
   isTransientKnowledgeOutboxError,
   KnowledgeOutboxConsumer,
@@ -1888,6 +1889,7 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
     });
     expect(docMeta).toEqual({
       authorityTier: 2,
+      knowledgeEligible: true,
       effectiveFrom: '2026-10-20T09:30:00.000Z',
       scopeTags: ['project_document', 'architecture-spec'],
     });
@@ -1906,6 +1908,7 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
     });
     expect(reportMeta).toEqual({
       authorityTier: 3,
+      knowledgeEligible: true,
       effectiveFrom: '2026-10-24T17:00:00.000Z',
       scopeTags: ['work_report', 'leader', 'weekly'],
       typedLinks: [
@@ -1932,6 +1935,7 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
       documentIds: [],
     });
     expect(clearedReportMeta.typedLinks).toEqual([]);
+    expect(clearedReportMeta.knowledgeEligible).toBe(true);
 
     const taskId = new Types.ObjectId('6cd7758334bd88b3f2cc7777');
     const noteMeta = buildSagKnowledgeUploadMetadata({
@@ -1942,6 +1946,7 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
     });
     expect(noteMeta).toEqual({
       authorityTier: 4,
+      knowledgeEligible: false,
       effectiveFrom: '2026-10-25T11:00:00.000Z',
       scopeTags: ['task_note', 'auth-42'],
       typedLinks: [
@@ -2657,6 +2662,496 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
       version: 2,
       sagDocumentId: 'sag-report-v2',
       status: 'SEARCH_READY',
+    });
+  });
+
+  describe('W35-01 Authoritative Knowledge Eligibility Gate', () => {
+    it('derives knowledgeEligible=true ONLY for approved active PROJECT_DOCUMENT and WORK_REPORT, and false for WORK_NOTE/TASK_NOTE, drafts, pending/changes/rejected/archived/revoked, or unknown kinds', () => {
+      // Eligible positive controls
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'PROJECT_DOCUMENT',
+          documentStatus: 'APPROVED',
+          versionStatus: 'APPROVED',
+        }),
+      ).toBe(true);
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'PROJECT_DOCUMENT',
+          // Active v1 APPROVED while v2 draft is being edited on parent
+          documentStatus: 'DRAFT',
+          versionStatus: 'APPROVED',
+        }),
+      ).toBe(true);
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'WORK_REPORT',
+          reportStatus: 'APPROVED',
+        }),
+      ).toBe(true);
+
+      // Ineligible PROJECT_DOCUMENT states
+      for (const badStatus of [
+        'DRAFT',
+        'PENDING_REVIEW',
+        'SUBMITTED',
+        'CHANGES_REQUESTED',
+        'REJECTED',
+        'ARCHIVED',
+        'REVOKED',
+        'DELETED',
+        '',
+        undefined,
+      ]) {
+        expect(
+          deriveAuthoritativeKnowledgeEligible({
+            kind: 'PROJECT_DOCUMENT',
+            documentStatus: badStatus,
+          }),
+        ).toBe(false);
+      }
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'PROJECT_DOCUMENT',
+          documentStatus: 'ARCHIVED',
+          versionStatus: 'APPROVED',
+        }),
+      ).toBe(false);
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'PROJECT_DOCUMENT',
+          documentStatus: 'APPROVED',
+          versionStatus: 'DRAFT',
+        }),
+      ).toBe(false);
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'PROJECT_DOCUMENT',
+          documentStatus: 'APPROVED',
+          versionStatus: 'APPROVED',
+          isRevoked: true,
+        }),
+      ).toBe(false);
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'PROJECT_DOCUMENT',
+          documentStatus: 'APPROVED',
+          versionStatus: 'APPROVED',
+          deletedAt: new Date('2026-12-10T00:00:00.000Z'),
+        }),
+      ).toBe(false);
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'PROJECT_DOCUMENT',
+          documentStatus: 'APPROVED',
+          versionStatus: 'APPROVED',
+          versionKnowledgeSync: { status: 'REVOKED' },
+        }),
+      ).toBe(false);
+
+      // Ineligible WORK_REPORT states
+      for (const badStatus of [
+        'DRAFT',
+        'PENDING_REVIEW',
+        'SUBMITTED',
+        'CHANGES_REQUESTED',
+        'REJECTED',
+        'ARCHIVED',
+        'REVOKED',
+        undefined,
+      ]) {
+        expect(
+          deriveAuthoritativeKnowledgeEligible({
+            kind: 'WORK_REPORT',
+            reportStatus: badStatus,
+          }),
+        ).toBe(false);
+      }
+
+      // WORK_NOTE / TASK_NOTE are ALWAYS ineligible even when CONFIRMED + APPROVED
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'WORK_NOTE',
+          noteStatus: 'CONFIRMED',
+          reviewStatus: 'APPROVED',
+        }),
+      ).toBe(false);
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'TASK_NOTE',
+          noteStatus: 'CONFIRMED',
+          reviewStatus: 'APPROVED',
+        }),
+      ).toBe(false);
+
+      // Unknown / arbitrary kinds fail closed
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: 'UNKNOWN_ARTIFACT',
+          documentStatus: 'APPROVED',
+          versionStatus: 'APPROVED',
+        }),
+      ).toBe(false);
+      expect(
+        deriveAuthoritativeKnowledgeEligible({
+          kind: undefined,
+          documentStatus: 'APPROVED',
+        }),
+      ).toBe(false);
+
+      // Client-supplied flag tampering is NEVER trusted by buildSagKnowledgeUploadMetadata
+      const tamperedDraft = buildSagKnowledgeUploadMetadata({
+        kind: 'PROJECT_DOCUMENT',
+        documentStatus: 'DRAFT',
+        ...({ knowledgeEligible: true } as Record<string, unknown>),
+      });
+      expect(tamperedDraft.knowledgeEligible).toBe(false);
+
+      const tamperedNote = buildSagKnowledgeUploadMetadata({
+        kind: 'WORK_NOTE',
+        noteStatus: 'CONFIRMED',
+        reviewStatus: 'APPROVED',
+        ...({ knowledgeEligible: true } as Record<string, unknown>),
+      });
+      expect(tamperedNote.knowledgeEligible).toBe(false);
+      expect(tamperedNote.authorityTier).toBe(4);
+
+      const unknownRuntimeKind = buildSagKnowledgeUploadMetadata({
+        kind: 'MYSTERY_KIND',
+      } as unknown as Parameters<typeof buildSagKnowledgeUploadMetadata>[0]);
+      expect(unknownRuntimeKind).toEqual({
+        authorityTier: 4,
+        knowledgeEligible: false,
+        scopeTags: ['ineligible'],
+      });
+    });
+
+    it('appends knowledge_eligible multipart form field to SAG upload and enforces defense-in-depth clamp for Tier-4 / task_note / work_note', async () => {
+      const capturedBodies: string[] = [];
+      const server = createServer(
+        (req: IncomingMessage, res: ServerResponse) => {
+          let body = '';
+          req.setEncoding('utf8');
+          req.on('data', (chunk: string) => {
+            body += chunk;
+          });
+          req.on('end', () => {
+            capturedBodies.push(body);
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                document_id: 'sag-doc-w35-1',
+                version_id: 'sag-ver-w35-1',
+                version_no: 1,
+                status: 'RECEIVED',
+                search_status: 'PENDING',
+                knowledge_status: 'NOT_STARTED',
+              }),
+            );
+          });
+        },
+      );
+
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+
+      try {
+        const transport = new HttpSagKnowledgeSyncTransport(
+          new ConfigService({
+            SAG_API_BASE_URL: `http://127.0.0.1:${port}`,
+            SAG_BFF_SERVICE_TOKEN: 'bff-test-secret',
+            CAPTURE_FILE_TIMEOUT_MS: 5_000,
+          }),
+        );
+
+        // 1) Approved PROJECT_DOCUMENT -> knowledge_eligible="true"
+        await transport.uploadProjectDocument({
+          organizationId: organizationId.toHexString(),
+          projectId: projectId.toHexString(),
+          documentId: documentId.toHexString(),
+          version: 1,
+          logicalSourceId: `continuum:project_document:${documentId.toHexString()}`,
+          idempotencyKey: `continuum:project_document:${documentId.toHexString()}:v1`,
+          actorUserId: reviewerUserId.toHexString(),
+          fileName: 'approved-spec.md',
+          contentType: 'text/markdown',
+          bytes: Buffer.from('# Approved Spec\n', 'utf-8'),
+          authorityTier: 2,
+          knowledgeEligible: true,
+          scopeTags: ['project_document', 'architecture'],
+        });
+
+        // 2) WORK_NOTE -> knowledge_eligible="false"
+        await transport.uploadProjectDocument({
+          organizationId: organizationId.toHexString(),
+          projectId: projectId.toHexString(),
+          documentId: secondDocumentId.toHexString(),
+          version: 1,
+          logicalSourceId: `continuum:work_note:${secondDocumentId.toHexString()}`,
+          idempotencyKey: `continuum:work_note:${secondDocumentId.toHexString()}:v1`,
+          actorUserId: reviewerUserId.toHexString(),
+          fileName: 'note.md',
+          contentType: 'text/markdown',
+          bytes: Buffer.from('# Task Note\n', 'utf-8'),
+          authorityTier: 4,
+          knowledgeEligible: false,
+          scopeTags: ['task_note'],
+        });
+
+        // 3) Tampered caller passing knowledgeEligible=true for work_note/Tier-4 -> forced "false"!
+        await transport.uploadProjectDocument({
+          organizationId: organizationId.toHexString(),
+          projectId: projectId.toHexString(),
+          documentId: secondDocumentId.toHexString(),
+          version: 2,
+          logicalSourceId: `continuum:work_note:${secondDocumentId.toHexString()}`,
+          idempotencyKey: `continuum:work_note:${secondDocumentId.toHexString()}:v2`,
+          actorUserId: reviewerUserId.toHexString(),
+          fileName: 'tampered-note.md',
+          contentType: 'text/markdown',
+          bytes: Buffer.from('# Tampered Note\n', 'utf-8'),
+          authorityTier: 4,
+          knowledgeEligible: true,
+          scopeTags: ['task_note'],
+        });
+
+        expect(capturedBodies).toHaveLength(3);
+        expect(capturedBodies[0]).toMatch(
+          /name="knowledge_eligible"\r?\n\r?\ntrue\r?\n/,
+        );
+        expect(capturedBodies[1]).toMatch(
+          /name="knowledge_eligible"\r?\n\r?\nfalse\r?\n/,
+        );
+        expect(capturedBodies[2]).toMatch(
+          /name="knowledge_eligible"\r?\n\r?\nfalse\r?\n/,
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it('consumer uploads approved PROJECT_DOCUMENT with knowledgeEligible=true, WORK_NOTE with knowledgeEligible=false, and skips stale out-of-order events for revoked/deleted records', async () => {
+      // 1) Approved PROJECT_DOCUMENT -> knowledgeEligible: true
+      const docHarness = createHarness({
+        events: [
+          {
+            _id: new Types.ObjectId('700000000000000000000101'),
+            eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+            aggregateType: 'PROJECT_DOCUMENT',
+            aggregateId: documentId.toHexString(),
+            payload: {
+              organizationId: organizationId.toHexString(),
+              projectId: projectId.toHexString(),
+              version: 1,
+            },
+            status: 'PENDING',
+            occurredAt: new Date('2026-12-10T08:00:00.000Z'),
+          },
+        ],
+        liveDocument: {
+          _id: documentId,
+          organizationId,
+          projectId,
+          title: 'Eligible Spec',
+          status: 'APPROVED',
+          currentVersionNumber: 1,
+          latestApprovedVersionNumber: 1,
+          createdByUserId: reviewerUserId,
+        },
+        liveVersions: [
+          {
+            _id: new Types.ObjectId(),
+            documentId,
+            versionNumber: 1,
+            title: 'Eligible Spec',
+            content: '# Eligible Spec',
+            status: 'APPROVED',
+          },
+        ],
+      });
+      await expect(
+        docHarness.consumer.runOnce(documentId.toHexString()),
+      ).resolves.toBe('PUBLISHED');
+      expect(docHarness.uploads).toHaveLength(1);
+      expect(docHarness.uploads[0]?.knowledgeEligible).toBe(true);
+
+      // 2) Stale out-of-order APPROVED event when parent doc has a superseding REVOKED outbox event -> SKIPPED (0 uploads)
+      const staleHarness = createHarness({
+        events: [
+          {
+            _id: new Types.ObjectId('700000000000000000000102'),
+            eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+            aggregateType: 'PROJECT_DOCUMENT',
+            aggregateId: documentId.toHexString(),
+            payload: {
+              organizationId: organizationId.toHexString(),
+              projectId: projectId.toHexString(),
+              version: 1,
+              knowledgeEligible: true,
+            },
+            status: 'PENDING',
+            occurredAt: new Date('2026-12-10T08:00:00.000Z'),
+          },
+          {
+            _id: new Types.ObjectId('700000000000000000000103'),
+            eventName: 'KNOWLEDGE_SOURCE_REVOKED',
+            aggregateType: 'PROJECT_DOCUMENT',
+            aggregateId: documentId.toHexString(),
+            payload: {
+              organizationId: organizationId.toHexString(),
+              projectId: projectId.toHexString(),
+              version: 1,
+              reason: 'REVOKED_BEFORE_UPLOAD',
+            },
+            status: 'PUBLISHED',
+            occurredAt: new Date('2026-12-10T08:01:00.000Z'),
+          },
+        ],
+        liveDocument: {
+          _id: documentId,
+          organizationId,
+          projectId,
+          title: 'Stale Revoked Spec',
+          status: 'APPROVED',
+          currentVersionNumber: 1,
+          latestApprovedVersionNumber: 1,
+          createdByUserId: reviewerUserId,
+        },
+        liveVersions: [
+          {
+            _id: new Types.ObjectId(),
+            documentId,
+            versionNumber: 1,
+            title: 'Stale Revoked Spec',
+            content: '# Should NEVER be uploaded',
+            status: 'APPROVED',
+          },
+        ],
+      });
+      await expect(
+        staleHarness.consumer.runOnce(documentId.toHexString()),
+      ).resolves.toBe('SKIPPED');
+      expect(staleHarness.uploads).toHaveLength(0);
+
+      // 3) Approved WORK_NOTE with tampered payload.knowledgeEligible=true STILL uploads with knowledgeEligible=false
+      const noteObjId = new Types.ObjectId('6bd7758334bd88b3f2cc9199');
+      const noteHarness = createHarness({
+        events: [
+          {
+            _id: new Types.ObjectId('700000000000000000000104'),
+            eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+            aggregateType: 'WORK_NOTE',
+            aggregateId: noteObjId.toHexString(),
+            payload: {
+              organizationId: organizationId.toHexString(),
+              projectId: projectId.toHexString(),
+              version: 1,
+              knowledgeEligible: true,
+            },
+            status: 'PENDING',
+            occurredAt: new Date('2026-12-10T08:05:00.000Z'),
+          },
+        ],
+        liveDocument: null,
+        liveVersions: [],
+      });
+      const mockConn = (
+        noteHarness.consumer as unknown as {
+          connection: { collection: jest.Mock };
+        }
+      ).connection;
+      const origCol = mockConn.collection.getMockImplementation();
+      mockConn.collection.mockImplementation((name: string) => {
+        if (name === 'work_notes') {
+          return {
+            findOne: jest.fn().mockResolvedValue({
+              _id: noteObjId,
+              organizationId,
+              projectId,
+              taskId: new Types.ObjectId(),
+              authorUserId: reviewerUserId,
+              title: 'Informal Task Note',
+              status: 'CONFIRMED',
+              currentVersionNumber: 1,
+              whatDone: 'Investigated cache key.',
+              provenance: {
+                review: {
+                  status: 'APPROVED',
+                  reviewedBy: reviewerUserId.toHexString(),
+                  reviewedAt: '2026-12-10T08:04:00.000Z',
+                },
+              },
+            }),
+            updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+          };
+        }
+        return origCol?.(name) as Record<string, unknown> | undefined;
+      });
+      await expect(
+        noteHarness.consumer.runOnce(noteObjId.toHexString()),
+      ).resolves.toBe('PUBLISHED');
+      expect(noteHarness.uploads).toHaveLength(1);
+      expect(noteHarness.uploads[0]?.authorityTier).toBe(4);
+      expect(noteHarness.uploads[0]?.knowledgeEligible).toBe(false);
+
+      // 4) Approved WORK_REPORT uploads with knowledgeEligible=true; deleted/revoked WORK_REPORT is SKIPPED
+      const reportObjId = new Types.ObjectId('6bd7758334bd88b3f2cc9200');
+      const reportHarness = createHarness({
+        events: [
+          {
+            _id: new Types.ObjectId('700000000000000000000105'),
+            eventName: 'KNOWLEDGE_SOURCE_APPROVED',
+            aggregateType: 'WORK_REPORT',
+            aggregateId: reportObjId.toHexString(),
+            payload: {
+              organizationId: organizationId.toHexString(),
+              projectId: projectId.toHexString(),
+              version: 1,
+            },
+            status: 'PENDING',
+            occurredAt: new Date('2026-12-10T08:06:00.000Z'),
+          },
+        ],
+        liveDocument: null,
+        liveVersions: [],
+      });
+      const reportMockConn = (
+        reportHarness.consumer as unknown as {
+          connection: { collection: jest.Mock };
+        }
+      ).connection;
+      const reportOrigCol = reportMockConn.collection.getMockImplementation();
+      reportMockConn.collection.mockImplementation((name: string) => {
+        if (name === 'work_reports') {
+          return {
+            findOne: jest.fn().mockResolvedValue({
+              _id: reportObjId,
+              organizationId,
+              projectId,
+              memberUserId: reviewerUserId,
+              reviewedByUserId: reviewerUserId,
+              title: 'Sprint 1 Weekly Report',
+              reportScope: 'MEMBER',
+              frequency: 'WEEKLY',
+              status: 'APPROVED',
+              currentVersionNumber: 1,
+              accomplishments: 'Completed W35-01 and W35-02.',
+              provenance: {},
+            }),
+            updateOne: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
+          };
+        }
+        return reportOrigCol?.(name) as Record<string, unknown> | undefined;
+      });
+      await expect(
+        reportHarness.consumer.runOnce(reportObjId.toHexString()),
+      ).resolves.toBe('PUBLISHED');
+      expect(reportHarness.uploads).toHaveLength(1);
+      expect(reportHarness.uploads[0]?.authorityTier).toBe(3);
+      expect(reportHarness.uploads[0]?.knowledgeEligible).toBe(true);
     });
   });
 });

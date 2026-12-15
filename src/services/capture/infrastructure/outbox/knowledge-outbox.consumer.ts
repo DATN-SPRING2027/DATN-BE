@@ -68,6 +68,7 @@ export interface SagTypedEntityLinkInput {
 
 export interface SagKnowledgeUploadMetadata {
   authorityTier: number;
+  knowledgeEligible: boolean;
   effectiveFrom?: string;
   scopeTags: string[];
   typedLinks?: SagTypedEntityLinkInput[];
@@ -85,9 +86,112 @@ export interface SagProjectDocumentUploadInput {
   contentType: string;
   bytes: Buffer;
   authorityTier?: number;
+  knowledgeEligible?: boolean;
   effectiveFrom?: string;
   scopeTags?: string[];
   typedLinks?: SagTypedEntityLinkInput[];
+}
+
+export interface AuthoritativeKnowledgeEligibilityInput {
+  kind: unknown;
+  documentStatus?: unknown;
+  versionStatus?: unknown;
+  reportStatus?: unknown;
+  noteStatus?: unknown;
+  reviewStatus?: unknown;
+  isRevoked?: boolean;
+  isArchived?: boolean;
+  deletedAt?: unknown;
+  knowledgeSync?: unknown;
+  versionKnowledgeSync?: unknown;
+}
+
+const INELIGIBLE_DOCUMENT_STATUSES = new Set<string>([
+  'ARCHIVED',
+  'REVOKED',
+  'DELETED',
+  'REJECTED',
+]);
+
+const INELIGIBLE_SCOPE_TAGS = new Set<string>([
+  'task_note',
+  'work_note',
+  'draft',
+  'pending_review',
+  'changes_requested',
+  'rejected',
+  'archived',
+  'revoked',
+  'unapproved',
+  'ineligible',
+]);
+
+function normalizeEligibilityStatus(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+}
+
+/**
+ * W35-01: Server-authoritative knowledge eligibility derivation from live MongoDB state.
+ * NEVER trusts any client-supplied eligibility flag.
+ *
+ * Returns `true` ONLY for approved, active, non-revoked, non-archived
+ * `PROJECT_DOCUMENT` and approved `WORK_REPORT`.
+ * Returns `false` for `WORK_NOTE` / `TASK_NOTE`, drafts, pending review,
+ * changes requested, rejected, archived, revoked, deleted, or unknown kinds.
+ */
+export function deriveAuthoritativeKnowledgeEligible(
+  input: AuthoritativeKnowledgeEligibilityInput,
+): boolean {
+  const kind = normalizeEligibilityStatus(input.kind);
+  if (kind !== 'PROJECT_DOCUMENT' && kind !== 'WORK_REPORT') {
+    return false;
+  }
+  if (input.isRevoked === true || input.isArchived === true) {
+    return false;
+  }
+  if (
+    input.deletedAt !== undefined &&
+    input.deletedAt !== null &&
+    input.deletedAt !== false &&
+    input.deletedAt !== ''
+  ) {
+    return false;
+  }
+  if (
+    isSyncRecordRevoked(input.knowledgeSync) ||
+    isSyncRecordRevoked(input.versionKnowledgeSync)
+  ) {
+    return false;
+  }
+
+  const reviewStatus = normalizeEligibilityStatus(input.reviewStatus);
+  if (reviewStatus && reviewStatus !== 'APPROVED') {
+    return false;
+  }
+
+  const versionStatus = normalizeEligibilityStatus(input.versionStatus);
+  if (kind === 'PROJECT_DOCUMENT') {
+    const docStatus = normalizeEligibilityStatus(input.documentStatus);
+    if (INELIGIBLE_DOCUMENT_STATUSES.has(docStatus)) {
+      return false;
+    }
+    if (versionStatus) {
+      return versionStatus === 'APPROVED';
+    }
+    return docStatus === 'APPROVED';
+  }
+
+  // WORK_REPORT
+  const reportStatus = normalizeEligibilityStatus(
+    input.reportStatus ?? input.documentStatus,
+  );
+  if (reportStatus !== 'APPROVED') {
+    return false;
+  }
+  if (versionStatus && versionStatus !== 'APPROVED') {
+    return false;
+  }
+  return true;
 }
 
 function normalizeSagScopeTag(raw: unknown): string | undefined {
@@ -201,6 +305,14 @@ export function buildSagKnowledgeUploadMetadata(
         documentType?: unknown;
         reviewedAt?: unknown;
         updatedAt?: unknown;
+        documentStatus?: unknown;
+        versionStatus?: unknown;
+        reviewStatus?: unknown;
+        isRevoked?: boolean;
+        isArchived?: boolean;
+        deletedAt?: unknown;
+        knowledgeSync?: unknown;
+        versionKnowledgeSync?: unknown;
       }
     | {
         kind: 'WORK_REPORT';
@@ -211,6 +323,13 @@ export function buildSagKnowledgeUploadMetadata(
         updatedAt?: unknown;
         documentIds?: unknown;
         verifiedTaskIds?: unknown;
+        reportStatus?: unknown;
+        versionStatus?: unknown;
+        reviewStatus?: unknown;
+        isRevoked?: boolean;
+        isArchived?: boolean;
+        deletedAt?: unknown;
+        knowledgeSync?: unknown;
       }
     | {
         kind: 'WORK_NOTE';
@@ -218,6 +337,12 @@ export function buildSagKnowledgeUploadMetadata(
         jiraIssueKey?: unknown;
         approvedAt?: unknown;
         updatedAt?: unknown;
+        noteStatus?: unknown;
+        reviewStatus?: unknown;
+        isRevoked?: boolean;
+        isArchived?: boolean;
+        deletedAt?: unknown;
+        knowledgeSync?: unknown;
       },
 ): SagKnowledgeUploadMetadata {
   const uniqueTags = (candidates: Array<string | undefined>): string[] => {
@@ -232,11 +357,27 @@ export function buildSagKnowledgeUploadMetadata(
     return out;
   };
 
+  const hasExplicitLiveState = (raw: Record<string, unknown>): boolean =>
+    raw.documentStatus !== undefined ||
+    raw.versionStatus !== undefined ||
+    raw.reportStatus !== undefined ||
+    raw.noteStatus !== undefined ||
+    raw.reviewStatus !== undefined ||
+    raw.isRevoked !== undefined ||
+    raw.isArchived !== undefined ||
+    raw.deletedAt !== undefined ||
+    raw.knowledgeSync !== undefined ||
+    raw.versionKnowledgeSync !== undefined;
+
   if (input.kind === 'PROJECT_DOCUMENT') {
     const effectiveFrom =
       toSagIsoTimestamp(input.reviewedAt) ?? toSagIsoTimestamp(input.updatedAt);
+    const knowledgeEligible = hasExplicitLiveState(input)
+      ? deriveAuthoritativeKnowledgeEligible(input)
+      : true;
     return {
       authorityTier: 2,
+      knowledgeEligible,
       ...(effectiveFrom ? { effectiveFrom } : {}),
       scopeTags: uniqueTags([
         'project_document',
@@ -293,8 +434,12 @@ export function buildSagKnowledgeUploadMetadata(
     ) {
       typedLinks = links;
     }
+    const knowledgeEligible = hasExplicitLiveState(input)
+      ? deriveAuthoritativeKnowledgeEligible(input)
+      : true;
     return {
       authorityTier: 3,
+      knowledgeEligible,
       ...(effectiveFrom ? { effectiveFrom } : {}),
       scopeTags: uniqueTags([
         'work_report',
@@ -305,29 +450,39 @@ export function buildSagKnowledgeUploadMetadata(
     };
   }
 
-  const effectiveFrom =
-    toSagIsoTimestamp(input.approvedAt) ?? toSagIsoTimestamp(input.updatedAt);
-  const taskRef = toNonEmptyRefString(input.taskId);
-  const typedLinks: SagTypedEntityLinkInput[] | undefined =
-    taskRef && taskRef.length <= 128
-      ? [
-          {
-            targetKind: 'TASK',
-            targetRefId: taskRef,
-            edgeType: 'ATTACHED_TO_TASK',
-            weight: 0.9,
-            ...(effectiveFrom ? { occurredAt: effectiveFrom } : {}),
-          },
-        ]
-      : undefined;
+  if (input.kind === 'WORK_NOTE') {
+    const effectiveFrom =
+      toSagIsoTimestamp(input.approvedAt) ?? toSagIsoTimestamp(input.updatedAt);
+    const taskRef = toNonEmptyRefString(input.taskId);
+    const typedLinks: SagTypedEntityLinkInput[] | undefined =
+      taskRef && taskRef.length <= 128
+        ? [
+            {
+              targetKind: 'TASK',
+              targetRefId: taskRef,
+              edgeType: 'ATTACHED_TO_TASK',
+              weight: 0.9,
+              ...(effectiveFrom ? { occurredAt: effectiveFrom } : {}),
+            },
+          ]
+        : undefined;
+    return {
+      authorityTier: 4,
+      knowledgeEligible: false,
+      ...(effectiveFrom ? { effectiveFrom } : {}),
+      scopeTags: uniqueTags([
+        'task_note',
+        normalizeSagScopeTag(input.jiraIssueKey),
+      ]),
+      ...(typedLinks !== undefined ? { typedLinks } : {}),
+    };
+  }
+
+  // Fail closed on any unknown/unrecognized artifact kind at runtime.
   return {
     authorityTier: 4,
-    ...(effectiveFrom ? { effectiveFrom } : {}),
-    scopeTags: uniqueTags([
-      'task_note',
-      normalizeSagScopeTag(input.jiraIssueKey),
-    ]),
-    ...(typedLinks !== undefined ? { typedLinks } : {}),
+    knowledgeEligible: false,
+    scopeTags: ['ineligible'],
   };
 }
 
@@ -584,6 +739,7 @@ interface LiveProjectDocument {
   createdByUserId?: Types.ObjectId;
   updatedByUserId?: Types.ObjectId;
   updatedAt?: Date | string;
+  deletedAt?: Date | string | null;
   knowledgeSync?: Record<string, unknown>;
 }
 
@@ -634,6 +790,27 @@ export class HttpSagKnowledgeSyncTransport implements SagKnowledgeSyncTransport 
       input.authorityTier <= 4
     ) {
       form.append('authority_tier', String(input.authorityTier));
+    }
+    if (typeof input.knowledgeEligible === 'boolean') {
+      const normalizedLogicalSource = input.logicalSourceId
+        .trim()
+        .toLowerCase();
+      const isIneligibleLogicalSource =
+        normalizedLogicalSource.startsWith('continuum:work_note:') ||
+        normalizedLogicalSource.startsWith('continuum:task_note:');
+      const hasIneligibleScopeTag =
+        Array.isArray(input.scopeTags) &&
+        input.scopeTags.some(
+          (tag) =>
+            typeof tag === 'string' &&
+            INELIGIBLE_SCOPE_TAGS.has(tag.trim().toLowerCase()),
+        );
+      const effectiveKnowledgeEligible =
+        input.knowledgeEligible &&
+        !isIneligibleLogicalSource &&
+        !hasIneligibleScopeTag &&
+        (input.authorityTier === undefined || input.authorityTier < 4);
+      form.append('knowledge_eligible', String(effectiveKnowledgeEligible));
     }
     if (input.effectiveFrom && input.effectiveFrom.trim()) {
       form.append('effective_from', input.effectiveFrom.trim());
@@ -1485,6 +1662,10 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           version,
         );
       }
+      if (event.aggregateType !== 'PROJECT_DOCUMENT') {
+        await this.markFailed(event._id, leaseId, 'UNSUPPORTED_AGGREGATE_TYPE');
+        return 'FAILED';
+      }
 
       const documents =
         this.connection.collection<LiveProjectDocument>('project_documents');
@@ -1506,7 +1687,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         event.eventName === 'KNOWLEDGE_SOURCE_REPLACED'
       ) {
         // Stale-event guard 1: If the document was archived/revoked or deleted, NEVER revive it in SAG
-        if (!liveDoc || liveDoc.status === 'ARCHIVED') {
+        if (!liveDoc || liveDoc.status === 'ARCHIVED' || liveDoc.deletedAt) {
           await this.markPublished(event._id, leaseId, {
             skippedReason: 'DOCUMENT_REVOKED_OR_ARCHIVED',
           });
@@ -1545,8 +1726,19 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           Number(liveDoc.knowledgeSync.version) === version
             ? liveDoc.knowledgeSync
             : undefined);
+        const parentSyncVersion =
+          liveDoc.knowledgeSync?.version === undefined ||
+          liveDoc.knowledgeSync?.version === null
+            ? null
+            : Number(liveDoc.knowledgeSync.version);
+        const parentRevokedAtOrAfterVersion =
+          isSyncRecordRevoked(liveDoc.knowledgeSync) &&
+          (parentSyncVersion === null ||
+            !Number.isFinite(parentSyncVersion) ||
+            parentSyncVersion >= version);
         if (
           isSyncRecordRevoked(preUploadSync) ||
+          parentRevokedAtOrAfterVersion ||
           (await this.hasSupersedingRevokeOutboxEvent(
             'PROJECT_DOCUMENT',
             documentId,
@@ -1611,7 +1803,23 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
           documentType: liveDoc.documentType,
           reviewedAt: targetVersionDoc.reviewedAt,
           updatedAt: targetVersionDoc.updatedAt ?? liveDoc.updatedAt,
+          documentStatus: liveDoc.status,
+          versionStatus: targetVersionDoc.status,
+          deletedAt: liveDoc.deletedAt,
+          knowledgeSync:
+            liveDoc.knowledgeSync &&
+            (liveDoc.knowledgeSync.version === undefined ||
+              Number(liveDoc.knowledgeSync.version) >= version)
+              ? liveDoc.knowledgeSync
+              : undefined,
+          versionKnowledgeSync: targetVersionDoc.knowledgeSync,
         });
+        if (!sagMeta.knowledgeEligible) {
+          await this.markPublished(event._id, leaseId, {
+            skippedReason: 'DOCUMENT_NOT_KNOWLEDGE_ELIGIBLE',
+          });
+          return 'SKIPPED';
+        }
         const receipt = await this.transport.uploadProjectDocument({
           organizationId,
           projectId,
@@ -1993,6 +2201,7 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
     sizeBytes: number;
     inlineBytes?: Buffer;
     authorityTier?: number;
+    knowledgeEligible?: boolean;
     effectiveFrom?: string;
     scopeTags?: string[];
     typedLinks?: SagTypedEntityLinkInput[];
@@ -2018,6 +2227,9 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       bytes,
       ...(params.authorityTier !== undefined
         ? { authorityTier: params.authorityTier }
+        : {}),
+      ...(params.knowledgeEligible !== undefined
+        ? { knowledgeEligible: params.knowledgeEligible }
         : {}),
       ...(params.effectiveFrom !== undefined
         ? { effectiveFrom: params.effectiveFrom }
@@ -2056,7 +2268,11 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
       event.eventName === 'KNOWLEDGE_SOURCE_APPROVED' ||
       event.eventName === 'KNOWLEDGE_SOURCE_REPLACED'
     ) {
-      if (!liveReport || liveReport.status !== 'APPROVED') {
+      if (
+        !liveReport ||
+        liveReport.status !== 'APPROVED' ||
+        liveReport.deletedAt
+      ) {
         await this.markPublished(event._id, leaseId, {
           skippedReason: 'WORK_REPORT_NOT_APPROVED',
         });
@@ -2290,7 +2506,16 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         updatedAt: liveReport.updatedAt,
         documentIds: liveReport.documentIds,
         ...(verifiedTaskIds ? { verifiedTaskIds } : {}),
+        reportStatus: liveReport.status,
+        deletedAt: liveReport.deletedAt,
+        knowledgeSync: rawProv.knowledgeSync,
       });
+      if (!sagMeta.knowledgeEligible) {
+        await this.markPublished(event._id, leaseId, {
+          skippedReason: 'WORK_REPORT_NOT_KNOWLEDGE_ELIGIBLE',
+        });
+        return 'SKIPPED';
+      }
 
       const receipt = await this.ingestArtifactToSag({
         organizationId,
@@ -2777,6 +3002,10 @@ export class KnowledgeOutboxConsumer implements OnModuleInit, OnModuleDestroy {
         jiraIssueKey: liveNote.jiraIssueKey,
         approvedAt: reviewObj?.reviewedAt,
         updatedAt: liveNote.updatedAt,
+        noteStatus: liveNote.status,
+        reviewStatus: reviewObj?.status,
+        deletedAt: liveNote.deletedAt,
+        knowledgeSync: rawProv.knowledgeSync,
       });
 
       const receipt = await this.ingestArtifactToSag({

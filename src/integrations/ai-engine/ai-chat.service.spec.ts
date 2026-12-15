@@ -10,11 +10,16 @@ import {
 } from '@nestjs/common';
 import { AiChatService } from './ai-chat.service';
 import {
+  type AiChatSseFrame,
   mapSagCitation,
+  mapSagMessage,
+  mapSagSharedAnswer,
   sanitizeContinuumActorDisplayName,
   sanitizeContinuumActorHeaderName,
 } from './ai-chat.types';
+import { transformSagSseStream } from './ai-chat-sse.parser';
 import type { AiEngineClient } from './ai-engine.port';
+import { WorkNotesService } from '../../services/capture/application/work-notes.service';
 import type { AuthenticationApplicationService } from '../../services/iam/application/authentication/authentication.application.service';
 import type { HandoverIamScopeService } from '../../services/iam/application/projects/handover-iam-scope.service';
 import type { IamActorContextService } from '../../services/iam/application/projects/iam-actor-context.service';
@@ -2567,5 +2572,1512 @@ describe('AiChatService', () => {
     expect(omittedKeyCluster.units.map((u) => u.id)).toEqual(['u_ok']);
     expect(omittedKeyCluster.edges).toEqual([]);
     expect(JSON.stringify(omittedKeyCluster)).not.toContain('Omitted Secret');
+  });
+
+  describe('W35-02 (GAP-SEC-01 & GAP-SEC-07): Fail-Closed SSE, Thread History, and Shared Answer Reauthorization', () => {
+    const sseOrgId = '507f1f77bcf86cd799439022';
+    const sseProjectId = '507f1f77bcf86cd799439033';
+    const sseOtherProjectId = '507f1f77bcf86cd799439044';
+    const sseUserId = '507f1f77bcf86cd799439011';
+    const sseActor = {
+      id: sseUserId,
+      email: 'member@continuum.ai',
+      name: 'Mina Member',
+      organizationId: sseOrgId,
+      roles: ['MEMBER'],
+    };
+
+    function createSseStream(rawEvents: string): ReadableStream<Uint8Array> {
+      const encoder = new TextEncoder();
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(rawEvents));
+          controller.close();
+        },
+      });
+    }
+
+    function createSecurityHarness() {
+      const getCurrentIdentity = jest.fn().mockResolvedValue(sseActor);
+      const resolveProjectActorContext = jest.fn().mockResolvedValue({
+        actor: sseActor,
+        project: {
+          id: sseProjectId,
+          organizationId: sseOrgId,
+          name: 'Alpha',
+          code: 'ALP',
+          status: 'ACTIVE' as const,
+          visibility: 'PRIVATE' as const,
+        },
+        isProjectMember: true,
+        isLeader: false,
+        isManager: false,
+        joinedAt: '2026-10-01T00:00:00.000Z',
+        canReview: false,
+      });
+      const listActiveMemberProjects = jest.fn().mockResolvedValue([
+        {
+          id: sseProjectId,
+          organizationId: sseOrgId,
+          name: 'Alpha',
+          code: 'ALP',
+          status: 'ACTIVE' as const,
+          visibility: 'PRIVATE' as const,
+        },
+        {
+          id: sseOtherProjectId,
+          organizationId: sseOrgId,
+          name: 'Beta',
+          code: 'BET',
+          status: 'ACTIVE' as const,
+          visibility: 'PRIVATE' as const,
+        },
+      ]);
+      const requestMock = jest.fn(
+        (req: { path: string }): Promise<{ status: number; body: unknown }> => {
+          if (req.path === '/api/v1/auth/continuum-login') {
+            return Promise.resolve({
+              status: 200,
+              body: { access_token: 'h.p.s' },
+            });
+          }
+          if (req.path === '/api/v1/agents/default') {
+            return Promise.resolve({
+              status: 200,
+              body: { id: 'agent_sec_1' },
+            });
+          }
+          return Promise.resolve({
+            status: 200,
+            body: { items: [], next_cursor: null, has_more: false },
+          });
+        },
+      );
+      const requestStreamMock = jest.fn();
+      const resolveContinuumSourcesBySagDocumentIds = jest.fn();
+
+      const service = new AiChatService(
+        { getCurrentIdentity } as unknown as AuthenticationApplicationService,
+        { get: jest.fn() } as unknown as ProjectService,
+        {
+          request: requestMock as unknown as AiEngineClient['request'],
+          requestStream: requestStreamMock,
+        },
+        undefined,
+        undefined,
+        undefined,
+        {
+          resolveProjectActorContext,
+          listActiveMemberProjects,
+        } as unknown as IamActorContextService,
+        undefined,
+        undefined,
+        { resolveContinuumSourcesBySagDocumentIds } as never,
+      );
+
+      return {
+        service,
+        getCurrentIdentity,
+        resolveProjectActorContext,
+        listActiveMemberProjects,
+        requestMock,
+        requestStreamMock,
+        resolveContinuumSourcesBySagDocumentIds,
+      };
+    }
+
+    it('PASSES authorized SSE controls intact and flushes buffered thought + delta frames in order', async () => {
+      const {
+        service,
+        requestStreamMock,
+        resolveContinuumSourcesBySagDocumentIds,
+      } = createSecurityHarness();
+
+      resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+        new Map([
+          [
+            'sag-doc-approved',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439081',
+                version: 2,
+                title: 'Deployment Runbook',
+                status: 'APPROVED',
+                isRevoked: false,
+              },
+            },
+          ],
+          [
+            'sag-report-approved',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'WORK_REPORT',
+                id: '507f1f77bcf86cd799439082',
+                version: 1,
+                title: 'Weekly Status',
+                status: 'APPROVED',
+                isRevoked: false,
+              },
+            },
+          ],
+          ['sag-external-doc', { outcome: 'NOT_CONTINUUM_SOURCE' }],
+        ]),
+      );
+
+      const rawSse =
+        'event: run.started\ndata: {"run_id":"run-ok","payload":{"user_message_id":"u1"}}\n\n' +
+        'event: reasoning.delta\ndata: {"turn":1,"payload":{"role":"assistant","delta":"Checking approved runbook."}}\n\n' +
+        'event: message.delta\ndata: {"payload":{"role":"assistant","delta":"Deploy via Helm [1][2][3]."}}\n\n' +
+        'event: run.completed\ndata: ' +
+        JSON.stringify({
+          payload: {
+            message_id: 'm-ok',
+            reply_to_message_id: 'u1',
+            output: 'Deploy via Helm [1][2][3].',
+            answer_status: 'answered',
+            citations: [
+              {
+                n: 1,
+                source_id: 's1',
+                document_id: 'sag-doc-approved',
+                public_document_id: '507f1f77bcf86cd799439081',
+                document_name: 'Deployment Runbook',
+                version_no: 2,
+                project_id: sseProjectId,
+              },
+              {
+                n: 2,
+                source_id: 's2',
+                document_id: 'sag-report-approved',
+                document_name: 'Weekly Status',
+                version_no: 1,
+              },
+              {
+                n: 3,
+                source_id: 's3',
+                document_id: 'sag-external-doc',
+                document_name: 'External Guide',
+              },
+            ],
+            steps: [
+              {
+                kind: 'tool',
+                name: 'search_context',
+                label: 'Search Knowledge',
+                ms: 42,
+                count: 3,
+              },
+            ],
+          },
+        }) +
+        '\n\n';
+
+      requestStreamMock.mockResolvedValueOnce({
+        status: 200,
+        contentType: 'text/event-stream',
+        stream: createSseStream(rawSse),
+      });
+
+      const frames = [];
+      for await (const frame of await service.openAskStream(
+        { authorization: 'Bearer valid-jwt' },
+        sseProjectId,
+        'thread-ok',
+        { query: 'How do we deploy?' },
+      )) {
+        frames.push(frame);
+      }
+
+      expect(resolveContinuumSourcesBySagDocumentIds).toHaveBeenCalledTimes(1);
+      expect(frames.map((f) => f.event)).toEqual([
+        'started',
+        'step',
+        'thought',
+        'delta',
+        'completed',
+      ]);
+      const completed = frames.find((f) => f.event === 'completed');
+      expect(completed?.event).toBe('completed');
+      if (completed?.event === 'completed') {
+        expect(completed.data.answerStatus).toBe('answered');
+        expect(completed.data.content).toBe('Deploy via Helm [1][2][3].');
+        expect(completed.data.citations).toHaveLength(3);
+        expect(completed.data.revokedBySecurityGuard).toBeUndefined();
+      }
+    });
+
+    it('fails closed on SSE when ANY cited source is revoked mid-stream: drops ALL buffered delta/thought frames, clears citations & sessionCitations, and strips revoked titles from retrievalSteps', async () => {
+      const {
+        service,
+        requestStreamMock,
+        resolveContinuumSourcesBySagDocumentIds,
+      } = createSecurityHarness();
+
+      resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+        new Map([
+          [
+            'sag-doc-ok',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439081',
+                version: 1,
+                status: 'APPROVED',
+                isRevoked: false,
+              },
+            },
+          ],
+          [
+            'sag-doc-revoked',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439089',
+                version: 1,
+                status: 'REVOKED',
+                isRevoked: true,
+              },
+            },
+          ],
+        ]),
+      );
+
+      const rawSse =
+        'event: run.started\ndata: {"run_id":"run-rev","payload":{"user_message_id":"u1"}}\n\n' +
+        'event: tool.completed\ndata: {"tool_call_id":"tc1","payload":{"name":"search_context","label":"Read Secret Bridge Spec","duration_ms":35,"details":{"count":2,"result_summary":"Matched CANARY-RESULT-SUMMARY-88B8"}}}\n\n' +
+        'event: reasoning.delta\ndata: {"turn":1,"payload":{"role":"assistant","delta":"Found CANARY-THOUGHT-88B8 in revoked doc."}}\n\n' +
+        'event: message.delta\ndata: {"payload":{"role":"assistant","delta":"The bridge code is CANARY-VER-RACE-REVOKED-88B8 [1][2]."}}\n\n' +
+        'event: run.completed\ndata: ' +
+        JSON.stringify({
+          payload: {
+            message_id: 'm-rev',
+            reply_to_message_id: 'u1',
+            output: 'The bridge code is CANARY-VER-RACE-REVOKED-88B8 [1][2].',
+            answer_status: 'answered',
+            citations: [
+              {
+                n: 1,
+                source_id: 's1',
+                document_id: 'sag-doc-ok',
+                document_name: 'Public Guide.md',
+                version_no: 1,
+              },
+              {
+                n: 2,
+                source_id: 's2',
+                document_id: 'sag-doc-revoked',
+                public_document_id: '507f1f77bcf86cd799439089',
+                document_name: 'Confidential Bridge Spec.pdf',
+                version_no: 1,
+                snippet: 'CANARY-VER-RACE-REVOKED-88B8',
+              },
+            ],
+            steps: [
+              {
+                kind: 'session_context',
+                mode: 'on',
+                ms: 5,
+                session_citations: [
+                  {
+                    ref: 'S1',
+                    source: 'selected_group',
+                    group_id: 'g1',
+                    turn_ids: ['u0'],
+                    summary_excerpt: 'Prior turn mentioning bridge.',
+                    mapped: true,
+                  },
+                ],
+              },
+              {
+                kind: 'tool',
+                name: 'search_context',
+                label: 'Read Confidential Bridge Spec.pdf',
+                ms: 35,
+                count: 2,
+                result_summary: 'Matched CANARY-RESULT-SUMMARY-88B8',
+              },
+              {
+                kind: 'thinking',
+                ms: 15,
+                thought: 'Found CANARY-THOUGHT-88B8 in revoked doc.',
+              },
+            ],
+          },
+        }) +
+        '\n\n';
+
+      requestStreamMock.mockResolvedValueOnce({
+        status: 200,
+        contentType: 'text/event-stream',
+        stream: createSseStream(rawSse),
+      });
+
+      const frames = [];
+      for await (const frame of await service.openAskStream(
+        { authorization: 'Bearer valid-jwt' },
+        sseProjectId,
+        'thread-rev',
+        { query: 'What is the bridge code?' },
+      )) {
+        frames.push(frame);
+      }
+
+      // ZERO unverified delta or thought frames crossed the wire!
+      expect(frames.filter((f) => f.event === 'delta')).toHaveLength(0);
+      expect(frames.filter((f) => f.event === 'thought')).toHaveLength(0);
+
+      const completed = frames.find((f) => f.event === 'completed');
+      expect(completed?.event).toBe('completed');
+      if (completed?.event === 'completed') {
+        expect(completed.data.answerStatus).toBe('no_answer');
+        expect(completed.data.noAnswerReason).toBe('source_revoked_in_flight');
+        expect(completed.data.revokedBySecurityGuard).toBe(true);
+        expect(completed.data.degraded).toBe(true);
+        expect(completed.data.degradedReason).toBe('SECURITY_GUARD_REVOKED');
+        expect(completed.data.citations).toEqual([]);
+        expect(completed.data.sessionCitations).toEqual([]);
+        expect(completed.data.retrievalSteps.every((s) => !s.thought)).toBe(
+          true,
+        );
+        expect(
+          completed.data.retrievalSteps.every((s) => !s.resultSummary),
+        ).toBe(true);
+      }
+
+      const serialized = JSON.stringify(frames);
+      expect(serialized).not.toContain('CANARY-VER-RACE-REVOKED-88B8');
+      expect(serialized).not.toContain('CANARY-THOUGHT-88B8');
+      expect(serialized).not.toContain('CANARY-RESULT-SUMMARY-88B8');
+      expect(serialized).not.toContain('Confidential Bridge Spec.pdf');
+    });
+
+    it('fails closed on SSE for DENIED peer Work Report, ineligible WORK_NOTE (GAP-SEC-07), multi-version revocation (v1 revoked + v2 approved), foreign project citation, and resolver failure', async () => {
+      const {
+        service,
+        requestStreamMock,
+        resolveContinuumSourcesBySagDocumentIds,
+      } = createSecurityHarness();
+
+      const cases: Array<{
+        label: string;
+        citations: unknown[];
+        resolverSetup: () => void;
+        expectedReason: string;
+      }> = [
+        {
+          label: 'DENIED peer Work Report',
+          citations: [
+            { n: 1, source_id: 's1', document_id: 'sag-peer-report' },
+          ],
+          resolverSetup: () => {
+            resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+              new Map([['sag-peer-report', { outcome: 'DENIED' }]]),
+            );
+          },
+          expectedReason: 'source_revoked_in_flight',
+        },
+        {
+          label: 'Ineligible Tier-4 WORK_NOTE (GAP-SEC-07)',
+          citations: [
+            { n: 1, source_id: 's1', document_id: 'sag-task-note-tier4' },
+          ],
+          resolverSetup: () => {
+            resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+              new Map([
+                [
+                  'sag-task-note-tier4',
+                  {
+                    outcome: 'AUTHORIZED',
+                    source: {
+                      kind: 'WORK_NOTE',
+                      id: '507f1f77bcf86cd799439088',
+                      version: 1,
+                      status: 'APPROVED',
+                      isRevoked: false,
+                    },
+                  },
+                ],
+              ]),
+            );
+          },
+          expectedReason: 'source_revoked_in_flight',
+        },
+        {
+          label: 'Foreign projectId citation',
+          citations: [
+            {
+              n: 1,
+              source_id: 's1',
+              document_id: 'sag-foreign-doc',
+              project_id: sseOtherProjectId,
+            },
+          ],
+          resolverSetup: () => {},
+          expectedReason: 'source_revoked_in_flight',
+        },
+        {
+          label:
+            'Same sagDocumentId cited at BOTH revoked v1 and approved v2 (multi-version fidelity)',
+          citations: [
+            {
+              n: 1,
+              source_id: 's1',
+              document_id: 'sag-multi-ver',
+              version_no: 2,
+            },
+            {
+              n: 2,
+              source_id: 's1',
+              document_id: 'sag-multi-ver',
+              version_no: 1,
+            },
+          ],
+          resolverSetup: () => {
+            resolveContinuumSourcesBySagDocumentIds.mockImplementationOnce(
+              (args: { sagVersionNosByDocumentId?: Map<string, number> }) => {
+                const ver =
+                  args.sagVersionNosByDocumentId?.get('sag-multi-ver');
+                return Promise.resolve(
+                  new Map([
+                    [
+                      'sag-multi-ver',
+                      {
+                        outcome: 'AUTHORIZED',
+                        source: {
+                          kind: 'PROJECT_DOCUMENT',
+                          id: '507f1f77bcf86cd799439095',
+                          version: ver ?? 2,
+                          status: ver === 1 ? 'REVOKED' : 'APPROVED',
+                          isRevoked: ver === 1,
+                        },
+                      },
+                    ],
+                  ]),
+                );
+              },
+            );
+            resolveContinuumSourcesBySagDocumentIds.mockImplementationOnce(
+              (args: { sagVersionNosByDocumentId?: Map<string, number> }) => {
+                const ver =
+                  args.sagVersionNosByDocumentId?.get('sag-multi-ver');
+                return Promise.resolve(
+                  new Map([
+                    [
+                      'sag-multi-ver',
+                      {
+                        outcome: 'AUTHORIZED',
+                        source: {
+                          kind: 'PROJECT_DOCUMENT',
+                          id: '507f1f77bcf86cd799439095',
+                          version: ver ?? 1,
+                          status: ver === 1 ? 'REVOKED' : 'APPROVED',
+                          isRevoked: ver === 1,
+                        },
+                      },
+                    ],
+                  ]),
+                );
+              },
+            );
+          },
+          expectedReason: 'source_revoked_in_flight',
+        },
+        {
+          label: 'Resolver lookup failure (MongoDB unavailable)',
+          citations: [{ n: 1, source_id: 's1', document_id: 'sag-doc-outage' }],
+          resolverSetup: () => {
+            resolveContinuumSourcesBySagDocumentIds.mockRejectedValueOnce(
+              new Error('Mongo topology closed'),
+            );
+          },
+          expectedReason: 'source_authorization_unavailable',
+        },
+      ];
+
+      for (const testCase of cases) {
+        testCase.resolverSetup();
+        const rawSse =
+          `event: message.delta\ndata: {"payload":{"role":"assistant","delta":"CANARY-SECRET-${testCase.label}"}}\n\n` +
+          `event: run.completed\ndata: ${JSON.stringify({
+            payload: {
+              message_id: `m-${testCase.label}`,
+              reply_to_message_id: 'u1',
+              output: `CANARY-SECRET-${testCase.label}`,
+              answer_status: 'answered',
+              citations: testCase.citations,
+              steps: [{ kind: 'tool', name: 'search', ms: 10 }],
+            },
+          })}\n\n`;
+        requestStreamMock.mockResolvedValueOnce({
+          status: 200,
+          contentType: 'text/event-stream',
+          stream: createSseStream(rawSse),
+        });
+
+        const frames = [];
+        for await (const frame of await service.openRegenerateStream(
+          { authorization: 'Bearer valid-jwt' },
+          sseProjectId,
+          'thread-cases',
+          'm-prev',
+        )) {
+          frames.push(frame);
+        }
+
+        expect(frames.filter((f) => f.event === 'delta')).toHaveLength(0);
+        const completed = frames.find((f) => f.event === 'completed');
+        expect(completed?.event).toBe('completed');
+        if (completed?.event === 'completed') {
+          expect(completed.data.answerStatus).toBe('no_answer');
+          expect(completed.data.noAnswerReason).toBe(testCase.expectedReason);
+          expect(completed.data.revokedBySecurityGuard).toBe(true);
+          expect(completed.data.citations).toEqual([]);
+        }
+        expect(JSON.stringify(frames)).not.toContain('CANARY-SECRET-');
+      }
+    });
+
+    it('fails closed on SSE when project membership or all-projects scope is revoked mid-stream and evicts cached SAG session', async () => {
+      const {
+        service,
+        getCurrentIdentity,
+        resolveProjectActorContext,
+        listActiveMemberProjects,
+        requestMock,
+        requestStreamMock,
+      } = createSecurityHarness();
+
+      // 1) Single-project membership revoked mid-stream (passes at openAskStream, fails at completed)
+      resolveProjectActorContext
+        .mockResolvedValueOnce({
+          actor: sseActor,
+          project: {
+            id: sseProjectId,
+            organizationId: sseOrgId,
+            name: 'Alpha',
+            code: 'ALP',
+            status: 'ACTIVE',
+            visibility: 'PRIVATE',
+          },
+          isProjectMember: true,
+          isLeader: false,
+          isManager: false,
+        })
+        .mockResolvedValueOnce({
+          actor: sseActor,
+          project: {
+            id: sseProjectId,
+            organizationId: sseOrgId,
+            name: 'Alpha',
+            code: 'ALP',
+            status: 'ACTIVE',
+            visibility: 'PRIVATE',
+          },
+          isProjectMember: false,
+          isLeader: false,
+          isManager: false,
+        });
+
+      const rawSse =
+        'event: message.delta\ndata: {"payload":{"role":"assistant","delta":"CANARY-REVOKED-MEMBER-SECRET"}}\n\n' +
+        'event: run.completed\ndata: {"payload":{"message_id":"m-mem","reply_to_message_id":"u1","output":"CANARY-REVOKED-MEMBER-SECRET","answer_status":"answered","citations":[],"steps":[{"kind":"tool","name":"search","ms":10}]}}\n\n';
+
+      requestStreamMock.mockResolvedValueOnce({
+        status: 200,
+        contentType: 'text/event-stream',
+        stream: createSseStream(rawSse),
+      });
+
+      const frames = [];
+      for await (const frame of await service.openAskStream(
+        { authorization: 'Bearer valid-jwt' },
+        sseProjectId,
+        'thread-mem',
+        { query: 'Summarize secret roadmap' },
+      )) {
+        frames.push(frame);
+      }
+
+      expect(frames.filter((f) => f.event === 'delta')).toHaveLength(0);
+      const completed = frames.find((f) => f.event === 'completed');
+      expect(completed?.event).toBe('completed');
+      if (completed?.event === 'completed') {
+        expect(completed.data.answerStatus).toBe('no_answer');
+        expect(completed.data.noAnswerReason).toBe(
+          'membership_revoked_in_flight',
+        );
+        expect(completed.data.revokedBySecurityGuard).toBe(true);
+        expect(completed.data.degradedReason).toBe('MEMBERSHIP_REVOKED');
+        expect(completed.data.citations).toEqual([]);
+      }
+      expect(JSON.stringify(frames)).not.toContain(
+        'CANARY-REVOKED-MEMBER-SECRET',
+      );
+      // Must NOT fetch SAG /messages after membership failed!
+      expect(
+        requestMock.mock.calls.some((call) =>
+          String((call[0] as { path?: string })?.path ?? '').includes(
+            '/messages',
+          ),
+        ),
+      ).toBe(false);
+
+      // 2) Manager "all"-projects scope shrinks mid-stream ([Alpha, Beta] -> [Alpha]) -> fails closed!
+      const adminActor = { ...sseActor, roles: ['ADMIN'] };
+      getCurrentIdentity.mockResolvedValue(adminActor);
+      listActiveMemberProjects
+        .mockResolvedValueOnce([
+          {
+            id: sseProjectId,
+            organizationId: sseOrgId,
+            name: 'Alpha',
+            code: 'ALP',
+            status: 'ACTIVE',
+            visibility: 'PRIVATE',
+          },
+          {
+            id: sseOtherProjectId,
+            organizationId: sseOrgId,
+            name: 'Beta',
+            code: 'BET',
+            status: 'ACTIVE',
+            visibility: 'PRIVATE',
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            id: sseProjectId,
+            organizationId: sseOrgId,
+            name: 'Alpha',
+            code: 'ALP',
+            status: 'ACTIVE',
+            visibility: 'PRIVATE',
+          },
+        ]);
+
+      requestStreamMock.mockResolvedValueOnce({
+        status: 200,
+        contentType: 'text/event-stream',
+        stream: createSseStream(rawSse),
+      });
+
+      const allFrames = [];
+      for await (const frame of await service.openAskStream(
+        { authorization: 'Bearer admin-jwt' },
+        'all',
+        'thread-all',
+        { query: 'Summarize Beta' },
+      )) {
+        allFrames.push(frame);
+      }
+      expect(allFrames.filter((f) => f.event === 'delta')).toHaveLength(0);
+      const allCompleted = allFrames.find((f) => f.event === 'completed');
+      expect(allCompleted?.event).toBe('completed');
+      if (allCompleted?.event === 'completed') {
+        expect(allCompleted.data.answerStatus).toBe('no_answer');
+        expect(allCompleted.data.noAnswerReason).toBe(
+          'membership_revoked_in_flight',
+        );
+        expect(allCompleted.data.revokedBySecurityGuard).toBe(true);
+      }
+      expect(JSON.stringify(allFrames)).not.toContain(
+        'CANARY-REVOKED-MEMBER-SECRET',
+      );
+    });
+
+    it('redacts persisted thread history messages in listMessages in one batch when cited sources are revoked, DENIED, or WORK_NOTE, and throws 503 on resolver outage', async () => {
+      const { service, requestMock, resolveContinuumSourcesBySagDocumentIds } =
+        createSecurityHarness();
+
+      const sagHistoryBody = {
+        items: [
+          {
+            id: 'u1',
+            role: 'user',
+            content: 'Show project specs',
+            status: 'ok',
+            citations: [],
+            steps: [],
+            created_at: '2026-12-14T08:00:00Z',
+          },
+          {
+            id: 'a-ok',
+            role: 'assistant',
+            content: 'Authorized Architecture answer [1].',
+            status: 'ok',
+            citations: [
+              {
+                n: 1,
+                source_id: 's1',
+                document_id: 'sag-doc-ok',
+                document_name: 'Architecture.md',
+                version_no: 1,
+              },
+            ],
+            steps: [],
+            created_at: '2026-12-14T08:00:02Z',
+          },
+          {
+            id: 'a-revoked',
+            role: 'assistant',
+            content: 'CANARY-HISTORY-REVOKED-DOC [1].',
+            status: 'ok',
+            citations: [
+              {
+                n: 1,
+                source_id: 's2',
+                document_id: 'sag-doc-revoked',
+                document_name: 'Revoked Secret Spec.pdf',
+                snippet: 'CANARY-HISTORY-SNIPPET',
+                version_no: 1,
+              },
+            ],
+            steps: [
+              {
+                kind: 'tool',
+                name: 'search',
+                label: 'Revoked Secret Spec.pdf',
+                ms: 20,
+                result_summary: 'CANARY-STEP-SUMMARY',
+              },
+            ],
+            created_at: '2026-12-14T08:01:00Z',
+          },
+          {
+            id: 'a-note',
+            role: 'assistant',
+            content: 'CANARY-HISTORY-TASK-NOTE [1].',
+            status: 'ok',
+            citations: [
+              {
+                n: 1,
+                source_id: 's3',
+                document_id: 'sag-task-note',
+                document_name: 'Task Note.md',
+                version_no: 1,
+              },
+            ],
+            steps: [],
+            created_at: '2026-12-14T08:02:00Z',
+          },
+        ],
+        next_cursor: null,
+        has_more: false,
+      };
+
+      requestMock.mockImplementation((req: { path: string }) => {
+        if (req.path === '/api/v1/auth/continuum-login') {
+          return Promise.resolve({
+            status: 200,
+            body: { access_token: 'h.p.s' },
+          });
+        }
+        if (req.path === '/api/v1/agents/default') {
+          return Promise.resolve({ status: 200, body: { id: 'agent_sec_1' } });
+        }
+        return Promise.resolve({ status: 200, body: sagHistoryBody });
+      });
+
+      resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+        new Map([
+          [
+            'sag-doc-ok',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439081',
+                version: 1,
+                status: 'APPROVED',
+                isRevoked: false,
+              },
+            },
+          ],
+          [
+            'sag-doc-revoked',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439089',
+                version: 1,
+                status: 'REVOKED',
+                isRevoked: true,
+              },
+            },
+          ],
+          [
+            'sag-task-note',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'WORK_NOTE',
+                id: '507f1f77bcf86cd799439088',
+                version: 1,
+                status: 'APPROVED',
+                isRevoked: false,
+              },
+            },
+          ],
+        ]),
+      );
+
+      const page = await service.listMessages(
+        { authorization: 'Bearer valid-jwt' },
+        sseProjectId,
+        'thread-hist',
+        { limit: 20 },
+      );
+
+      expect(resolveContinuumSourcesBySagDocumentIds).toHaveBeenCalledTimes(1);
+      expect(page.items).toHaveLength(4);
+      expect(page.items[0]?.content).toBe('Show project specs');
+      expect(page.items[1]?.content).toBe(
+        'Authorized Architecture answer [1].',
+      );
+      expect(page.items[1]?.citations).toHaveLength(1);
+      expect(page.items[1]?.revokedBySecurityGuard).toBeUndefined();
+
+      expect(page.items[2]?.revokedBySecurityGuard).toBe(true);
+      expect(page.items[2]?.citations).toEqual([]);
+      expect(page.items[2]?.sessionCitations).toEqual([]);
+      expect(page.items[2]?.retrievalSteps[0]?.label).toBe(
+        'Knowledge Retrieval',
+      );
+      expect(page.items[2]?.retrievalSteps[0]?.resultSummary).toBeUndefined();
+
+      expect(page.items[3]?.revokedBySecurityGuard).toBe(true);
+      expect(page.items[3]?.citations).toEqual([]);
+
+      const serialized = JSON.stringify(page);
+      expect(serialized).not.toContain('CANARY-HISTORY-REVOKED-DOC');
+      expect(serialized).not.toContain('CANARY-HISTORY-SNIPPET');
+      expect(serialized).not.toContain('CANARY-STEP-SUMMARY');
+      expect(serialized).not.toContain('Revoked Secret Spec.pdf');
+      expect(serialized).not.toContain('CANARY-HISTORY-TASK-NOTE');
+
+      // Resolver outage -> 503 ServiceUnavailableException (never leaks unverified history!)
+      resolveContinuumSourcesBySagDocumentIds.mockRejectedValueOnce(
+        new Error('Mongo read timeout'),
+      );
+      await expect(
+        service.listMessages(
+          { authorization: 'Bearer valid-jwt' },
+          sseProjectId,
+          'thread-hist',
+          { limit: 20 },
+        ),
+      ).rejects.toThrow(ServiceUnavailableException);
+    });
+
+    it('reauthorizes readSharedAnswer against the viewing principal live ACL and redacts revoked or unauthorized shared answers fail-closed', async () => {
+      const { service, requestMock, resolveContinuumSourcesBySagDocumentIds } =
+        createSecurityHarness();
+
+      const makeSharePayload = (
+        shareProjectId: string,
+        docId: string,
+        answerText: string,
+      ) => ({
+        share: {
+          id: 'sh_sec_1',
+          project_id: shareProjectId,
+          message_id: 'm_shared',
+          created_at: '2026-12-14T08:10:00Z',
+        },
+        question: { content: 'Share question?' },
+        answer: {
+          id: 'm_shared',
+          content: answerText,
+          citations: [
+            {
+              n: 1,
+              source_id: 's1',
+              document_id: docId,
+              document_name: 'Peer Private Report.md',
+              snippet: 'CANARY-SHARED-SNIPPET',
+              version_no: 1,
+            },
+          ],
+        },
+      });
+
+      // 1) Peer member viewing a Leader-created share citing a DENIED private Work Report -> redacted fail-closed
+      requestMock.mockResolvedValueOnce({
+        status: 200,
+        body: makeSharePayload(
+          sseProjectId,
+          'sag-peer-private-report',
+          'CANARY-SHARED-PRIVATE-REPORT [1].',
+        ),
+      });
+      resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+        new Map([['sag-peer-private-report', { outcome: 'DENIED' }]]),
+      );
+
+      const redactedShare = await service.readSharedAnswer(
+        { authorization: 'Bearer peer-member-jwt' },
+        sseProjectId,
+        'sh_sec_1',
+      );
+      expect(redactedShare.answer.revokedBySecurityGuard).toBe(true);
+      expect(redactedShare.answer.citations).toEqual([]);
+      expect(JSON.stringify(redactedShare)).not.toContain(
+        'CANARY-SHARED-PRIVATE-REPORT',
+      );
+      expect(JSON.stringify(redactedShare)).not.toContain(
+        'CANARY-SHARED-SNIPPET',
+      );
+
+      // 2) Cross-project share.projectId mismatch -> safe 404 NotFoundException
+      requestMock.mockResolvedValueOnce({
+        status: 200,
+        body: makeSharePayload(
+          sseOtherProjectId,
+          'sag-doc-ok',
+          'Foreign project secret',
+        ),
+      });
+      await expect(
+        service.readSharedAnswer(
+          { authorization: 'Bearer peer-member-jwt' },
+          sseProjectId,
+          'sh_foreign',
+        ),
+      ).rejects.toThrow(NotFoundException);
+
+      // 3) Resolver failure -> 503 ServiceUnavailableException fail-closed
+      requestMock.mockResolvedValueOnce({
+        status: 200,
+        body: makeSharePayload(sseProjectId, 'sag-doc-outage', 'Secret text'),
+      });
+      resolveContinuumSourcesBySagDocumentIds.mockRejectedValueOnce(
+        new Error('Mongo unreachable'),
+      );
+      await expect(
+        service.readSharedAnswer(
+          { authorization: 'Bearer peer-member-jwt' },
+          sseProjectId,
+          'sh_outage',
+        ),
+      ).rejects.toThrow(ServiceUnavailableException);
+
+      // 4) Authorized viewer + approved non-revoked PROJECT_DOCUMENT -> passes untouched
+      requestMock.mockResolvedValueOnce({
+        status: 200,
+        body: makeSharePayload(
+          sseProjectId,
+          'sag-doc-approved',
+          'Approved shared guide [1].',
+        ),
+      });
+      resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+        new Map([
+          [
+            'sag-doc-approved',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439081',
+                version: 1,
+                status: 'APPROVED',
+                isRevoked: false,
+              },
+            },
+          ],
+        ]),
+      );
+      const allowedShare = await service.readSharedAnswer(
+        { authorization: 'Bearer peer-member-jwt' },
+        sseProjectId,
+        'sh_ok',
+      );
+      expect(allowedShare.answer.content).toBe('Approved shared guide [1].');
+      expect(allowedShare.answer.citations).toHaveLength(1);
+      expect(allowedShare.answer.revokedBySecurityGuard).toBeUndefined();
+    });
+
+    it('W35-07/W35-08: forwards non-sensitive progress frames immediately, holds deltas until verified, propagates answerDisposition+timings, and aborts upstream on client disconnect or mid-stream revocation', async () => {
+      const {
+        service,
+        requestStreamMock,
+        resolveContinuumSourcesBySagDocumentIds,
+      } = createSecurityHarness();
+
+      // Case A: Non-sensitive progress streams immediately BEFORE completed; deltas stay held until live verification passes
+      const encoder = new TextEncoder();
+      let streamController!: ReadableStreamDefaultController<Uint8Array>;
+      const liveStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+        },
+      });
+      requestStreamMock.mockResolvedValueOnce({ stream: liveStream });
+      resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+        new Map([
+          [
+            'sag-doc-w35-ok',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439081',
+                version: 1,
+                status: 'APPROVED',
+                isRevoked: false,
+              },
+            },
+          ],
+        ]),
+      );
+
+      const genA = await service.openAskStream(
+        { authorization: 'Bearer peer-member-jwt' },
+        sseProjectId,
+        'thr_w35_prog',
+        { query: 'Summarize architecture decisions' },
+      );
+
+      streamController.enqueue(
+        encoder.encode(
+          'event: stream.progress\ndata: {"type":"stream.progress","payload":{"phase":"searching_knowledge","label":"TOP_SECRET_DOC_NAME","elapsed_ms":24}}\n\n' +
+            'event: message.delta\ndata: {"type":"message.delta","payload":{"role":"assistant","delta":"Verified answer [1].","verified":true,"verification_tier":"post_verification_buffered"}}\n\n',
+        ),
+      );
+
+      // First pulled frame MUST be the non-sensitive progress event BEFORE completed even arrives
+      const firstResult = await genA.next();
+      expect(firstResult.done).toBe(false);
+      expect(firstResult.value).toEqual({
+        event: 'progress',
+        data: {
+          phase: 'searching_knowledge',
+          label: 'Searching project knowledge',
+          elapsedMs: 24,
+        },
+      });
+      expect(JSON.stringify(firstResult.value)).not.toContain(
+        'TOP_SECRET_DOC_NAME',
+      );
+
+      // Now send run.completed with answer_disposition + timings
+      streamController.enqueue(
+        encoder.encode(
+          `event: run.completed\ndata: ${JSON.stringify({
+            type: 'run.completed',
+            payload: {
+              message_id: 'msg_w35_ok',
+              reply_to_message_id: 'u_w35_ok',
+              output: 'Verified answer [1].',
+              answer_status: 'answered',
+              answer_disposition: 'answered',
+              citations: [
+                {
+                  n: 1,
+                  source_id: 'src-1',
+                  document_id: 'sag-doc-w35-ok',
+                  document_name: 'Architecture Guide',
+                  version_no: 1,
+                },
+              ],
+              steps: [{ kind: 'answer', ms: 90 }],
+              timings: {
+                retrieval_ms: 42,
+                first_progress_ms: 24,
+                first_raw_provider_token_ms: 110,
+                first_verified_answer_ms: 150,
+                e2e_ms: 180,
+                cancellation_ms: null,
+              },
+            },
+          })}\n\n`,
+        ),
+      );
+      streamController.close();
+
+      const remainingA: AiChatSseFrame[] = [];
+      for await (const frame of genA) {
+        remainingA.push(frame);
+      }
+      expect(remainingA.map((f) => f.event)).toEqual(['delta', 'completed']);
+      const completedA = remainingA.find((f) => f.event === 'completed');
+      expect(completedA?.event).toBe('completed');
+      if (completedA?.event === 'completed') {
+        expect(completedA.data.answerStatus).toBe('answered');
+        expect(completedA.data.answerDisposition).toBe('answered');
+        expect(completedA.data.timings).toMatchObject({
+          retrievalMs: 42,
+          firstProgressMs: 24,
+          firstRawProviderTokenMs: 110,
+          sagFirstVerifiedAnswerMs: 150,
+          cancellationMs: null,
+        });
+        expect(
+          completedA.data.timings!.firstVerifiedAnswerMs,
+        ).toBeGreaterThanOrEqual(150);
+        expect(completedA.data.timings!.e2eMs).toBeGreaterThanOrEqual(180);
+      }
+
+      // Case B: Mid-stream revocation aborts upstream AbortSignal, releases ZERO deltas, sets pure_abstention + cancellationMs
+      let capturedRevokeSignal: AbortSignal | undefined;
+      requestStreamMock.mockImplementationOnce(
+        (req: { signal?: AbortSignal }) => {
+          capturedRevokeSignal = req.signal;
+          return Promise.resolve({
+            stream: createSseStream(
+              'event: stream.progress\ndata: {"type":"stream.progress","payload":{"phase":"verifying_answer","elapsed_ms":30}}\n\n' +
+                'event: message.delta\ndata: {"type":"message.delta","payload":{"role":"assistant","delta":"CANARY-UNRELEASED-REVOKED-PROSE"}}\n\n' +
+                `event: run.completed\ndata: ${JSON.stringify({
+                  type: 'run.completed',
+                  payload: {
+                    message_id: 'msg_w35_revoked',
+                    reply_to_message_id: 'u_w35_rev',
+                    output: 'CANARY-UNRELEASED-REVOKED-PROSE [1]',
+                    answer_status: 'answered',
+                    abstention_explanation: 'CANARY-EXPLANATION-LEAK',
+                    citations: [
+                      {
+                        n: 1,
+                        source_id: 'src-rev',
+                        document_id: 'sag-doc-revoked-now',
+                        document_name: 'Revoked Doc',
+                        version_no: 1,
+                      },
+                    ],
+                    steps: [{ kind: 'answer', ms: 80 }],
+                    timings: {
+                      retrieval_ms: 40,
+                      first_progress_ms: 30,
+                      first_raw_provider_token_ms: 90,
+                      first_verified_answer_ms: 130,
+                      e2e_ms: 150,
+                      cancellation_ms: null,
+                    },
+                  },
+                })}\n\n`,
+            ),
+          });
+        },
+      );
+      resolveContinuumSourcesBySagDocumentIds.mockResolvedValueOnce(
+        new Map([
+          [
+            'sag-doc-revoked-now',
+            {
+              outcome: 'AUTHORIZED',
+              source: {
+                kind: 'PROJECT_DOCUMENT',
+                id: '507f1f77bcf86cd799439082',
+                version: 1,
+                status: 'APPROVED',
+                isRevoked: true,
+              },
+            },
+          ],
+        ]),
+      );
+
+      const genB = await service.openAskStream(
+        { authorization: 'Bearer peer-member-jwt' },
+        sseProjectId,
+        'thr_w35_rev',
+        { query: 'Leak revoked doc?' },
+      );
+      const framesB: AiChatSseFrame[] = [];
+      for await (const frame of genB) {
+        framesB.push(frame);
+      }
+      expect(framesB.map((f) => f.event)).toEqual(['progress', 'completed']);
+      expect(capturedRevokeSignal?.aborted).toBe(true);
+      expect(JSON.stringify(framesB)).not.toContain(
+        'CANARY-UNRELEASED-REVOKED-PROSE',
+      );
+      expect(JSON.stringify(framesB)).not.toContain('CANARY-EXPLANATION-LEAK');
+      const completedB = framesB.find((f) => f.event === 'completed');
+      expect(completedB?.event).toBe('completed');
+      if (completedB?.event === 'completed') {
+        expect(completedB.data.revokedBySecurityGuard).toBe(true);
+        expect(completedB.data.answerStatus).toBe('no_answer');
+        expect(completedB.data.answerDisposition).toBe('pure_abstention');
+        expect(completedB.data.noAnswerReason).toBe('source_revoked_in_flight');
+        expect(completedB.data.citations).toEqual([]);
+        expect(completedB.data.abstentionExplanation).toBeUndefined();
+        expect(completedB.data.timings?.firstVerifiedAnswerMs).toBeNull();
+        expect(typeof completedB.data.timings?.cancellationMs).toBe('number');
+      }
+
+      // Case C: External client AbortController disconnect aborts linked upstream AbortSignal cleanly
+      let capturedDisconnectSignal: AbortSignal | undefined;
+      const clientAbort = new AbortController();
+      requestStreamMock.mockImplementationOnce(
+        (req: { signal?: AbortSignal }) => {
+          capturedDisconnectSignal = req.signal;
+          return Promise.resolve({
+            stream: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    'event: stream.progress\ndata: {"type":"stream.progress","payload":{"phase":"searching_knowledge","elapsed_ms":12}}\n\n',
+                  ),
+                );
+              },
+            }),
+          });
+        },
+      );
+      const genC = await service.openAskStream(
+        { authorization: 'Bearer peer-member-jwt' },
+        sseProjectId,
+        'thr_w35_disc',
+        { query: 'Long query cancelled by user' },
+        clientAbort.signal,
+      );
+      const firstC = await genC.next();
+      expect(firstC.value).toMatchObject({
+        event: 'progress',
+        data: { phase: 'searching_knowledge' },
+      });
+      expect(capturedDisconnectSignal?.aborted).toBe(false);
+      clientAbort.abort();
+      expect(capturedDisconnectSignal?.aborted).toBe(true);
+      const endC = await genC.next();
+      expect(endC.done).toBe(true);
+    });
+
+    it('BE-01/BE-02/BE-03: preserves approved v1 during v2 draft, fails closed on malformed citations, and measures BE-released firstVerifiedAnswerMs', async () => {
+      // BE-01: Approved v1 remains APPROVED while parent document has v2 in DRAFT/PENDING_REVIEW; v2 DRAFT and ARCHIVED stay revoked.
+      const proto = WorkNotesService.prototype as unknown as {
+        evaluateResolvedProjectDocumentVersion: (
+          matchedVersion: Record<string, unknown>,
+          parentDoc: Record<string, unknown>,
+        ) => {
+          outcome: string;
+          source?: { status?: string; isRevoked?: boolean; version?: number };
+        };
+        evaluateResolvedProjectDocument: (
+          matchedDoc: Record<string, unknown>,
+        ) => {
+          outcome: string;
+          source?: { status?: string; isRevoked?: boolean; version?: number };
+        };
+      };
+
+      const parentDraftV2 = {
+        _id: '507f1f77bcf86cd799439101',
+        title: 'API Spec',
+        status: 'DRAFT',
+        latestApprovedVersionNumber: 1,
+        currentVersionNumber: 2,
+        knowledgeSync: { version: 1, status: 'SYNCED' },
+      };
+      expect(
+        proto.evaluateResolvedProjectDocumentVersion(
+          { versionNumber: 1, status: 'APPROVED', title: 'API Spec v1' },
+          parentDraftV2,
+        ),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 1, status: 'APPROVED', isRevoked: false },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocumentVersion(
+          { versionNumber: 1, status: '', title: 'API Spec v1' },
+          { ...parentDraftV2, status: 'PENDING_REVIEW' },
+        ),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 1, status: 'APPROVED', isRevoked: false },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocumentVersion(
+          { versionNumber: 2, status: 'DRAFT' },
+          parentDraftV2,
+        ),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 2, status: 'REVOKED', isRevoked: true },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocumentVersion(
+          { versionNumber: 1, status: 'APPROVED' },
+          { ...parentDraftV2, status: 'ARCHIVED' },
+        ),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 1, status: 'ARCHIVED', isRevoked: true },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocument(parentDraftV2),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 1, status: 'APPROVED', isRevoked: false },
+      });
+      expect(
+        proto.evaluateResolvedProjectDocument({
+          ...parentDraftV2,
+          knowledgeSync: { version: 2 },
+        }),
+      ).toMatchObject({
+        outcome: 'AUTHORIZED',
+        source: { version: 2, status: 'REVOKED', isRevoked: true },
+      });
+
+      // BE-02: Malformed citation entry in SSE / history / shared answer MUST fail closed (never drop silently and pass prose!)
+      const malformedMsg = mapSagMessage({
+        id: 'm-malformed',
+        role: 'assistant',
+        content: 'CANARY-MALFORMED-HISTORY-PROSE',
+        status: 'ok',
+        answer_status: 'answered',
+        created_at: '2026-12-14T10:00:00Z',
+        citations: [{ n: 1, document_id: '', source_id: '' }],
+      });
+      expect(malformedMsg?.revokedBySecurityGuard).toBe(true);
+      expect(malformedMsg?.noAnswerReason).toBe('malformed_citation_contract');
+      expect(malformedMsg?.content).toBe('');
+      expect(malformedMsg?.citations).toEqual([]);
+
+      const malformedShared = mapSagSharedAnswer({
+        share: {
+          id: 'sh-malformed',
+          project_id: sseProjectId,
+          message_id: 'm-malformed',
+          created_at: '2026-12-14T10:00:00Z',
+        },
+        question: { content: 'Q' },
+        answer: {
+          id: 'a-malformed',
+          content: 'CANARY-MALFORMED-SHARE-PROSE',
+          citations: 'not-an-array',
+        },
+      });
+      expect(malformedShared?.answer.revokedBySecurityGuard).toBe(true);
+      expect(malformedShared?.answer.content).toBe('');
+      expect(malformedShared?.answer.citations).toEqual([]);
+
+      const sseMalformedFrames: AiChatSseFrame[] = [];
+      for await (const frame of transformSagSseStream(
+        createSseStream(
+          `event: run.completed\ndata: ${JSON.stringify({
+            type: 'run.completed',
+            payload: {
+              message_id: 'm-sse-malformed',
+              output: 'CANARY-MALFORMED-SSE-PROSE',
+              answer_status: 'answered',
+              citations: [{ bad_field: 123 }],
+            },
+          })}\n\n`,
+        ),
+        { threadId: 'thr_malformed' },
+      )) {
+        sseMalformedFrames.push(frame);
+      }
+      const parsedMalformedSse = sseMalformedFrames.find(
+        (f) => f.event === 'completed',
+      );
+      expect(parsedMalformedSse?.event).toBe('completed');
+      if (parsedMalformedSse?.event === 'completed') {
+        expect(parsedMalformedSse.data.revokedBySecurityGuard).toBe(true);
+        expect(parsedMalformedSse.data.noAnswerReason).toBe(
+          'malformed_citation_contract',
+        );
+        expect(parsedMalformedSse.data.content).toBe('');
+        expect(parsedMalformedSse.data.citations).toEqual([]);
+      }
+      const validEmptyMsg = mapSagMessage({
+        id: 'm-valid-empty',
+        role: 'assistant',
+        content: 'General reply',
+        status: 'ok',
+        answer_status: 'answered',
+        created_at: '2026-12-14T10:00:00Z',
+        citations: [],
+      });
+      expect(validEmptyMsg?.revokedBySecurityGuard).toBeUndefined();
+      expect(validEmptyMsg?.content).toBe('General reply');
+
+      // BE-03: Delayed BE reauthorization advances firstVerifiedAnswerMs past upstream sagFirstVerifiedAnswerMs
+      const {
+        service,
+        requestStreamMock,
+        resolveContinuumSourcesBySagDocumentIds,
+      } = createSecurityHarness();
+      requestStreamMock.mockResolvedValueOnce({
+        stream: createSseStream(
+          'event: message.delta\ndata: {"type":"message.delta","payload":{"role":"assistant","delta":"Verified BE-03 answer [1]."}}\n\n' +
+            `event: run.completed\ndata: ${JSON.stringify({
+              type: 'run.completed',
+              payload: {
+                message_id: 'msg_be03_delay',
+                reply_to_message_id: 'u_be03',
+                output: 'Verified BE-03 answer [1].',
+                answer_status: 'answered',
+                citations: [
+                  {
+                    n: 1,
+                    source_id: 'src-ok',
+                    document_id: 'sag-doc-be03',
+                    document_name: 'Spec',
+                    version_no: 1,
+                  },
+                ],
+                steps: [],
+                timings: {
+                  retrieval_ms: 10,
+                  first_progress_ms: 5,
+                  first_raw_provider_token_ms: 15,
+                  first_verified_answer_ms: 20,
+                  e2e_ms: 25,
+                  cancellation_ms: null,
+                },
+              },
+            })}\n\n`,
+        ),
+      });
+      resolveContinuumSourcesBySagDocumentIds.mockImplementationOnce(
+        async () => {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          return new Map([
+            [
+              'sag-doc-be03',
+              {
+                outcome: 'AUTHORIZED',
+                source: {
+                  kind: 'PROJECT_DOCUMENT',
+                  id: '507f1f77bcf86cd799439099',
+                  version: 1,
+                  status: 'APPROVED',
+                  isRevoked: false,
+                },
+              },
+            ],
+          ]);
+        },
+      );
+      const genDelay = await service.openAskStream(
+        { authorization: 'Bearer peer-member-jwt' },
+        sseProjectId,
+        'thr_be03',
+        { query: 'Measure BE-03 verified release latency' },
+      );
+      const framesDelay: AiChatSseFrame[] = [];
+      for await (const frame of genDelay) {
+        framesDelay.push(frame);
+      }
+      const completedDelay = framesDelay.find((f) => f.event === 'completed');
+      expect(completedDelay?.event).toBe('completed');
+      if (completedDelay?.event === 'completed') {
+        expect(completedDelay.data.timings?.sagFirstVerifiedAnswerMs).toBe(20);
+        expect(
+          completedDelay.data.timings?.firstVerifiedAnswerMs,
+        ).toBeGreaterThanOrEqual(50);
+      }
+    });
   });
 });
