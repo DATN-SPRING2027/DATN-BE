@@ -10,8 +10,10 @@ import type {
 import {
   AuthenticationApplicationService,
   extractAccessToken,
+  RefreshConcurrentConflictError,
   RefreshCsrfError,
 } from './authentication.application.service';
+import type { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import type {
   LoginEligibilityDecision,
   LoginEligibilityInput,
@@ -1605,6 +1607,142 @@ describe('AuthenticationApplicationService', () => {
     await expect(pending).resolves.toMatchObject({
       id: USER_ID,
       organizationId: ORG_ID,
+    });
+  });
+
+  describe('SAG principal revocation (TB4 / V-TB4-02)', () => {
+    const refreshToken = 'A'.repeat(43);
+    let principalRevocation: jest.Mocked<
+      Pick<PrincipalRevocationService, 'bumpUser' | 'bumpOrgUser'>
+    >;
+    let serviceWithRevocation: AuthenticationApplicationService;
+
+    beforeEach(() => {
+      principalRevocation = {
+        bumpUser: jest.fn().mockResolvedValue(1),
+        bumpOrgUser: jest.fn().mockResolvedValue(1),
+      };
+      serviceWithRevocation = new AuthenticationApplicationService(
+        repository,
+        eligibilityPolicy,
+        organizationResolver,
+        credentials,
+        accessTokens as never,
+        securityStore,
+        authorizationEvidence as unknown as AuthorizationEvidenceProvider,
+        authorizationPolicy,
+        undefined,
+        principalRevocation as unknown as PrincipalRevocationService,
+      );
+    });
+
+    it('bumps SAG user epoch on refresh-cookie-only logout when no access token is presented', async () => {
+      await serviceWithRevocation.logout(
+        undefined,
+        `__Secure-refresh=${refreshToken}`,
+      );
+
+      expect(
+        repository.findRefreshSessionForRotation.mock.calls,
+      ).toContainEqual([
+        createHash('sha256').update(refreshToken).digest('hex'),
+      ]);
+      expect(repository.revokeRefreshSessionByHash.mock.calls).toContainEqual([
+        createHash('sha256').update(refreshToken).digest('hex'),
+      ]);
+      expect(principalRevocation.bumpUser).toHaveBeenCalledTimes(1);
+      expect(principalRevocation.bumpUser).toHaveBeenCalledWith(USER_ID);
+    });
+
+    it('bumps SAG user epoch on logout when access token is expired but refresh cookie revokes an active session', async () => {
+      accessTokens.verifyAccessToken.mockImplementationOnce(() => {
+        throw new AccessTokenError('EXPIRED');
+      });
+
+      await serviceWithRevocation.logout(
+        'Bearer expired-access-token',
+        `continuum_refresh=${refreshToken}`,
+      );
+
+      expect(principalRevocation.bumpUser).toHaveBeenCalledTimes(1);
+      expect(principalRevocation.bumpUser).toHaveBeenCalledWith(USER_ID);
+    });
+
+    it('does not bump twice when both valid access token and same-user refresh cookie are logged out', async () => {
+      await serviceWithRevocation.logout(
+        'Bearer valid-access-token',
+        `__Secure-refresh=${refreshToken}`,
+      );
+
+      expect(principalRevocation.bumpUser).toHaveBeenCalledTimes(1);
+      expect(principalRevocation.bumpUser).toHaveBeenCalledWith(USER_ID);
+    });
+
+    it('does not bump on refresh-cookie-only logout when session was already revoked', async () => {
+      repository.revokeRefreshSessionByHash.mockResolvedValueOnce(false);
+
+      await serviceWithRevocation.logout(
+        undefined,
+        `__Secure-refresh=${refreshToken}`,
+      );
+
+      expect(principalRevocation.bumpUser).not.toHaveBeenCalled();
+    });
+
+    it('bumps SAG user epoch when a revoked refresh token is replayed (theft invalidation)', async () => {
+      repository.findRefreshSessionForRotation.mockResolvedValueOnce({
+        outcome: 'REVOKED',
+        userId: USER_ID,
+        sessionId: SESSION_ID,
+        userFence: 0,
+        context: 'ORGANIZATION',
+        organizationId: ORG_ID,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      repository.rotateRefreshSession.mockResolvedValueOnce({
+        outcome: 'REPLAYED',
+      });
+
+      await expect(
+        serviceWithRevocation.refresh(refreshToken, 'csrf', 'csrf'),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+
+      expect(principalRevocation.bumpUser).toHaveBeenCalledTimes(1);
+      expect(principalRevocation.bumpUser).toHaveBeenCalledWith(USER_ID);
+    });
+
+    it('bumps SAG user epoch when an active refresh token hits REPLAYED in atomic rotation', async () => {
+      repository.rotateRefreshSession.mockResolvedValueOnce({
+        outcome: 'REPLAYED',
+      });
+
+      await expect(
+        serviceWithRevocation.refresh(refreshToken, 'csrf', 'csrf'),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+
+      expect(principalRevocation.bumpUser).toHaveBeenCalledTimes(1);
+      expect(principalRevocation.bumpUser).toHaveBeenCalledWith(USER_ID);
+    });
+
+    it('does not bump SAG user epoch during benign concurrent multi-tab rotation grace window', async () => {
+      repository.findRefreshSessionForRotation.mockResolvedValueOnce({
+        outcome: 'REVOKED',
+        userId: USER_ID,
+        sessionId: SESSION_ID,
+        userFence: 0,
+        context: 'ORGANIZATION',
+        organizationId: ORG_ID,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      repository.rotateRefreshSession.mockResolvedValueOnce({
+        outcome: 'CONCURRENT_ROTATION',
+      });
+
+      await expect(
+        serviceWithRevocation.refresh(refreshToken, 'csrf', 'csrf'),
+      ).rejects.toBeInstanceOf(RefreshConcurrentConflictError);
+
+      expect(principalRevocation.bumpUser).not.toHaveBeenCalled();
     });
   });
 });

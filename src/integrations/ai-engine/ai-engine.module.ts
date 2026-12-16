@@ -14,6 +14,14 @@ import { AiTokenUsageService } from './ai-token-usage.service';
 import { PlatformRagTraceController } from './platform-rag-trace.controller';
 import { PlatformRagTraceService } from './platform-rag-trace.service';
 import { RunCapabilityStore } from './run-capability.store';
+import { SagPrincipalVerificationService } from './sag-principal-verification.service';
+import {
+  AiContextResolver,
+  AiEvidenceService,
+  AiFeatureFlagsService,
+  AiFeaturesController,
+  AiObservabilityService,
+} from './shared-ai';
 
 @Module({
   imports: [IamModule, CaptureModule],
@@ -22,6 +30,7 @@ import { RunCapabilityStore } from './run-capability.store';
     AiEngineAuthController,
     AiConflictsController,
     AiChatController,
+    AiFeaturesController,
     PlatformAiFeedbackController,
     AiTokenUsageController,
     PlatformRagTraceController,
@@ -32,12 +41,21 @@ import { RunCapabilityStore } from './run-capability.store';
     AiTokenUsageService,
     PlatformRagTraceService,
     RunCapabilityStore,
+    SagPrincipalVerificationService,
+    AiFeatureFlagsService,
+    AiContextResolver,
+    AiObservabilityService,
+    AiEvidenceService,
   ],
   exports: [
     AI_ENGINE_CLIENT,
     AiChatService,
     AiTokenUsageService,
     RunCapabilityStore,
+    AiFeatureFlagsService,
+    AiContextResolver,
+    AiObservabilityService,
+    AiEvidenceService,
   ],
 })
 export class AiEngineModule {}

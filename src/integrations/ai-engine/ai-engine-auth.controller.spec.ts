@@ -1,6 +1,7 @@
 import {
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -52,6 +53,9 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
       SAG_WEB_BASE_URL: 'https://sag.continuum.test',
       CONTINUUM_WEB_BASE_URL: 'https://app.continuum.test',
     });
+    const verifyActiveProjectSession = jest
+      .fn()
+      .mockResolvedValue({ active: true, actorName: actor.name });
     const controller = new AiEngineAuthController(
       { getCurrentIdentity } as unknown as AuthenticationApplicationService,
       { get: jest.fn(), list: jest.fn() } as unknown as ProjectService,
@@ -62,6 +66,9 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
         listActiveMemberProjects,
       } as unknown as IamActorContextService,
       securityStore as AuthSecurityStore,
+      {
+        verifyActiveProjectSession,
+      },
     );
     const redirectMock = jest.fn<void, [number, string]>();
     const response = {
@@ -77,6 +84,7 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
       listActiveMemberProjects,
       requestMock,
       securityStore,
+      verifyActiveProjectSession,
       redirectMock,
       response,
     };
@@ -124,8 +132,13 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
   });
 
   it('SEC-BE-001: issues single-use opaque code (no #token=<jwt>) and exchanges it once with state binding', async () => {
-    const { controller, resolveProjectActorContext, requestMock, response } =
-      buildAuthController();
+    const {
+      controller,
+      resolveProjectActorContext,
+      requestMock,
+      verifyActiveProjectSession,
+      response,
+    } = buildAuthController();
 
     resolveProjectActorContext.mockResolvedValueOnce({
       actor,
@@ -133,10 +146,6 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
       isProjectMember: true,
       isProjectLeader: false,
       isOrganizationAdmin: false,
-    });
-    requestMock.mockResolvedValueOnce({
-      status: 200,
-      body: { access_token: 'header.payload.sig' },
     });
 
     const issued = await controller.initiateSagLoginPost(
@@ -154,6 +163,8 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
     );
     expect(issued.redirectUrl).not.toContain('header.payload.sig');
     expect(issued.redirectUrl).not.toContain('#token=');
+    // TB4: JWT is NEVER pre-minted at sag-login; only minted at sag-exchange after live re-verification
+    expect(requestMock).not.toHaveBeenCalled();
 
     // Wrong state cannot exchange the code
     await expect(
@@ -162,6 +173,7 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
         response,
       ),
     ).rejects.toThrow(UnauthorizedException);
+    expect(requestMock).not.toHaveBeenCalled();
 
     // Re-issue and exchange once successfully, then reject replay
     resolveProjectActorContext.mockResolvedValueOnce({
@@ -187,6 +199,7 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
       { code: issued2.code, state: validState },
       response,
     );
+    expect(verifyActiveProjectSession).toHaveBeenCalledTimes(1);
     expect(exchanged).toEqual({
       accessToken: 'header.payload.sig2',
       projectId: project.id,
@@ -198,6 +211,64 @@ describe('AiEngineAuthController & AiEngineController security (SEC-AUTH-001 / S
         response,
       ),
     ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('TB4 Vector C: rejects sag-exchange with 401 when membership/session was revoked after sag-login and fails closed 503 on Redis outage', async () => {
+    const {
+      controller,
+      resolveProjectActorContext,
+      requestMock,
+      verifyActiveProjectSession,
+      securityStore,
+      response,
+    } = buildAuthController();
+
+    resolveProjectActorContext.mockResolvedValueOnce({
+      actor,
+      project,
+      isProjectMember: true,
+      isProjectLeader: false,
+      isOrganizationAdmin: false,
+    });
+    const issued = await controller.initiateSagLoginPost(
+      { projectId: project.id, state: validState },
+      { headers: { authorization: 'Bearer member' } } as unknown as Request,
+      response,
+    );
+
+    // Simulate membership removal between sag-login and sag-exchange
+    verifyActiveProjectSession.mockResolvedValueOnce({
+      active: false,
+      reason: 'PROJECT_MEMBERSHIP_INACTIVE',
+    });
+    await expect(
+      controller.exchangeSagCode(
+        { code: issued.code, state: validState },
+        response,
+      ),
+    ).rejects.toThrow(UnauthorizedException);
+    expect(requestMock).not.toHaveBeenCalled();
+
+    // Simulate Redis outage during sag-login -> fail closed 503 (never silent Map fallback)
+    resolveProjectActorContext.mockResolvedValueOnce({
+      actor,
+      project,
+      isProjectMember: true,
+      isProjectLeader: false,
+      isOrganizationAdmin: false,
+    });
+    (securityStore.storeOneTimeToken as jest.Mock).mockRejectedValueOnce(
+      new Error(
+        "Stream isn't writeable and enableOfflineQueue options is false",
+      ),
+    );
+    await expect(
+      controller.initiateSagLoginPost(
+        { projectId: project.id, state: validState },
+        { headers: { authorization: 'Bearer member' } } as unknown as Request,
+        response,
+      ),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
   it('SEC-BE-001: blocks cross-site GET /sag-login (Login CSRF) and never redirects raw JWT in URL fragment', async () => {

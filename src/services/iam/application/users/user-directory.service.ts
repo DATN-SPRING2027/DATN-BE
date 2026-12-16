@@ -3,7 +3,9 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import type { AuthenticatedIdentity } from '../authentication/authentication.application.service';
 import {
   USER_DIRECTORY_REPOSITORY,
@@ -19,6 +21,8 @@ export class UserDirectoryService {
   constructor(
     @Inject(USER_DIRECTORY_REPOSITORY)
     private readonly repository: UserDirectoryRepository,
+    @Optional()
+    private readonly principalRevocation?: PrincipalRevocationService,
   ) {}
 
   async list(actor: AuthenticatedIdentity, query: UserListQuery) {
@@ -105,6 +109,13 @@ export class UserDirectoryService {
         code: 'USER_NOT_FOUND',
         message: 'User not found.',
       });
+    if (
+      changes.status !== undefined &&
+      changes.status !== 'ACTIVE' &&
+      this.principalRevocation
+    ) {
+      await this.principalRevocation.bumpUser(userId);
+    }
     return updated;
   }
 

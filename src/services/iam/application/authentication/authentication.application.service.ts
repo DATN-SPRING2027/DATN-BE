@@ -13,6 +13,7 @@ import {
   memoizeInRequest,
 } from '../../../../common/http/request-context';
 import { readCookieValue } from '../../../../common/http/cookies';
+import { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import { validCsrfPair as compareCsrfPair } from '../../../../common/security/csrf';
 import { AccessTokenError, AccessTokenService } from './access-token.service';
 import type { AccessTokenClaims } from './access-token.types';
@@ -212,6 +213,8 @@ export class AuthenticationApplicationService {
     @Optional()
     @Inject(MCP_API_KEY_REPOSITORY)
     private readonly mcpApiKeys?: McpApiKeyRepositoryPort,
+    @Optional()
+    private readonly principalRevocation?: PrincipalRevocationService,
   ) {}
 
   async login(input: LoginInput): Promise<LoginResult> {
@@ -1052,6 +1055,19 @@ export class AuthenticationApplicationService {
             ),
           );
         }
+        if (
+          priorClaims.orgId &&
+          priorClaims.orgId.toLowerCase() !==
+            user.organizationId.toLowerCase() &&
+          this.principalRevocation
+        ) {
+          tasks.push(
+            this.principalRevocation.bumpOrgUser(
+              priorClaims.orgId,
+              priorClaims.sub,
+            ),
+          );
+        }
         if (tasks.length > 0) {
           await Promise.all(tasks);
         }
@@ -1251,6 +1267,7 @@ export class AuthenticationApplicationService {
     cookieHeader: string | undefined,
   ): Promise<void> {
     clearRequestMemo('auth');
+    const bumpedUserIds = new Set<string>();
     const accessToken = extractAccessToken(authorization, cookieHeader);
     if (accessToken) {
       try {
@@ -1270,13 +1287,38 @@ export class AuthenticationApplicationService {
             claims.sid,
           );
         }
+        if (this.principalRevocation) {
+          await this.principalRevocation.bumpUser(claims.sub);
+          bumpedUserIds.add(claims.sub.toLowerCase());
+        }
       } catch (error) {
         if (!(error instanceof AccessTokenError)) throw error;
       }
     }
     for (const refreshToken of extractRefreshTokens(cookieHeader)) {
       const tokenHash = createHash('sha256').update(refreshToken).digest('hex');
-      await this.repository.revokeRefreshSessionByHash(tokenHash);
+      let refreshUserId: string | undefined;
+      if (
+        this.principalRevocation &&
+        typeof this.repository.findRefreshSessionForRotation === 'function'
+      ) {
+        const lookup =
+          await this.repository.findRefreshSessionForRotation(tokenHash);
+        if (lookup && lookup.outcome !== 'INVALID') {
+          refreshUserId = lookup.userId;
+        }
+      }
+      const revoked =
+        await this.repository.revokeRefreshSessionByHash(tokenHash);
+      if (
+        revoked &&
+        refreshUserId &&
+        this.principalRevocation &&
+        !bumpedUserIds.has(refreshUserId.toLowerCase())
+      ) {
+        await this.principalRevocation.bumpUser(refreshUserId);
+        bumpedUserIds.add(refreshUserId.toLowerCase());
+      }
     }
   }
 
@@ -1312,6 +1354,9 @@ export class AuthenticationApplicationService {
       );
       if (replayOutcome.outcome === 'CONCURRENT_ROTATION') {
         throw new RefreshConcurrentConflictError();
+      }
+      if (replayOutcome.outcome === 'REPLAYED' && this.principalRevocation) {
+        await this.principalRevocation.bumpUser(current.userId);
       }
       throw unauthorized();
     }
@@ -1378,6 +1423,9 @@ export class AuthenticationApplicationService {
     );
     if (rotation.outcome === 'CONCURRENT_ROTATION') {
       throw new RefreshConcurrentConflictError();
+    }
+    if (rotation.outcome === 'REPLAYED' && this.principalRevocation) {
+      await this.principalRevocation.bumpUser(current.userId);
     }
     if (rotation.outcome !== 'ROTATED') throw unauthorized();
     return { accessToken, refreshToken: replacement };

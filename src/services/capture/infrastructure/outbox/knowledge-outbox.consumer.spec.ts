@@ -1895,6 +1895,17 @@ describe('HttpSagKnowledgeSyncTransport (Real HTTP Contract)', () => {
     });
     expect(docMeta.typedLinks).toBeUndefined();
 
+    const earlyApprovedReportMeta = buildSagKnowledgeUploadMetadata({
+      kind: 'WORK_REPORT',
+      reportScope: 'MEMBER',
+      frequency: 'WEEKLY',
+      periodEnd: '2026-12-21T00:00:00.000Z',
+      reviewedAt: new Date('2026-12-16T07:00:00.000Z'),
+    });
+    expect(earlyApprovedReportMeta.effectiveFrom).toBe(
+      '2026-12-16T07:00:00.000Z',
+    );
+
     const reportMeta = buildSagKnowledgeUploadMetadata({
       kind: 'WORK_REPORT',
       reportScope: 'LEADER',

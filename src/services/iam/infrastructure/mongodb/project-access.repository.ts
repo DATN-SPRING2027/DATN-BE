@@ -1033,10 +1033,11 @@ export class MongoProjectAccessRepository implements ProjectAccessRepository {
     actorId: string,
     projectId: string,
     membershipId: string,
-  ): Promise<void> {
+  ): Promise<{ userId?: string } | void> {
     this.assertIds(organizationId, actorId, projectId, membershipId);
     const connection = this.requireConnection();
     const session = await connection.startSession();
+    let removedUserId: string | undefined;
     try {
       await session.withTransaction(async () => {
         await this.authorizeMutation(
@@ -1058,6 +1059,7 @@ export class MongoProjectAccessRepository implements ProjectAccessRepository {
           .lean()
           .exec();
         if (!membership) throw membershipNotFound();
+        removedUserId = membership.userId.toHexString();
         if (membership.status === 'INACTIVE') return;
         if (membership.status !== 'ACTIVE') throw membershipNotFound();
 
@@ -1162,6 +1164,7 @@ export class MongoProjectAccessRepository implements ProjectAccessRepository {
           targetResourceId: membershipId,
         });
       });
+      return removedUserId ? { userId: removedUserId } : undefined;
     } finally {
       await session.endSession();
     }

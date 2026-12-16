@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { PrincipalRevocationService } from '../../common/redis/principal-revocation.service';
 import { RuntimeConfigModule } from '../../config/runtime-config.module';
 import { AccessTokenService } from './application/authentication/access-token.service';
 import { AUTH_SECURITY_STORE } from './application/authentication/auth-security.store';
@@ -370,10 +371,12 @@ import { MongoMcpApiKeyRepository } from './infrastructure/mongodb/mcp-api-key.r
       useExisting: MongoMcpApiKeyRepository,
     },
     McpApiKeysService,
+    PrincipalRevocationService,
   ],
   exports: [
     AuthenticationApplicationService,
     AUTH_SECURITY_STORE,
+    PrincipalRevocationService,
     AuthorizationPolicy,
     AUTHORIZATION_EVIDENCE_PROVIDER,
     PlatformAuthorizationGuard,

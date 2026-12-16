@@ -7,6 +7,11 @@ import {
   Logger,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import {
+  isRedisUnavailableError,
+  REDIS_UNAVAILABLE_CODE,
+  REDIS_UNAVAILABLE_MESSAGE,
+} from '../redis/redis-error.util';
 import { REQUEST_ID_HEADER } from './request-id.middleware';
 
 type RecordValue = Record<string, unknown>;
@@ -79,23 +84,31 @@ export class StructuredExceptionFilter implements ExceptionFilter {
     const http = host.switchToHttp();
     const request = http.getRequest<RequestWithId>();
     const response = http.getResponse<Response>();
+    const redisUnavailable =
+      !(exception instanceof HttpException) &&
+      !(exception instanceof SyntaxError) &&
+      isRedisUnavailableError(exception);
     const status =
       exception instanceof HttpException
         ? exception.getStatus()
         : exception instanceof SyntaxError
           ? HttpStatus.BAD_REQUEST
-          : HttpStatus.INTERNAL_SERVER_ERROR;
+          : redisUnavailable
+            ? HttpStatus.SERVICE_UNAVAILABLE
+            : HttpStatus.INTERNAL_SERVER_ERROR;
     const exceptionBody =
       exception instanceof HttpException ? exception.getResponse() : undefined;
     const body = isRecord(exceptionBody) ? exceptionBody : undefined;
     const rawMessage = body?.message;
-    const message = Array.isArray(rawMessage)
-      ? 'Request validation failed'
-      : typeof rawMessage === 'string'
-        ? rawMessage
-        : status >= 500
-          ? 'Internal server error'
-          : 'Request failed';
+    const message = redisUnavailable
+      ? REDIS_UNAVAILABLE_MESSAGE
+      : Array.isArray(rawMessage)
+        ? 'Request validation failed'
+        : typeof rawMessage === 'string'
+          ? rawMessage
+          : status >= 500
+            ? 'Internal server error'
+            : 'Request failed';
 
     if (isMcpRequestPath(request)) {
       if (status === 401) {
@@ -129,7 +142,11 @@ export class StructuredExceptionFilter implements ExceptionFilter {
       request.requestId ??
       response.getHeader(REQUEST_ID_HEADER)?.toString() ??
       'unknown';
-    const code = typeof body?.code === 'string' ? body.code : `HTTP_${status}`;
+    const code = redisUnavailable
+      ? REDIS_UNAVAILABLE_CODE
+      : typeof body?.code === 'string'
+        ? body.code
+        : `HTTP_${status}`;
 
     if (status >= 500) {
       const errorObj = exception instanceof Error ? exception : undefined;
@@ -159,7 +176,12 @@ export class StructuredExceptionFilter implements ExceptionFilter {
       return;
     }
 
-    if (code === 'RETRY_LATER') response.setHeader('Retry-After', '1');
+    if (code === 'RETRY_LATER' || code === REDIS_UNAVAILABLE_CODE) {
+      response.setHeader('Retry-After', '1');
+    }
+    if (code === REDIS_UNAVAILABLE_CODE) {
+      response.setHeader('Cache-Control', 'no-store');
+    }
 
     response.status(status).json({
       code,

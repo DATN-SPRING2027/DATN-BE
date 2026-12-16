@@ -844,4 +844,35 @@ describe('HttpAiEngineClient', () => {
       });
     }
   });
+
+  it('propagates caller AbortSignal cancellation on JSON requests without masking timeouts', async () => {
+    const client = makeClient();
+    const controller = new AbortController();
+    fetchMock.mockImplementationOnce((_url, init) => {
+      return new Promise((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        sig?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+
+    const promise = client.request({
+      path: '/api/v1/search',
+      method: 'POST',
+      headers: { Authorization: 'Bearer user.jwt.token' },
+      body: { query: 'test', answer_mode: 'none' },
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    await expect(promise).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'AI_ENGINE_REQUEST_ABORTED' },
+    });
+  });
 });

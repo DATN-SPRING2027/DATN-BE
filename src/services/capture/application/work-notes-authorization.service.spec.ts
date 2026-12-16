@@ -589,4 +589,191 @@ describe('WorkNotesAuthorizationService', () => {
       },
     ]);
   });
+
+  it('falls back to /internal IAM routes for standalone Gateway IAM and reuses /internal across subsequent calls (PRE-GW-CAP-01)', async () => {
+    const memberId = new Types.ObjectId().toHexString();
+    fetchSpy.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/v1/')) {
+        return Promise.resolve(response({ message: 'Cannot GET' }, 404));
+      }
+      if (url.endsWith('/internal/auth/me')) {
+        return Promise.resolve(
+          response({
+            id: userId,
+            organizationId,
+            name: 'Leader Standalone',
+            roles: ['MEMBER'],
+          }),
+        );
+      }
+      if (url.endsWith(`/internal/iam/projects/${projectId}`)) {
+        return Promise.resolve(
+          response({
+            id: projectId,
+            organizationId,
+            status: 'ACTIVE',
+            createdAt: '2026-10-01T00:00:00.000Z',
+          }),
+        );
+      }
+      if (url.endsWith(`/internal/iam/projects/${projectId}/settings-access`)) {
+        return Promise.resolve(response({ canUpdateProject: true }));
+      }
+      if (url.includes(`/internal/iam/projects/${projectId}/memberships`)) {
+        return Promise.resolve(
+          response({
+            data: [
+              {
+                userId: memberId,
+                joinedAt: '2026-10-10T00:00:00.000Z',
+                user: { fullName: 'Mina Member' },
+              },
+            ],
+            pagination: { totalPages: 1 },
+          }),
+        );
+      }
+      if (url.endsWith(`/internal/iam/projects/${projectId}/leaders`)) {
+        return Promise.resolve(
+          response({
+            data: [{ userId, fullName: 'Leader Standalone', status: 'ACTIVE' }],
+          }),
+        );
+      }
+      return Promise.resolve(response({}, 404));
+    });
+
+    const headers = {
+      authorization: 'Bearer gw-token',
+      organizationId,
+    };
+    const actor = await service.resolveProject(headers, projectId);
+    expect(actor).toMatchObject({
+      userId,
+      organizationId,
+      projectId,
+      canReview: true,
+      isLeader: true,
+    });
+
+    const roster = await service.listActiveRoster(actor, headers);
+    expect(roster.members).toHaveLength(1);
+    expect(roster.leaders).toHaveLength(1);
+
+    const calledUrls = fetchSpy.mock.calls.map(([url]: [unknown]) =>
+      String(url),
+    );
+    expect(calledUrls).toEqual([
+      'http://iam.internal/api/v1/auth/me',
+      'http://iam.internal/internal/auth/me',
+      `http://iam.internal/internal/iam/projects/${projectId}`,
+      `http://iam.internal/internal/iam/projects/${projectId}/settings-access`,
+      `http://iam.internal/internal/iam/projects/${projectId}/memberships?page=1&pageSize=100&status=ACTIVE`,
+      `http://iam.internal/internal/iam/projects/${projectId}/leaders`,
+    ]);
+  });
+
+  it('does not retry /internal on a genuine 404 once /api/v1 prefix is confirmed', async () => {
+    fetchSpy
+      .mockResolvedValueOnce(
+        response({
+          id: userId,
+          organizationId,
+          name: 'Monolith User',
+          roles: ['MEMBER'],
+        }),
+      )
+      .mockResolvedValueOnce(response({}, 404));
+
+    await expect(service.resolveProject({}, projectId)).rejects.toMatchObject({
+      status: 404,
+      response: { code: 'PROJECT_NOT_FOUND' },
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls.map(([url]: [unknown]) => String(url))).toEqual([
+      'http://iam.internal/api/v1/auth/me',
+      `http://iam.internal/api/v1/iam/projects/${projectId}`,
+    ]);
+  });
+
+  it('resolves regular MEMBER joinedAt via iamConnection in standalone gw-capture when /memberships is 403 and fails closed for non-members (PRE-GW-CAP-01)', async () => {
+    const joinedAt = new Date('2026-10-05T00:00:00.000Z');
+    const findOne = jest
+      .fn()
+      .mockResolvedValueOnce({ joinedAt })
+      .mockResolvedValueOnce(null);
+    const mockIamConnection = {
+      db: {
+        collection: jest.fn().mockReturnValue({ findOne }),
+      },
+    };
+    const standaloneService = new WorkNotesAuthorizationService(
+      {
+        getOrThrow: () => 'http://iam.internal',
+        get: (key: string) =>
+          key === 'BACKEND_TIMEOUT_MS' ? 2_000 : 'http://task.internal',
+      } as unknown as ConfigService,
+      undefined,
+      mockIamConnection as unknown as import('mongoose').Connection,
+    );
+
+    fetchSpy.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/v1/')) {
+        return Promise.resolve(response({ message: 'Cannot GET' }, 404));
+      }
+      if (url.endsWith('/internal/auth/me')) {
+        return Promise.resolve(
+          response({
+            id: userId,
+            organizationId,
+            name: 'Regular Member',
+            roles: ['MEMBER'],
+          }),
+        );
+      }
+      if (url.endsWith(`/internal/iam/projects/${projectId}`)) {
+        return Promise.resolve(
+          response({ id: projectId, organizationId, status: 'ACTIVE' }),
+        );
+      }
+      if (url.endsWith(`/internal/iam/projects/${projectId}/settings-access`)) {
+        return Promise.resolve(response({}, 403));
+      }
+      return Promise.resolve(response({}, 403));
+    });
+
+    const actor = await standaloneService.resolveProject(
+      { authorization: 'Bearer member-tok', organizationId },
+      projectId,
+    );
+    expect(actor).toMatchObject({
+      userId,
+      organizationId,
+      projectId,
+      canReview: false,
+      joinedAt: joinedAt.toISOString(),
+    });
+    expect(findOne).toHaveBeenCalledWith(
+      {
+        organizationId: new Types.ObjectId(organizationId),
+        projectId: new Types.ObjectId(projectId),
+        userId: new Types.ObjectId(userId),
+        status: 'ACTIVE',
+      },
+      { projection: { joinedAt: 1, reactivatedAt: 1 } },
+    );
+
+    // Non-member or revoked member must fail closed with 404 PROJECT_NOT_FOUND
+    await expect(
+      standaloneService.resolveProject(
+        { authorization: 'Bearer non-member-tok', organizationId },
+        projectId,
+      ),
+    ).rejects.toMatchObject({
+      status: 404,
+      response: { code: 'PROJECT_NOT_FOUND' },
+    });
+  });
 });

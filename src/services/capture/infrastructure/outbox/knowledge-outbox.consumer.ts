@@ -387,10 +387,15 @@ export function buildSagKnowledgeUploadMetadata(
   }
 
   if (input.kind === 'WORK_REPORT') {
+    const periodEndIso = toSagIsoTimestamp(input.periodEnd);
+    const approvalAnchorIso =
+      toSagIsoTimestamp(input.reviewedAt) ?? toSagIsoTimestamp(input.updatedAt);
     const effectiveFrom =
-      toSagIsoTimestamp(input.periodEnd) ??
-      toSagIsoTimestamp(input.reviewedAt) ??
-      toSagIsoTimestamp(input.updatedAt);
+      periodEndIso && approvalAnchorIso
+        ? Date.parse(periodEndIso) <= Date.parse(approvalAnchorIso)
+          ? periodEndIso
+          : approvalAnchorIso
+        : (periodEndIso ?? approvalAnchorIso);
     let typedLinks: SagTypedEntityLinkInput[] | undefined;
     const links: SagTypedEntityLinkInput[] = [];
     if (Array.isArray(input.documentIds)) {
