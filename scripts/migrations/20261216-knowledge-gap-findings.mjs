@@ -7,6 +7,7 @@ import {
 
 const apply = process.argv.includes('--apply');
 const rollback = process.argv.includes('--rollback');
+const dryRun = process.argv.includes('--dry-run');
 const expectedHash = process.argv
   .find((value) => value.startsWith('--expected-report-sha256='))
   ?.split('=')[1];
@@ -14,9 +15,12 @@ const expectedHash = process.argv
 if (apply && rollback) {
   throw new Error('Choose either --apply or --rollback');
 }
-if ((apply || rollback) && !expectedHash) {
+const executeMutation = (apply || rollback) && !dryRun;
+if (executeMutation && !expectedHash) {
   throw new Error(
-    'Apply and rollback require a reviewed dry-run report SHA-256 (--expected-report-sha256=<hash>)',
+    rollback
+      ? 'Rollback execution requires a reviewed rollback dry-run report SHA-256. Run with --rollback --dry-run first, then pass --rollback --expected-report-sha256=<hash>.'
+      : 'Apply execution requires a reviewed dry-run report SHA-256. Run without --apply (or with --dry-run) first, then pass --apply --expected-report-sha256=<hash>.',
   );
 }
 if (!process.env.MONGODB_URI) {
@@ -70,7 +74,7 @@ try {
   const plan = await inspect(db);
   process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
 
-  if (apply || rollback) {
+  if (executeMutation) {
     if (!plan.clean || expectedHash !== plan.reportSha256) {
       throw new Error(
         'Migration refused: report is not clean or SHA-256 hash differs',
