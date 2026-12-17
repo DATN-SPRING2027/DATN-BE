@@ -875,4 +875,43 @@ describe('HttpAiEngineClient', () => {
       response: { code: 'AI_ENGINE_REQUEST_ABORTED' },
     });
   });
+
+  it('S04: preserves upstream 503 as 503 AI_ENGINE_UNAVAILABLE on POST /api/v1/search while keeping 502 as AI_ENGINE_UPSTREAM_ERROR', async () => {
+    const client = makeClient();
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: 'embedding queue busy' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await expect(
+      client.request({
+        path: '/api/v1/search',
+        method: 'POST',
+        headers: { Authorization: 'Bearer user.jwt.token' },
+        body: { query: 'rate limit', answer_mode: 'none' },
+      }),
+    ).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'AI_ENGINE_UNAVAILABLE' },
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: 'bad gateway' }), {
+        status: 502,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await expect(
+      client.request({
+        path: '/api/v1/search',
+        method: 'POST',
+        headers: { Authorization: 'Bearer user.jwt.token' },
+        body: { query: 'rate limit', answer_mode: 'none' },
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      response: { code: 'AI_ENGINE_UPSTREAM_ERROR' },
+    });
+  });
 });

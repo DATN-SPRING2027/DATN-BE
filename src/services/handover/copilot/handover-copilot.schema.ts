@@ -213,6 +213,19 @@ export function createHandoverCopilotPlanSchema(): Schema {
       partialFilterExpression: { idempotencyKey: { $type: 'string' } },
     },
   );
+  schema.index(
+    {
+      organizationId: 1,
+      projectId: 1,
+      handoverId: 1,
+      schemaVersion: 1,
+    },
+    {
+      name: 'copilot_plan_single_active_idx',
+      unique: true,
+      partialFilterExpression: { status: 'ACTIVE' },
+    },
+  );
 
   return schema;
 }

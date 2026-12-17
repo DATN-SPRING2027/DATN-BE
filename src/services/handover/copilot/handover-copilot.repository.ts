@@ -236,43 +236,146 @@ export class HandoverCopilotRepository {
       .exec();
   }
 
+  private isTransientTransactionError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const candidate = err as {
+      code?: number;
+      errorLabels?: unknown;
+      hasErrorLabel?: (label: string) => boolean;
+    };
+    if (
+      typeof candidate.hasErrorLabel === 'function' &&
+      (candidate.hasErrorLabel('TransientTransactionError') ||
+        candidate.hasErrorLabel('UnknownTransactionCommitResult'))
+    ) {
+      return true;
+    }
+    if (
+      Array.isArray(candidate.errorLabels) &&
+      (candidate.errorLabels.includes('TransientTransactionError') ||
+        candidate.errorLabels.includes('UnknownTransactionCommitResult'))
+    ) {
+      return true;
+    }
+    // 112 = WriteConflict, 251 = NoSuchTransaction
+    return candidate.code === 112 || candidate.code === 251;
+  }
+
+  private isDuplicateKeyError(err: unknown): boolean {
+    return (
+      Boolean(err) &&
+      typeof err === 'object' &&
+      (err as { code?: number }).code === 11000
+    );
+  }
+
   async createPlanAndSupersedePrior(
     doc: Omit<StoredCopilotPlanDoc, '_id' | 'createdAt' | 'updatedAt'>,
   ): Promise<StoredCopilotPlanDoc> {
-    await this.plansModel
-      .updateMany(
-        {
-          organizationId: doc.organizationId,
-          projectId: doc.projectId,
-          handoverId: doc.handoverId,
-          status: 'ACTIVE',
-          schemaVersion: 1,
-        },
-        { $set: { status: 'SUPERSEDED' } },
-      )
-      .exec();
+    const conn = this.requireConnection();
+    const maxAttempts = 16;
 
-    try {
-      const created = await this.plansModel.create({
-        _id: new Types.ObjectId(),
-        ...doc,
-      });
-      return created.toObject();
-    } catch (err: unknown) {
-      if ((err as { code?: number })?.code === 11000 && doc.idempotencyKey) {
-        const existing = await this.findPlanByIdempotencyKey({
-          organizationId: doc.organizationId.toHexString(),
-          projectId: doc.projectId.toHexString(),
-          handoverId: doc.handoverId.toHexString(),
-          generatedByUserId: doc.generatedByUserId,
-          idempotencyKey: doc.idempotencyKey,
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const session = await conn.startSession();
+      try {
+        let committedDoc: StoredCopilotPlanDoc | null = null;
+        await session.withTransaction(async () => {
+          // 1. Re-check idempotency inside the transaction BEFORE touching any
+          //    ACTIVE plan so duplicate/retried requests that both bypassed the
+          //    precheck return the winner untouched (still ACTIVE).
+          if (doc.idempotencyKey) {
+            const existing = await this.plansModel
+              .findOne({
+                organizationId: doc.organizationId,
+                projectId: doc.projectId,
+                handoverId: doc.handoverId,
+                generatedByUserId: doc.generatedByUserId.toLowerCase(),
+                idempotencyKey: doc.idempotencyKey,
+                schemaVersion: 1,
+              })
+              .session(session)
+              .lean<StoredCopilotPlanDoc>()
+              .exec();
+            if (existing) {
+              committedDoc = existing;
+              return;
+            }
+          }
+
+          // 2. Atomically supersede prior ACTIVE plan(s) and insert the new
+          //    plan in the same transaction. Any insert error aborts updateMany
+          //    so prior ACTIVE plan is never dropped.
+          await this.plansModel
+            .updateMany(
+              {
+                organizationId: doc.organizationId,
+                projectId: doc.projectId,
+                handoverId: doc.handoverId,
+                status: 'ACTIVE',
+                schemaVersion: 1,
+              },
+              { $set: { status: 'SUPERSEDED' } },
+              { session },
+            )
+            .exec();
+
+          const [created] = await this.plansModel.create(
+            [
+              {
+                _id: new Types.ObjectId(),
+                ...doc,
+              },
+            ],
+            { session },
+          );
+          committedDoc = created.toObject();
         });
-        if (existing) {
-          return existing;
+        if (committedDoc) {
+          return committedDoc;
         }
+        throw new Error('Handover copilot plan transaction produced no result');
+      } catch (err: unknown) {
+        if (this.isDuplicateKeyError(err)) {
+          // Transaction aborted cleanly (prior ACTIVE plan untouched). Check
+          // idempotency winner first; if none, the duplicate key came from a
+          // concurrent writer winning copilot_plan_single_active_idx -> retry.
+          if (doc.idempotencyKey) {
+            const existing = await this.findPlanByIdempotencyKey({
+              organizationId: doc.organizationId.toHexString(),
+              projectId: doc.projectId.toHexString(),
+              handoverId: doc.handoverId.toHexString(),
+              generatedByUserId: doc.generatedByUserId,
+              idempotencyKey: doc.idempotencyKey,
+            });
+            if (existing) {
+              return existing;
+            }
+          }
+          if (attempt < maxAttempts) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, 5 + Math.floor(Math.random() * 25)),
+            );
+            continue;
+          }
+        }
+        if (this.isTransientTransactionError(err) && attempt < maxAttempts) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, 5 + Math.floor(Math.random() * 25)),
+          );
+          continue;
+        }
+        throw err;
+      } finally {
+        await session.endSession();
       }
-      throw err;
     }
+
+    throw new ConflictException({
+      code: 'STALE_CONTEXT',
+      message:
+        'Concurrent plan generation conflict could not be resolved after retries. Refresh and try again.',
+      details: {},
+    });
   }
 
   async markPlanStale(planId: Types.ObjectId): Promise<void> {

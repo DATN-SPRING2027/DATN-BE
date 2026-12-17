@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -1084,6 +1085,18 @@ export class MongoKnowledgeGapRepository implements KnowledgeGapRepositoryPort {
       throw new NotFoundException({
         code: 'KNOWLEDGE_GAP_RECORD_NOT_FOUND',
         message: 'Knowledge gap record not found.',
+      });
+    }
+    const hasMutableUpdate =
+      input.title !== undefined ||
+      input.description !== undefined ||
+      input.status !== undefined ||
+      input.assignedToUserId !== undefined;
+    if (!hasMutableUpdate) {
+      throw new BadRequestException({
+        code: 'VALIDATION_FAILED',
+        message:
+          'At least one updatable field (title, description, status, or assignedToUserId) is required.',
       });
     }
     const db = this.db();

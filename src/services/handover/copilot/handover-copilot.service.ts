@@ -1706,21 +1706,30 @@ export class HandoverCopilotService {
       },
     );
 
-    await this.copilotRepository.appendAudit({
-      organizationId: session.aiContext.organizationId,
-      projectId: session.aiContext.projectId,
-      actorUserId: session.aiContext.principal.userId,
-      action: 'handover.copilot_plan.generated',
-      targetResource: 'handover_copilot_plan',
-      targetResourceId: createdDoc._id.toHexString(),
-      metadata: {
-        handoverId: handover.id,
-        revisionId: handover.publishedRevisionId,
-        assignmentVersion: handover.assignmentVersion,
-        stepCount: steps.length,
-        generationMode: 'DETERMINISTIC',
-      },
-    });
+    const replayedByRace = Boolean(
+      idempotencyKey &&
+      createdDoc.idempotencyKey === idempotencyKey &&
+      createdDoc.generatedAt instanceof Date &&
+      createdDoc.generatedAt.getTime() !== now.getTime(),
+    );
+
+    if (!replayedByRace) {
+      await this.copilotRepository.appendAudit({
+        organizationId: session.aiContext.organizationId,
+        projectId: session.aiContext.projectId,
+        actorUserId: session.aiContext.principal.userId,
+        action: 'handover.copilot_plan.generated',
+        targetResource: 'handover_copilot_plan',
+        targetResourceId: createdDoc._id.toHexString(),
+        metadata: {
+          handoverId: handover.id,
+          revisionId: handover.publishedRevisionId,
+          assignmentVersion: handover.assignmentVersion,
+          stepCount: steps.length,
+          generationMode: 'DETERMINISTIC',
+        },
+      });
+    }
 
     const planDto = await this.projectPlanForViewer({
       session,
@@ -1754,7 +1763,7 @@ export class HandoverCopilotService {
     });
 
     return {
-      body: { plan: planDto, replayed: false },
+      body: { plan: planDto, replayed: replayedByRace },
       etag: session.handoverEtag,
     };
   }

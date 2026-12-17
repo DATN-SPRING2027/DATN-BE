@@ -20,13 +20,14 @@ import type {
 } from './knowledge-gap-data.collector';
 
 import { KnowledgeGapExplanationService } from './knowledge-gap-explanation.service';
-import type {
-  CreateDatn413GapInput,
-  FindingUpsertBatchStats,
-  KnowledgeGapAuditInput,
-  KnowledgeGapRepositoryPort,
-  ResolveDatn413GapInput,
-  UpdateDatn413GapInput,
+import {
+  MongoKnowledgeGapRepository,
+  type CreateDatn413GapInput,
+  type FindingUpsertBatchStats,
+  type KnowledgeGapAuditInput,
+  type KnowledgeGapRepositoryPort,
+  type ResolveDatn413GapInput,
+  type UpdateDatn413GapInput,
 } from './knowledge-gap.repository';
 import type { EvaluatedGapCandidate } from './knowledge-gap.rules';
 /* eslint-disable @typescript-eslint/require-await */
@@ -1083,5 +1084,65 @@ describe('KnowledgeGapService (G09 lifecycle, security, DATN-413, LLM fallback)'
     );
     expect(disabledSnap.featureEnabled).toBe(false);
     expect(disabledSnap.findings).toHaveLength(0);
+  });
+
+  it('B03: blocks unauthorized read-only member and empty/version-only PATCH without mutating version, updatedAt, or audit', async () => {
+    const created = await service.createGapRecord(
+      HEADERS,
+      PROJ_ID,
+      {
+        title: 'Unmodified gap summary',
+        description: 'Needs documentation before successor onboarding.',
+        severity: 'MEDIUM',
+        reason: 'REQUIRED_KNOWLEDGE_MISSING',
+      },
+      'b03-create-key',
+    );
+    const recordId = created.record.id;
+    const beforeUpdatedAt = created.record.updatedAt;
+    const auditBefore = repo.audits.length;
+
+    // 1. Read-only Member (neither leader, creator, nor assignee) sending
+    //    empty or version-only PATCH must get 403 KNOWLEDGE_GAP_UPDATE_FORBIDDEN
+    //    and MUST NOT mutate version, updatedAt, or append an ALLOW audit.
+    currentContext = makeResolvedContext({
+      userId: MEMBER_ID,
+      isLeader: false,
+    });
+    await expect(
+      service.updateGapRecord(HEADERS, PROJ_ID, recordId, {
+        expectedVersion: 1,
+      }),
+    ).rejects.toThrow(ForbiddenException);
+    expect(repo.records.get(recordId)?.version).toBe(1);
+    expect(repo.records.get(recordId)?.updatedAt).toBe(beforeUpdatedAt);
+    expect(repo.audits).toHaveLength(auditBefore);
+
+    // 2. Authorized Leader sending empty/version-only PATCH must get 400
+    //    VALIDATION_FAILED and preserve version, updatedAt, and audit log.
+    currentContext = makeResolvedContext({
+      userId: LEADER_ID,
+      isLeader: true,
+    });
+    await expect(
+      service.updateGapRecord(HEADERS, PROJ_ID, recordId, {
+        expectedVersion: 1,
+      }),
+    ).rejects.toThrow(BadRequestException);
+    expect(repo.records.get(recordId)?.version).toBe(1);
+    expect(repo.records.get(recordId)?.updatedAt).toBe(beforeUpdatedAt);
+    expect(repo.audits).toHaveLength(auditBefore);
+
+    // 3. Direct repository defense-in-depth guard also rejects no-op PATCH
+    //    without incrementing version or touching updatedAt.
+    const repoGuard = new MongoKnowledgeGapRepository(undefined, undefined);
+    await expect(
+      repoGuard.updateGapRecord({
+        organizationId: ORG_ID,
+        projectId: PROJ_ID,
+        recordId,
+        expectedVersion: 1,
+      }),
+    ).rejects.toThrow(BadRequestException);
   });
 });

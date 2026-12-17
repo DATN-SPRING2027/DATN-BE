@@ -1201,6 +1201,17 @@ export class KnowledgeGapService {
     const isAssignee = existing.assignedToUserId === actorId;
     const isLeader = context.principal.isLeader;
 
+    // B03: Enforce actor-level update authorization BEFORE field checks so an
+    // unauthorized read-only member can never mutate version/updatedAt or emit
+    // an ALLOW audit via an empty or version-only PATCH payload.
+    if (!isLeader && !isCreator && !isAssignee) {
+      throw new ForbiddenException({
+        code: 'KNOWLEDGE_GAP_UPDATE_FORBIDDEN',
+        message:
+          'Only the Project Team Leader, gap creator, or assigned member can update this Knowledge Gap record.',
+      });
+    }
+
     let nextTitle: string | undefined;
     let nextDescription: string | undefined;
     let nextStatus: 'OPEN' | 'IN_PROGRESS' | undefined;
@@ -1288,6 +1299,19 @@ export class KnowledgeGapService {
           message: 'assignedToUserId must be a valid user id string or null.',
         });
       }
+    }
+
+    if (
+      nextTitle === undefined &&
+      nextDescription === undefined &&
+      nextStatus === undefined &&
+      nextAssignee === undefined
+    ) {
+      throw new BadRequestException({
+        code: 'VALIDATION_FAILED',
+        message:
+          'At least one updatable field (title, description, status, or assignedToUserId) is required.',
+      });
     }
 
     const updated = await this.repository.updateGapRecord({

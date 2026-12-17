@@ -546,7 +546,8 @@ export class HttpAiEngineClient implements AiEngineClient {
     if (
       status === 503 &&
       (PROJECT_MIND_MAP_PATTERN.test(routePathname) ||
-        routePathname === DM_ASSISTANT_ANSWER_PATH)
+        routePathname === DM_ASSISTANT_ANSWER_PATH ||
+        routePathname === '/api/v1/search')
     ) {
       throw new ServiceUnavailableException({
         code: 'AI_ENGINE_UNAVAILABLE',

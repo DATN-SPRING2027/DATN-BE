@@ -105,7 +105,7 @@ export interface ProjectAccessRepository {
     actorId: string,
     projectId: string,
     membershipId: string,
-  ): Promise<{ userId?: string } | void>;
+  ): Promise<{ userId?: string; alreadyInactive?: boolean } | void>;
   assignLeader(
     organizationId: string,
     actorId: string,
