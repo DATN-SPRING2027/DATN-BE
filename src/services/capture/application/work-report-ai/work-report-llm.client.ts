@@ -124,7 +124,8 @@ export class WorkReportLlmClient {
       user: `work-report-${purpose}-${randomUUID()}`.slice(0, 96),
     });
 
-    const maxAttempts = 2;
+    // Wave 4 cost & reliability policy (SHARED_AI_CONTRACT_V1 §7): single LLM call per user action, no BE-side paid retries.
+    const maxAttempts = 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const response = await this.fetcher(cfg.endpoint, {

@@ -262,13 +262,62 @@ export class GatewayHandoverController {
     return this.forward(request, response);
   }
 
+  @Get('projects/:projectId/handovers/:handoverId/copilot')
+  getHandoverCopilotWorkspace(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/handovers/:handoverId/copilot/plans')
+  generateHandoverCopilotPlan(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post(
+    'projects/:projectId/handovers/:handoverId/copilot/plans/:planId/review',
+  )
+  reviewHandoverCopilotPlan(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Put(
+    'projects/:projectId/handovers/:handoverId/copilot/plans/:planId/reading-progress',
+  )
+  updateHandoverCopilotReadingProgress(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/handovers/:handoverId/copilot/clarifications')
+  submitHandoverCopilotClarification(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/handovers/:handoverId/copilot/ask')
+  askHandoverCopilot(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
   private async forward(request: Request, response: Response): Promise<void> {
     response.setHeader('cache-control', 'no-store');
     const baseUrl = this.config.getOrThrow<string>('HANDOVER_SERVICE_URL');
     const targetUrl = buildSafeInternalProxyUrl(request.originalUrl, baseUrl);
     const headers = collectForwardedRequestHeaders(request, requestHeaders);
     const isLlmAssisted =
-      /\/(?:generations|questions|source-proposals|auto-bundle)(?:\?|$)|\/jobs\/[^/]+\/retry(?:\?|$)/.test(
+      /\/(?:generations|questions|source-proposals|auto-bundle|copilot\/(?:plans|ask))(?:\?|$)|\/jobs\/[^/]+\/retry(?:\?|$)/.test(
         request.originalUrl,
       );
     const backendTimeoutMs =

@@ -98,6 +98,84 @@ describe('GatewayHandoverController forwarding', () => {
     expect(responseState.status).toHaveBeenCalledWith(201);
   });
 
+  it('forwards Handover Copilot routes with idempotency/etag headers and uses LLM timeout for plans and ask', async () => {
+    const controller = new GatewayHandoverController(config as never);
+    const timeoutSpy = jest.spyOn(AbortSignal, 'timeout');
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new globalThis.Response(JSON.stringify({ enabled: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new globalThis.Response(JSON.stringify({ planId: 'plan-1' }), {
+          status: 201,
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-replayed': 'false',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new globalThis.Response(JSON.stringify({ answer: 'grounded' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+    const res1 = createResponse();
+    await controller.getHandoverCopilotWorkspace(
+      {
+        method: 'GET',
+        originalUrl:
+          '/api/v1/handover/projects/111111111111111111111111/handovers/222222222222222222222222/copilot',
+        headers: { authorization: 'Bearer successor-jwt' },
+      } as unknown as Request,
+      res1.response,
+    );
+    const res2 = createResponse();
+    await controller.generateHandoverCopilotPlan(
+      {
+        method: 'POST',
+        originalUrl:
+          '/api/v1/handover/projects/111111111111111111111111/handovers/222222222222222222222222/copilot/plans',
+        headers: {
+          authorization: 'Bearer successor-jwt',
+          'idempotency-key': 'idem-plan-1',
+        },
+        body: { includeG06Enrichment: false },
+      } as unknown as Request,
+      res2.response,
+    );
+    const res3 = createResponse();
+    await controller.askHandoverCopilot(
+      {
+        method: 'POST',
+        originalUrl:
+          '/api/v1/handover/projects/111111111111111111111111/handovers/222222222222222222222222/copilot/ask',
+        headers: { authorization: 'Bearer successor-jwt' },
+        body: { question: 'Where to start?' },
+      } as unknown as Request,
+      res3.response,
+    );
+
+    expect(
+      fetchMock.mock.calls.map(([u]) =>
+        u instanceof URL ? u.toString() : typeof u === 'string' ? u : u.url,
+      ),
+    ).toEqual([
+      'http://127.0.0.1:3106/internal/handover/projects/111111111111111111111111/handovers/222222222222222222222222/copilot',
+      'http://127.0.0.1:3106/internal/handover/projects/111111111111111111111111/handovers/222222222222222222222222/copilot/plans',
+      'http://127.0.0.1:3106/internal/handover/projects/111111111111111111111111/handovers/222222222222222222222222/copilot/ask',
+    ]);
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toMatchObject({
+      'idempotency-key': 'idem-plan-1',
+    });
+    expect(timeoutSpy.mock.calls).toEqual([[5000], [105000], [105000]]);
+  });
+
   it('maps upstream TimeoutError to 504 and network errors to 503', async () => {
     const controller = new GatewayHandoverController(config as never);
     const responseState = createResponse();

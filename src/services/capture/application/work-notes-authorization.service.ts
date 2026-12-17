@@ -75,6 +75,7 @@ export class WorkNotesAuthorizationService {
   >();
   private resolvedIamActorContext?: IamActorContextService | null;
   private resolvedTaskWorkspaceRepo?: TaskWorkspaceRepository | null;
+  private iamRoutePrefix: '/api/v1/' | '/internal/' | null = null;
 
   constructor(
     private readonly config: ConfigService,
@@ -284,6 +285,7 @@ export class WorkNotesAuthorizationService {
         ? project.createdAt
         : undefined
       : await this.resolveActiveMemberJoinedAt(
+          organizationId.toLowerCase(),
           normalizedProjectId,
           userId.toLowerCase(),
           headers,
@@ -918,10 +920,56 @@ export class WorkNotesAuthorizationService {
   }
 
   private async resolveActiveMemberJoinedAt(
+    normalizedOrganizationId: string,
     projectId: string,
     normalizedUserId: string,
     headers: CaptureRequestHeaders,
   ): Promise<string> {
+    // Standalone Capture microservice (gw-capture) imports IamInfrastructureModule
+    // and therefore has direct read access to continuum_iam. Regular project
+    // MEMBER accounts lack `project.members.list` (403 on /iam/projects/:id/memberships),
+    // so check their own ACTIVE project_memberships row directly when iamConnection is present.
+    const iamDb = this.iamConnection?.db;
+    if (
+      iamDb &&
+      validId(normalizedOrganizationId) &&
+      validId(projectId) &&
+      validId(normalizedUserId)
+    ) {
+      const membership = await iamDb.collection('project_memberships').findOne(
+        {
+          organizationId: new Types.ObjectId(normalizedOrganizationId),
+          projectId: new Types.ObjectId(projectId),
+          userId: new Types.ObjectId(normalizedUserId),
+          status: 'ACTIVE',
+        },
+        { projection: { joinedAt: 1, reactivatedAt: 1 } },
+      );
+      if (!membership) {
+        throw this.projectNotFound();
+      }
+      const joinedIso =
+        membership.joinedAt instanceof Date
+          ? membership.joinedAt.toISOString()
+          : typeof membership.joinedAt === 'string'
+            ? membership.joinedAt
+            : undefined;
+      const reactivatedIso =
+        membership.reactivatedAt instanceof Date
+          ? membership.reactivatedAt.toISOString()
+          : typeof membership.reactivatedAt === 'string'
+            ? membership.reactivatedAt
+            : undefined;
+      const effectiveJoinedAt = resolveEffectiveJoinedAt({
+        joinedAt: joinedIso,
+        reactivatedAt: reactivatedIso,
+      });
+      if (!effectiveJoinedAt) {
+        throw this.membersUnavailable();
+      }
+      return effectiveJoinedAt;
+    }
+
     let page = 1;
     let totalPages = 1;
     do {
@@ -982,9 +1030,16 @@ export class WorkNotesAuthorizationService {
     }
     if (incoming.requestId) headers.set('x-request-id', incoming.requestId);
 
+    const isIamApiV1Path =
+      options.service !== 'task' && path.startsWith('/api/v1/');
+    const primaryPath =
+      isIamApiV1Path && this.iamRoutePrefix === '/internal/'
+        ? path.replace(/^\/api\/v1\//, '/internal/')
+        : path;
+
     let response: Response;
     try {
-      response = await fetch(new URL(path, baseUrl), {
+      response = await fetch(new URL(primaryPath, baseUrl), {
         method: 'GET',
         headers,
         cache: 'no-store',
@@ -993,6 +1048,25 @@ export class WorkNotesAuthorizationService {
           this.config.get<number>('BACKEND_TIMEOUT_MS') ?? 10_000,
         ),
       });
+      if (isIamApiV1Path) {
+        if (response.status === 404 && this.iamRoutePrefix === null) {
+          const fallbackPath = path.replace(/^\/api\/v1\//, '/internal/');
+          response = await fetch(new URL(fallbackPath, baseUrl), {
+            method: 'GET',
+            headers,
+            cache: 'no-store',
+            redirect: 'error',
+            signal: AbortSignal.timeout(
+              this.config.get<number>('BACKEND_TIMEOUT_MS') ?? 10_000,
+            ),
+          });
+          if (response.status !== 404) {
+            this.iamRoutePrefix = '/internal/';
+          }
+        } else if (response.status !== 404 && this.iamRoutePrefix === null) {
+          this.iamRoutePrefix = '/api/v1/';
+        }
+      }
     } catch {
       throw new ServiceUnavailableException({
         code: 'IDENTITY_SERVICE_UNAVAILABLE',

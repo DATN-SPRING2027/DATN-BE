@@ -6,6 +6,7 @@ import {
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import type { AuthenticatedIdentity } from '../authentication/authentication.application.service';
 import { NotificationService } from '../../../notification/notification.service';
 import {
@@ -53,6 +54,8 @@ export class OrganizationMembershipCommandService {
     private readonly invitationReadiness: OrganizationInvitationReadiness,
     @Optional()
     private readonly notificationService?: NotificationService,
+    @Optional()
+    private readonly principalRevocation?: PrincipalRevocationService,
   ) {}
 
   async getOverview(
@@ -235,9 +238,20 @@ export class OrganizationMembershipCommandService {
       ...(correlationId ? { correlationId } : {}),
     });
 
+    const bodyMembership =
+      'membership' in result.body ? result.body.membership : undefined;
+    if (
+      (normalized.command === 'REMOVE' || normalized.command === 'SUSPEND') &&
+      bodyMembership?.userId &&
+      this.principalRevocation
+    ) {
+      await this.principalRevocation.bumpOrgUser(
+        organizationId,
+        bodyMembership.userId,
+      );
+    }
+
     if (!result.replayed && this.notificationService) {
-      const bodyMembership =
-        'membership' in result.body ? result.body.membership : undefined;
       if (
         (normalized.command === 'INVITE' || normalized.command === 'RESEND') &&
         result.body.invitation?.id

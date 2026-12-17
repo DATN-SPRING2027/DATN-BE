@@ -23,6 +23,7 @@ const requestHeaders = [
   'authorization',
   'content-type',
   'cookie',
+  'idempotency-key',
   'sec-fetch-site',
   'x-csrf-token',
   'x-expected-organization-id',
@@ -53,6 +54,152 @@ export class GatewayAiController {
 
   @Get('ai-chat/token-usage')
   getTokenUsage(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Get('ai-chat/projects/:projectId/ai-features')
+  getProjectAiFeatures(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Post('ai-chat/projects/:projectId/knowledge-search')
+  searchProjectKnowledge(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response, { llmTimeout: true });
+  }
+
+  @Post('ai-chat/projects/:projectId/knowledge-search/resolve-source')
+  resolveProjectKnowledgeSearchSource(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Get('ai-chat/projects/:projectId/tasks/:taskId/assistant/context')
+  getTaskAssistantContext(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Post('ai-chat/projects/:projectId/tasks/:taskId/assistant')
+  askTaskAssistant(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response, { llmTimeout: true });
+  }
+
+  @Post('capture/projects/:projectId/assistant/work-notes/propose')
+  proposeWorkNoteAssistant(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response, { llmTimeout: true });
+  }
+
+  @Post(
+    'capture/projects/:projectId/assistant/work-notes/proposals/:proposalId/apply',
+  )
+  applyWorkNoteAssistantProposal(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post(
+    'capture/projects/:projectId/assistant/work-notes/proposals/:proposalId/discard',
+  )
+  discardWorkNoteAssistantProposal(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('capture/projects/:projectId/assistant/work-reports/:reportId/propose')
+  proposeWorkReportAssistant(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response, { llmTimeout: true });
+  }
+
+  @Post(
+    'capture/projects/:projectId/assistant/work-reports/:reportId/proposals/:proposalId/apply',
+  )
+  applyWorkReportAssistantProposal(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post(
+    'capture/projects/:projectId/assistant/work-reports/:reportId/proposals/:proposalId/discard',
+  )
+  discardWorkReportAssistantProposal(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Get('projects/:projectId/knowledge-gaps/findings')
+  listKnowledgeGapFindings(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/knowledge-gaps/detect')
+  runKnowledgeGapDetection(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response, { llmTimeout: true });
+  }
+
+  @Get('projects/:projectId/knowledge-gaps/findings/:findingId')
+  getKnowledgeGapFindingDetail(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/knowledge-gaps/findings/:findingId/recheck')
+  recheckKnowledgeGapFinding(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/knowledge-gaps/findings/:findingId/explain')
+  explainKnowledgeGapFinding(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response, { llmTimeout: true });
+  }
+
+  @Post('projects/:projectId/knowledge-gaps/findings/:findingId/remediate')
+  remediateKnowledgeGapFinding(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
+    return this.forward(request, response);
+  }
+
+  @Get('projects/:projectId/knowledge-gaps/records')
+  listKnowledgeGapRecords(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/knowledge-gaps/records')
+  createKnowledgeGapRecord(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Patch('projects/:projectId/knowledge-gaps/records/:recordId')
+  updateKnowledgeGapRecord(@Req() request: Request, @Res() response: Response) {
+    return this.forward(request, response);
+  }
+
+  @Post('projects/:projectId/knowledge-gaps/records/:recordId/resolve')
+  resolveKnowledgeGapRecord(
+    @Req() request: Request,
+    @Res() response: Response,
+  ) {
     return this.forward(request, response);
   }
 

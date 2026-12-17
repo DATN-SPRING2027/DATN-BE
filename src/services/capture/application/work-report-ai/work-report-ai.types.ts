@@ -40,18 +40,50 @@ export interface WorkReportTaskEvidenceStatus {
   retryable?: boolean;
 }
 
+export interface WorkReportPreviousReportItem {
+  reportId: string;
+  periodStart: string;
+  periodEnd: string;
+  status: string;
+  title: string;
+  excerpt: string;
+}
+
+export interface WorkReportVerifiedKnowledgeItem {
+  code: string;
+  sagDocumentId: string;
+  documentVersionId: string;
+  versionNo: number | null;
+  sourceType: 'PROJECT_DOCUMENT' | 'WORK_REPORT' | 'SAG_DOCUMENT';
+  title: string;
+  heading: string | null;
+  sectionPath: string | null;
+  snippet: string;
+}
+
 export interface WorkReportCollectedEvidence {
   taskSnapshot: WorkReportTaskEvidenceSnapshot;
   taskNotes: WorkReportNoteEvidenceItem[];
   taskEvidenceStatus?: WorkReportTaskEvidenceStatus;
+  previousReports?: WorkReportPreviousReportItem[];
+  verifiedKnowledge?: WorkReportVerifiedKnowledgeItem[];
 }
+
+export type WorkReportCitationProvenance =
+  | 'OPERATIONAL_FACT'
+  | 'USER_PROVIDED'
+  | 'VERIFIED_KNOWLEDGE'
+  | 'UNREVIEWED_CONTENT';
 
 export interface WorkReportDraftCitation {
   code: string;
-  kind: 'TASK' | 'NOTE';
+  kind: 'TASK' | 'NOTE' | 'KNOWLEDGE';
   refId: string;
   label: string;
   status?: string;
+  provenance?: WorkReportCitationProvenance;
+  documentVersionId?: string | null;
+  versionNo?: number | null;
 }
 
 export interface WorkReportEvidenceSummary {
@@ -60,10 +92,46 @@ export interface WorkReportEvidenceSummary {
   tasksInProgressCount: number;
   tasksBlockedCount: number;
   tasksOverdueCount: number;
+  tasksPlannedCount?: number;
+  tasksUnrecordedAssignedCount?: number;
   eventsCount: number;
   worklogsCount: number;
   totalLoggedMinutes: number;
   taskNotesCount: number;
+  verifiedKnowledgeCount?: number;
+  previousReportsCount?: number;
+}
+
+export interface WorkReportStructuredSectionItem {
+  text: string;
+  provenance: WorkReportCitationProvenance;
+  citationCode?: string;
+  refId?: string;
+  documentVersionId?: string | null;
+}
+
+export interface WorkReportStructuredSection {
+  sectionId:
+    | 'completed'
+    | 'in_progress'
+    | 'planned'
+    | 'blocked'
+    | 'unknown'
+    | 'referenced_notes'
+    | 'verified_references';
+  category:
+    | 'COMPLETED'
+    | 'IN_PROGRESS'
+    | 'PLANNED'
+    | 'BLOCKED'
+    | 'UNKNOWN'
+    | 'USER_NOTES'
+    | 'VERIFIED_KNOWLEDGE';
+  heading: string;
+  content: string;
+  provenance: WorkReportCitationProvenance;
+  hasEvidence: boolean;
+  items: WorkReportStructuredSectionItem[];
 }
 
 export interface WorkReportAutoDraftResult {
@@ -75,6 +143,9 @@ export interface WorkReportAutoDraftResult {
   contentMarkdown: string;
   citations: WorkReportDraftCitation[];
   evidenceSummary: WorkReportEvidenceSummary;
+  sections?: WorkReportStructuredSection[];
+  insufficientActivity?: boolean;
+  periodBoundaryMode?: 'HALF_OPEN_START_INCLUSIVE_END_EXCLUSIVE';
   mode: WorkReportAiMode;
   language: WorkReportAiLanguage;
   generatedAt: string;

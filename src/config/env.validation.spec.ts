@@ -41,6 +41,32 @@ describe('validateEnvironment', () => {
     expect(() => validateEnvironment(environment)).toThrow(field);
   });
 
+  const wave4AiFeatureFlags = [
+    'AI_KNOWLEDGE_SEARCH_ENABLED',
+    'AI_TASK_ASSISTANT_ENABLED',
+    'AI_KNOWLEDGE_GAP_ENABLED',
+    'AI_KNOWLEDGE_GAP_EXPLANATION_ENABLED',
+    'AI_WORK_NOTE_ASSISTANT_ENABLED',
+    'AI_WORK_REPORT_ASSISTANT_ENABLED',
+    'AI_HANDOVER_COPILOT_ENABLED',
+  ] as const;
+
+  it('keeps every Wave 4 AI feature flag disabled by default', () => {
+    const parsed = validateEnvironment({ NODE_ENV: 'production' });
+    for (const flag of wave4AiFeatureFlags) {
+      expect(parsed[flag]).toBe(false);
+    }
+  });
+
+  it.each(wave4AiFeatureFlags)(
+    'parses %s as a strict boolean toggle',
+    (flag) => {
+      expect(validateEnvironment({ [flag]: 'true' })[flag]).toBe(true);
+      expect(validateEnvironment({ [flag]: 'false' })[flag]).toBe(false);
+      expect(() => validateEnvironment({ [flag]: 'sometimes' })).toThrow(flag);
+    },
+  );
+
   it('keeps Swagger disabled when the toggle is omitted', () => {
     expect(
       validateEnvironment({

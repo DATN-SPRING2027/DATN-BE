@@ -763,12 +763,6 @@ integration('MongoProjectAccessRepository mutations and audit', () => {
           String(memberRecord._id),
         ),
       ).rejects.toMatchObject({ status: 404 });
-      await repository.removeMember(
-        organization,
-        firstLeader,
-        project,
-        String(memberRecord._id),
-      );
       await expect(
         repository.removeMember(
           organization,
@@ -776,7 +770,32 @@ integration('MongoProjectAccessRepository mutations and audit', () => {
           project,
           String(memberRecord._id),
         ),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({
+        userId: String(memberRecord.userId),
+        alreadyInactive: false,
+      });
+      await expect(
+        repository.removeMember(
+          organization,
+          firstLeader,
+          project,
+          String(memberRecord._id),
+        ),
+      ).resolves.toEqual({
+        userId: String(memberRecord.userId),
+        alreadyInactive: true,
+      });
+      expect(
+        await db.collection('project_memberships').findOne({
+          _id: memberRecord._id,
+          status: 'INACTIVE',
+        }),
+      ).not.toBeNull();
+      expect(
+        await auditDb
+          .collection('audit_logs_iam')
+          .countDocuments({ action: 'PROJECT_MEMBER_REMOVED' }),
+      ).toBe(1);
 
       const replacementMembership = await db
         .collection('project_memberships')

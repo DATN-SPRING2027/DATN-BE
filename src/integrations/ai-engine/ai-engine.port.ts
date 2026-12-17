@@ -7,6 +7,7 @@ export type AiEngineRequest = Readonly<{
   method: AiEngineHttpMethod;
   headers: Readonly<Record<string, string>>;
   body?: unknown;
+  signal?: AbortSignal;
 }>;
 
 export type AiEngineResponse<TResponse> = Readonly<{

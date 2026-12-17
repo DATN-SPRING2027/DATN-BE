@@ -203,4 +203,50 @@ describe('ProjectAccessService', () => {
     );
     expect(result.userId).toBe('user-2');
   });
+
+  it('B05: bumps principal revocation on initial removeMember and safely re-emits on idempotent INACTIVE retry after transient Redis failure', async () => {
+    const removeMember = jest
+      .fn()
+      .mockResolvedValueOnce({ userId: 'user-9', alreadyInactive: false })
+      .mockResolvedValueOnce({ userId: 'user-9', alreadyInactive: true });
+    const bumpProjectUser = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('REDIS_TRANSIENT_FAILURE'))
+      .mockResolvedValueOnce(2);
+    const notifyProjectMemberRemoved = jest.fn().mockResolvedValue(undefined);
+    const repository: ProjectAccessRepository = {
+      changeVisibility: jest.fn(),
+      updateSettings: jest.fn(),
+      deleteProject: jest.fn(),
+      listLeaders: jest.fn(),
+      listLeaderCandidates: jest.fn(),
+      listMembers: jest.fn(),
+      listMemberCandidates: jest.fn(),
+      addMember: jest.fn(),
+      removeMember,
+      assignLeader: jest.fn(),
+      changeLeader: jest.fn(),
+      revokeLeader: jest.fn(),
+    };
+    const svc = new ProjectAccessService(
+      repository,
+      { notifyProjectMemberRemoved } as never,
+      { bumpProjectUser } as never,
+    );
+
+    // Attempt 1: MongoDB commits INACTIVE, Redis bump fails transiently
+    await expect(svc.removeMember(actor, projectId, 'mem-9')).rejects.toThrow(
+      'REDIS_TRANSIENT_FAILURE',
+    );
+    expect(bumpProjectUser).toHaveBeenCalledTimes(1);
+    expect(bumpProjectUser).toHaveBeenLastCalledWith(projectId, 'user-9');
+
+    // Attempt 2: Idempotent retry on INACTIVE membership still re-emits TB4 revocation
+    await expect(
+      svc.removeMember(actor, projectId, 'mem-9'),
+    ).resolves.toBeUndefined();
+    expect(bumpProjectUser).toHaveBeenCalledTimes(2);
+    expect(bumpProjectUser).toHaveBeenLastCalledWith(projectId, 'user-9');
+    expect(notifyProjectMemberRemoved).toHaveBeenCalledTimes(1);
+  });
 });

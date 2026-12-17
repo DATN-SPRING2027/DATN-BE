@@ -6,6 +6,7 @@ import type {
 import type { AuthSecurityStore } from './auth-security.store';
 import type { PasswordCredentialService } from '../credentials/password-credential.service';
 import type { PasswordResetOutboxStore } from './password-reset.store';
+import type { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import {
   PasswordResetInvalidTokenError,
   PasswordResetPasswordPolicyError,
@@ -348,5 +349,64 @@ describe('PasswordResetService', () => {
         sourceIp: '203.0.113.8',
       }),
     ).rejects.toBeInstanceOf(PasswordResetInvalidTokenError);
+  });
+
+  describe('SAG principal revocation (TB4 / V-TB4-01)', () => {
+    let principalRevocation: jest.Mocked<
+      Pick<PrincipalRevocationService, 'bumpUser'>
+    >;
+    let serviceWithRevocation: PasswordResetService;
+
+    beforeEach(() => {
+      principalRevocation = {
+        bumpUser: jest.fn().mockResolvedValue(1),
+      };
+      serviceWithRevocation = new PasswordResetService(
+        repository as unknown as AuthenticationRepositoryPort,
+        security as unknown as AuthSecurityStore,
+        outbox,
+        credentials as unknown as PasswordCredentialService,
+        { get: jest.fn().mockReturnValue('https://app.example.test') } as never,
+        principalRevocation as unknown as PrincipalRevocationService,
+      );
+    });
+
+    it('bumps the shared SAG principal revocation epoch after a committed password reset', async () => {
+      await expect(
+        serviceWithRevocation.completeReset({
+          token: 'a'.repeat(43),
+          password: 'A-long-password-123',
+          sourceIp: '203.0.113.8',
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(principalRevocation.bumpUser).toHaveBeenCalledTimes(1);
+      expect(principalRevocation.bumpUser).toHaveBeenCalledWith(USER_ID);
+      expect(
+        principalRevocation.bumpUser.mock.invocationCallOrder[0],
+      ).toBeGreaterThan(repository.resetPassword.mock.invocationCallOrder[0]);
+    });
+
+    it('does not bump the shared SAG principal epoch when the account is inactive or commit fails', async () => {
+      repository.resetPassword.mockResolvedValueOnce(false);
+      await expect(
+        serviceWithRevocation.completeReset({
+          token: 'c'.repeat(43),
+          password: 'A-long-password-123',
+          sourceIp: '203.0.113.8',
+        }),
+      ).rejects.toBeInstanceOf(PasswordResetInvalidTokenError);
+      expect(principalRevocation.bumpUser).not.toHaveBeenCalled();
+
+      repository.resetPassword.mockRejectedValueOnce(new Error('db failure'));
+      await expect(
+        serviceWithRevocation.completeReset({
+          token: 'e'.repeat(43),
+          password: 'A-long-password-123',
+          sourceIp: '203.0.113.8',
+        }),
+      ).rejects.toThrow('db failure');
+      expect(principalRevocation.bumpUser).not.toHaveBeenCalled();
+    });
   });
 });

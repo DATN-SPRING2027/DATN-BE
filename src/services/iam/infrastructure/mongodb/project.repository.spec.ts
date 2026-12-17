@@ -666,8 +666,15 @@ describe('MongoProjectRepository creation', () => {
   it('assigns TEAM_LEADER to leaderUserIds and fails closed when MEMBER role is missing for regular members', async () => {
     const memberHex = 'ffffffffffffffffffffffff';
     const leaderHex = '111111111111111111111111';
-    const { repository, roles, memberships, assignments, connection } =
-      fixture();
+    const {
+      repository,
+      roles,
+      memberships,
+      projectMemberships,
+      assignments,
+      session,
+      connection,
+    } = fixture();
     (memberships as unknown as { find: jest.Mock }).find = jest
       .fn()
       .mockReturnValue(
@@ -741,6 +748,19 @@ describe('MongoProjectRepository creation', () => {
       memberUserIds: [memberHex],
       leaderUserIds: [leaderHex],
     });
+    expect(projectMemberships.create).toHaveBeenLastCalledWith(
+      [
+        expect.objectContaining({
+          userId: new Types.ObjectId(memberHex),
+          status: 'ACTIVE',
+        }),
+        expect.objectContaining({
+          userId: new Types.ObjectId(leaderHex),
+          status: 'ACTIVE',
+        }),
+      ],
+      expect.objectContaining({ session, ordered: true }),
+    );
     expect(assignments.create).toHaveBeenLastCalledWith(
       [
         expect.objectContaining({
@@ -754,7 +774,7 @@ describe('MongoProjectRepository creation', () => {
           roleCode: 'TEAM_LEADER',
         }),
       ],
-      expect.any(Object),
+      expect.objectContaining({ session, ordered: true }),
     );
   });
 

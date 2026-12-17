@@ -14,6 +14,7 @@ import type {
   WorkReportCollectedEvidence,
   WorkReportEvidenceSummary,
   WorkReportNoteEvidenceItem,
+  WorkReportPreviousReportItem,
   WorkReportTaskEvidenceStatus,
 } from './work-report-ai.types';
 
@@ -34,56 +35,140 @@ function trimExcerpt(raw: unknown): string {
     : cleaned;
 }
 
+/**
+ * Checks whether an ISO timestamp or Date falls strictly within the half-open
+ * reporting window `[periodStart, periodEnd)` (start inclusive, end exclusive).
+ */
+export function isWithinHalfOpenPeriod(
+  timestamp: string | Date | null | undefined,
+  periodStart: Date,
+  periodEnd: Date,
+): boolean {
+  if (!timestamp) return false;
+  const ms =
+    timestamp instanceof Date ? timestamp.getTime() : Date.parse(timestamp);
+  if (!Number.isFinite(ms)) return false;
+  return ms >= periodStart.getTime() && ms < periodEnd.getTime();
+}
+
 export function summarizeEvidence(
   evidence: WorkReportCollectedEvidence,
   authorUserId?: string | null,
 ): WorkReportEvidenceSummary {
   const normalizedAuthor = authorUserId?.trim().toLowerCase() ?? null;
-  const touchedTaskIds = new Set<string>();
-  for (const evt of evidence.taskSnapshot.events) {
-    touchedTaskIds.add(evt.taskId);
-  }
-  for (const wl of evidence.taskSnapshot.worklogs) {
-    touchedTaskIds.add(wl.taskId);
-  }
-  for (const note of evidence.taskNotes) {
-    touchedTaskIds.add(note.taskId);
-  }
-  for (const task of evidence.taskSnapshot.tasks) {
+  const periodStart = new Date(evidence.taskSnapshot.periodStart);
+  const periodEnd = new Date(evidence.taskSnapshot.periodEnd);
+  const validWindow =
+    Number.isFinite(periodStart.getTime()) &&
+    Number.isFinite(periodEnd.getTime()) &&
+    periodEnd.getTime() > periodStart.getTime();
+
+  const scopedEvents = evidence.taskSnapshot.events.filter((evt) => {
     if (
-      !normalizedAuthor ||
-      task.assigneeId === normalizedAuthor ||
-      touchedTaskIds.has(task.id)
+      normalizedAuthor &&
+      evt.actorId &&
+      evt.actorId.toLowerCase() !== normalizedAuthor
     ) {
-      if (task.assigneeId === normalizedAuthor || !normalizedAuthor) {
-        touchedTaskIds.add(task.id);
-      }
+      return false;
+    }
+    return validWindow
+      ? isWithinHalfOpenPeriod(evt.occurredAt, periodStart, periodEnd)
+      : true;
+  });
+  const scopedWorklogs = evidence.taskSnapshot.worklogs.filter((wl) => {
+    if (
+      normalizedAuthor &&
+      wl.authorId &&
+      wl.authorId.toLowerCase() !== normalizedAuthor
+    ) {
+      return false;
+    }
+    return validWindow
+      ? isWithinHalfOpenPeriod(wl.loggedAt, periodStart, periodEnd)
+      : true;
+  });
+  const scopedNotes = evidence.taskNotes.filter((note) =>
+    validWindow
+      ? isWithinHalfOpenPeriod(note.createdAt, periodStart, periodEnd)
+      : true,
+  );
+
+  const authorActiveTaskIds = new Set<string>();
+  const completedEventTaskIds = new Set<string>();
+  for (const evt of scopedEvents) {
+    authorActiveTaskIds.add(evt.taskId);
+    if (evt.toStatus === 'DONE') completedEventTaskIds.add(evt.taskId);
+  }
+  for (const wl of scopedWorklogs) {
+    authorActiveTaskIds.add(wl.taskId);
+  }
+  for (const note of scopedNotes) {
+    authorActiveTaskIds.add(note.taskId);
+  }
+
+  const assignedOrActiveTasks = evidence.taskSnapshot.tasks.filter(
+    (t) =>
+      !normalizedAuthor ||
+      t.assigneeId === normalizedAuthor ||
+      authorActiveTaskIds.has(t.id),
+  );
+
+  const completedIds = new Set<string>(completedEventTaskIds);
+  for (const t of assignedOrActiveTasks) {
+    if (t.status !== 'DONE') continue;
+    const completedInWindow =
+      !validWindow ||
+      isWithinHalfOpenPeriod(t.completedAt, periodStart, periodEnd);
+    const hasAuthorProof = !normalizedAuthor || authorActiveTaskIds.has(t.id);
+    if (completedInWindow && hasAuthorProof) {
+      completedIds.add(t.id);
     }
   }
 
-  const relevantTasks = evidence.taskSnapshot.tasks.filter((t) =>
-    touchedTaskIds.has(t.id),
+  const activeInProgress = assignedOrActiveTasks.filter(
+    (t) =>
+      (t.status === 'IN_PROGRESS' || t.status === 'IN_REVIEW') &&
+      (!normalizedAuthor || authorActiveTaskIds.has(t.id)),
   );
-  const completedIds = new Set<string>();
-  for (const t of relevantTasks) {
-    if (t.status === 'DONE') completedIds.add(t.id);
-  }
-  for (const evt of evidence.taskSnapshot.events) {
-    if (evt.toStatus === 'DONE') completedIds.add(evt.taskId);
-  }
+  const unrecordedAssigned = normalizedAuthor
+    ? assignedOrActiveTasks.filter(
+        (t) =>
+          t.assigneeId === normalizedAuthor &&
+          (t.status === 'IN_PROGRESS' || t.status === 'IN_REVIEW') &&
+          !authorActiveTaskIds.has(t.id),
+      )
+    : [];
+  const plannedTasks = assignedOrActiveTasks.filter(
+    (t) => t.status === 'TODO' && !t.isOverdue,
+  );
+  const totalLoggedMinutes = scopedWorklogs.reduce(
+    (sum, wl) => sum + Math.max(0, wl.minutes),
+    0,
+  );
 
   return {
-    tasksTouchedCount: relevantTasks.length,
+    tasksTouchedCount:
+      authorActiveTaskIds.size > 0
+        ? new Set([
+            ...authorActiveTaskIds,
+            ...assignedOrActiveTasks
+              .filter((t) => t.isBlocked || t.isOverdue)
+              .map((t) => t.id),
+          ]).size
+        : assignedOrActiveTasks.filter((t) => t.isBlocked || t.isOverdue)
+            .length,
     tasksCompletedCount: completedIds.size,
-    tasksInProgressCount: relevantTasks.filter(
-      (t) => t.status === 'IN_PROGRESS' || t.status === 'IN_REVIEW',
-    ).length,
+    tasksInProgressCount: activeInProgress.length,
     tasksBlockedCount: evidence.taskSnapshot.blockedTasks.length,
     tasksOverdueCount: evidence.taskSnapshot.overdueTasks.length,
-    eventsCount: evidence.taskSnapshot.events.length,
-    worklogsCount: evidence.taskSnapshot.worklogs.length,
-    totalLoggedMinutes: evidence.taskSnapshot.totalLoggedMinutes,
-    taskNotesCount: evidence.taskNotes.length,
+    tasksPlannedCount: plannedTasks.length,
+    tasksUnrecordedAssignedCount: unrecordedAssigned.length,
+    eventsCount: scopedEvents.length,
+    worklogsCount: scopedWorklogs.length,
+    totalLoggedMinutes,
+    taskNotesCount: scopedNotes.length,
+    verifiedKnowledgeCount: evidence.verifiedKnowledge?.length ?? 0,
+    previousReportsCount: evidence.previousReports?.length ?? 0,
   };
 }
 
@@ -128,31 +213,82 @@ export class WorkReportEvidenceCollector {
     organizationId: string;
     projectId: string;
     authorUserId?: string | null;
+    reportScope?: 'MEMBER' | 'LEADER';
     periodStart: Date;
     periodEnd: Date;
     headers?: CaptureRequestHeaders;
   }): Promise<WorkReportCollectedEvidence> {
-    const [taskEvidenceResult, taskNotes] = await Promise.all([
+    const [taskEvidenceResult, taskNotes, previousReports] = await Promise.all([
       this.fetchTaskEvidence(params),
       this.fetchAuthorTaskNotes(params),
+      this.fetchAuthorizedPreviousReports(params),
     ]);
-    const { snapshot: taskSnapshot, status: taskEvidenceStatus } =
+    const { snapshot: rawSnapshot, status: taskEvidenceStatus } =
       taskEvidenceResult;
 
+    const normalizedAuthor = params.authorUserId?.trim().toLowerCase() ?? null;
+    const filteredEvents = rawSnapshot.events.filter((evt) => {
+      if (
+        normalizedAuthor &&
+        evt.actorId &&
+        evt.actorId.toLowerCase() !== normalizedAuthor
+      ) {
+        return false;
+      }
+      return isWithinHalfOpenPeriod(
+        evt.occurredAt,
+        params.periodStart,
+        params.periodEnd,
+      );
+    });
+    const filteredWorklogs = rawSnapshot.worklogs.filter((wl) => {
+      if (
+        normalizedAuthor &&
+        wl.authorId &&
+        wl.authorId.toLowerCase() !== normalizedAuthor
+      ) {
+        return false;
+      }
+      return isWithinHalfOpenPeriod(
+        wl.loggedAt,
+        params.periodStart,
+        params.periodEnd,
+      );
+    });
+    const recomputedMinutes = filteredWorklogs.reduce(
+      (sum, wl) => sum + Math.max(0, wl.minutes),
+      0,
+    );
+    const taskSnapshot: WorkReportTaskEvidenceSnapshot = {
+      ...rawSnapshot,
+      events: filteredEvents,
+      worklogs: filteredWorklogs,
+      totalLoggedMinutes: recomputedMinutes,
+    };
+
     const taskKeyById = new Map(taskSnapshot.tasks.map((t) => [t.id, t.key]));
-    const enrichedNotes = taskNotes.map((note) => ({
-      ...note,
-      ...(note.taskKey
-        ? {}
-        : taskKeyById.has(note.taskId)
-          ? { taskKey: taskKeyById.get(note.taskId) }
-          : {}),
-    }));
+    const enrichedNotes = taskNotes
+      .filter((note) =>
+        isWithinHalfOpenPeriod(
+          note.createdAt,
+          params.periodStart,
+          params.periodEnd,
+        ),
+      )
+      .map((note) => ({
+        ...note,
+        ...(note.taskKey
+          ? {}
+          : taskKeyById.has(note.taskId)
+            ? { taskKey: taskKeyById.get(note.taskId) }
+            : {}),
+      }));
 
     return {
       taskSnapshot,
       taskNotes: enrichedNotes,
       taskEvidenceStatus,
+      previousReports,
     };
   }
 
@@ -337,7 +473,7 @@ export class WorkReportEvidenceCollector {
       deletedAt: { $in: [null, undefined] },
       createdAt: {
         $gte: params.periodStart,
-        $lte: params.periodEnd,
+        $lt: params.periodEnd,
       },
     };
     if (params.authorUserId && OBJECT_ID_REGEX.test(params.authorUserId)) {
@@ -398,5 +534,82 @@ export class WorkReportEvidenceCollector {
             : new Date().toISOString(),
       };
     });
+  }
+
+  /**
+   * Collects strictly authorized previous periodic reports for continuity context only
+   * (never counted as current-period work). Member scope sees only the author's own
+   * prior reports; Leader scope sees only the leader's own prior LEADER reports.
+   */
+  private async fetchAuthorizedPreviousReports(params: {
+    organizationId: string;
+    projectId: string;
+    authorUserId?: string | null;
+    reportScope?: 'MEMBER' | 'LEADER';
+    periodStart: Date;
+  }): Promise<WorkReportPreviousReportItem[]> {
+    const db = this.captureConnection?.db;
+    if (
+      !db ||
+      !OBJECT_ID_REGEX.test(params.organizationId) ||
+      !OBJECT_ID_REGEX.test(params.projectId) ||
+      !params.authorUserId ||
+      !OBJECT_ID_REGEX.test(params.authorUserId)
+    ) {
+      return [];
+    }
+    try {
+      const scope = params.reportScope === 'LEADER' ? 'LEADER' : 'MEMBER';
+      const filter: Record<string, unknown> = {
+        organizationId: new Types.ObjectId(params.organizationId.toLowerCase()),
+        projectId: new Types.ObjectId(params.projectId.toLowerCase()),
+        memberUserId: new Types.ObjectId(params.authorUserId.toLowerCase()),
+        periodEnd: { $lte: params.periodStart },
+        status: { $in: ['APPROVED', 'PENDING_REVIEW', 'DRAFT'] },
+        ...(scope === 'LEADER'
+          ? { reportScope: 'LEADER' }
+          : {
+              $or: [
+                { reportScope: 'MEMBER' },
+                { reportScope: { $exists: false } },
+              ],
+            }),
+      };
+      const rows = await db
+        .collection('work_reports')
+        .find(filter, {
+          projection: {
+            _id: 1,
+            periodStart: 1,
+            periodEnd: 1,
+            status: 1,
+            title: 1,
+            contentMarkdown: 1,
+            accomplishments: 1,
+          },
+        })
+        .sort({ periodEnd: -1 })
+        .limit(2)
+        .toArray();
+      return rows.map((row) => ({
+        reportId: String(row._id).toLowerCase(),
+        periodStart:
+          row.periodStart instanceof Date
+            ? row.periodStart.toISOString()
+            : String(row.periodStart ?? ''),
+        periodEnd:
+          row.periodEnd instanceof Date
+            ? row.periodEnd.toISOString()
+            : String(row.periodEnd ?? ''),
+        status: typeof row.status === 'string' ? row.status : 'DRAFT',
+        title:
+          typeof row.title === 'string' && row.title.trim()
+            ? row.title.trim()
+            : 'Previous Work Report',
+        excerpt: trimExcerpt(row.contentMarkdown ?? row.accomplishments ?? ''),
+      }));
+    } catch {
+      return [];
+    }
   }
 }

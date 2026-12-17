@@ -1,6 +1,7 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash, randomBytes } from 'node:crypto';
+import { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import {
   AUTHENTICATION_REPOSITORY,
   type AuthenticationRepositoryPort,
@@ -75,6 +76,8 @@ export class PasswordResetService {
     private readonly outbox: PasswordResetOutboxStore,
     private readonly credentials: PasswordCredentialService,
     private readonly config: ConfigService,
+    @Optional()
+    private readonly principalRevocation?: PrincipalRevocationService,
   ) {}
 
   async requestReset(
@@ -207,6 +210,9 @@ export class PasswordResetService {
     if (!consumed)
       this.logger.warn('password_reset_token_consume_after_commit_failed');
     if (!updated) throw new PasswordResetInvalidTokenError();
+    if (this.principalRevocation) {
+      await this.principalRevocation.bumpUser(claim.userId);
+    }
   }
 
   private createResetUrl(token: string): string {

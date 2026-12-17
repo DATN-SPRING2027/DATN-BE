@@ -70,7 +70,16 @@ import {
   sanitizeAnswerDisposition,
   sanitizeContinuumActorDisplayName,
   sanitizeContinuumActorHeaderName,
+  type AiChatProviderUsageDto,
 } from './ai-chat.types';
+import { toSafeReasonCode } from './shared-ai/ai-response.builder';
+import type {
+  AiAuthorizedSearchInput,
+  AiEvidenceItem,
+  AiEvidenceResult,
+  AiEvidenceSourceType,
+  AiGroundedAnswerResult,
+} from './shared-ai/shared-ai.types';
 
 const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/i;
 export const AI_CHAT_ALL_PROJECTS_ID = 'all';
@@ -114,6 +123,161 @@ const INELIGIBLE_CHAT_SOURCE_STATUSES = new Set<string>([
   'REVOKED',
   'DELETED',
 ]);
+
+const AUTHORIZED_SEARCH_DEFAULT_TOP_K = 10;
+const AUTHORIZED_SEARCH_MAX_TOP_K = 20;
+const EVIDENCE_SNIPPET_MAX_CHARS = 600;
+const EVIDENCE_SOURCE_TYPES = new Set<AiEvidenceSourceType>([
+  'PROJECT_DOCUMENT',
+  'WORK_NOTE',
+  'WORK_REPORT',
+  'SAG_DOCUMENT',
+]);
+
+type SagSearchSection = Readonly<{
+  chunkId: string | null;
+  searchUnitId: string | null;
+  documentId: string | null;
+  documentVersionId: string | null;
+  documentName: string | null;
+  versionNo: number | null;
+  sectionPath: string | null;
+  pageFrom: number | null;
+  pageTo: number | null;
+  heading: string;
+  content: string;
+  score: number;
+  rank: number;
+  sourceId: string | null;
+}>;
+
+type SagSearchCitation = Readonly<{
+  n: number;
+  documentId: string;
+  documentVersionId: string;
+  documentName: string;
+  versionNo: number | null;
+  chunkId: string;
+  sectionPath: string | null;
+  pageFrom: number;
+  pageTo: number;
+  heading: string;
+  snippet: string;
+  sourceId: string;
+}>;
+
+function optionalString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function optionalFiniteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function sagResolutionKey(
+  docId: string,
+  versionNo: number | null | undefined,
+): string {
+  const ver =
+    typeof versionNo === 'number' &&
+    Number.isInteger(versionNo) &&
+    versionNo >= 1
+      ? String(versionNo)
+      : '';
+  return `${docId.trim()}#${ver}`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function mapSagSearchSections(raw: unknown): SagSearchSection[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    const row = asRecord(entry);
+    if (!row) return [];
+    return [
+      {
+        chunkId: optionalString(row.chunk_id),
+        searchUnitId: optionalString(row.search_unit_id),
+        documentId: optionalString(row.document_id),
+        documentVersionId: optionalString(row.document_version_id),
+        documentName: optionalString(row.document_name),
+        versionNo: optionalFiniteNumber(row.version_no),
+        sectionPath: optionalString(row.section_path),
+        pageFrom: optionalFiniteNumber(row.page_from),
+        pageTo: optionalFiniteNumber(row.page_to),
+        heading: typeof row.heading === 'string' ? row.heading : '',
+        content: typeof row.content === 'string' ? row.content : '',
+        score: optionalFiniteNumber(row.score) ?? 0,
+        rank: optionalFiniteNumber(row.rank) ?? 0,
+        sourceId: optionalString(row.source_id),
+      },
+    ];
+  });
+}
+
+function mapSagSearchCitations(raw: unknown): SagSearchCitation[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    const row = asRecord(entry);
+    if (!row) return [];
+    return [
+      {
+        n: optionalFiniteNumber(row.n) ?? 0,
+        documentId: optionalString(row.document_id) ?? '',
+        documentVersionId: optionalString(row.document_version_id) ?? '',
+        documentName: optionalString(row.document_name) ?? '',
+        versionNo: optionalFiniteNumber(row.version_no),
+        chunkId: optionalString(row.chunk_id) ?? '',
+        sectionPath: optionalString(row.section_path),
+        pageFrom: optionalFiniteNumber(row.page_from) ?? 1,
+        pageTo: optionalFiniteNumber(row.page_to) ?? 1,
+        heading: typeof row.heading === 'string' ? row.heading : '',
+        snippet: typeof row.snippet === 'string' ? row.snippet : '',
+        sourceId: optionalString(row.source_id) ?? '',
+      },
+    ];
+  });
+}
+
+function toEvidenceSnippet(content: string): string {
+  const collapsed = content.replace(/\s+/g, ' ').trim();
+  return collapsed.length > EVIDENCE_SNIPPET_MAX_CHARS
+    ? `${collapsed.slice(0, EVIDENCE_SNIPPET_MAX_CHARS - 1)}…`
+    : collapsed;
+}
+
+function mapSagTokenUsage(raw: unknown): {
+  usage: AiChatProviderUsageDto | null;
+  modelConfig: string | null;
+} {
+  const summary = asRecord(raw);
+  const byType = asRecord(summary?.by_token_type);
+  if (!summary || !byType) return { usage: null, modelConfig: null };
+  const count = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0
+      ? Math.round(value)
+      : 0;
+  const byModel = asRecord(summary.by_model);
+  const modelNames = byModel ? Object.keys(byModel).sort() : [];
+  const inputTokens = count(byType.llm_input_tokens);
+  const outputTokens = count(byType.llm_output_tokens);
+  return {
+    usage: {
+      requests: count(asRecord(summary.totals)?.llm_calls),
+      inputTokens,
+      outputTokens,
+      cachedTokens: count(byType.llm_cached_input_tokens),
+      reasoningTokens: count(byType.llm_reasoning_tokens),
+      totalTokens: inputTokens + outputTokens,
+    },
+    modelConfig:
+      modelNames.length > 0 ? modelNames.join(',').slice(0, 200) : null,
+  };
+}
 
 type SseSecurityContext = Readonly<{
   headers: AiChatRequestHeaders;
@@ -3563,5 +3727,525 @@ export class AiChatService {
         ).catch(() => undefined);
       }
     }
+  }
+
+  /**
+   * Wave 4 shared AI: server-resolved principal + ACTIVE project membership, using the same
+   * IAM path as AI Chat. The all-projects scope is not a product context and is rejected.
+   */
+  async resolveProjectPrincipal(
+    headers: AiChatRequestHeaders,
+    projectId: string,
+  ): Promise<{
+    actorId: string;
+    organizationId: string;
+    projectId: string;
+    isLeader: boolean;
+    isManager: boolean;
+  }> {
+    if (typeof projectId !== 'string' || this.isAllProjectsScope(projectId)) {
+      throw new NotFoundException({
+        code: 'PROJECT_NOT_FOUND',
+        message: 'Project not found.',
+      });
+    }
+    const actor = await this.auth.getCurrentIdentity(
+      headers.authorization,
+      headers.cookie,
+    );
+    const project = await this.resolveActiveMemberProject(
+      actor,
+      headers,
+      projectId,
+    );
+    return {
+      actorId: actor.id,
+      organizationId: project.organizationId,
+      projectId: project.id.toLowerCase(),
+      isLeader: project.isLeader,
+      isManager: project.isManager,
+    };
+  }
+
+  /**
+   * Wave 4 shared AI search-only retrieval (contract §4.1): SAG `answer_mode: "none"` (no
+   * answer generation), then fail-closed Continuum source authorization per section.
+   */
+  async searchKnowledgeEvidence(
+    headers: AiChatRequestHeaders,
+    input: AiAuthorizedSearchInput,
+  ): Promise<AiEvidenceResult> {
+    const run = await this.runAuthorizedSagSearch(headers, input, 'none');
+    if (
+      run.stats?.answer_mode !== 'none' ||
+      run.stats?.generation_calls !== 0
+    ) {
+      throw new ServiceUnavailableException({
+        code: 'AI_ENGINE_UNAVAILABLE',
+        message: 'AI Engine does not support search-only retrieval.',
+      });
+    }
+    const timings = {
+      retrievalMs: run.sagMs,
+      authorizationMs: run.authorizationMs,
+      e2eMs: Date.now() - run.startedAt,
+    };
+    if (run.upstreamRevoked) {
+      return {
+        items: [],
+        disposition: 'WITHHELD',
+        reasonCode: 'SOURCE_REVOKED',
+        degraded: true,
+        authzFilteredCount: run.sections.length,
+        timings,
+        generationCalls: 0,
+      };
+    }
+    const { items, filtered } = this.buildAuthorizedEvidence(run);
+    return {
+      items,
+      disposition: items.length > 0 ? 'EVIDENCE_FOUND' : 'NO_EVIDENCE',
+      reasonCode: items.length > 0 ? null : 'NO_AUTHORIZED_EVIDENCE',
+      degraded: run.payload.degraded === true,
+      authzFilteredCount: filtered,
+      timings,
+      generationCalls: 0,
+    };
+  }
+
+  /**
+   * Wave 4 shared AI grounded answer (contract §4.2): existing SAG search synthesis (Claim
+   * Critic, citation repair, post-generation guard) without creating an AI Chat thread. Any
+   * unauthorized section or citation withholds the answer (same policy as `searchKnowledge`).
+   */
+  async groundedSearchAnswer(
+    headers: AiChatRequestHeaders,
+    input: AiAuthorizedSearchInput,
+  ): Promise<AiGroundedAnswerResult> {
+    const run = await this.runAuthorizedSagSearch(headers, input, 'grounded');
+    const sagTimings = mapSagStreamTimings(run.stats?.timings);
+    const retrievalMs = sagTimings ? sagTimings.retrievalMs : null;
+    const modelMs =
+      sagTimings && sagTimings.e2eMs >= sagTimings.retrievalMs
+        ? sagTimings.e2eMs - sagTimings.retrievalMs
+        : null;
+    const { usage, modelConfig } = mapSagTokenUsage(run.stats?.token_usage);
+    const base = {
+      timings: { retrievalMs, modelMs, e2eMs: Date.now() - run.startedAt },
+      usage,
+      modelConfig,
+    };
+    if (run.upstreamRevoked) {
+      return {
+        ...base,
+        answer: '',
+        disposition: 'pure_abstention',
+        citations: [],
+        evidence: [],
+        reasonCode: 'SOURCE_REVOKED',
+        degraded: true,
+        revokedBySecurityGuard: true,
+        authzFilteredCount: run.sections.length + run.citations.length,
+      };
+    }
+    // V-FND-03: Intersect citations against ALL post-ACL authorized sections before
+    // applying display-level sourceTypes/topK slicing so valid citations are not falsely
+    // withheld as SOURCE_REVOKED.
+    const { items, allAuthorized, filtered } =
+      this.buildAuthorizedEvidence(run);
+    const authorizedByVersionId = new Map<
+      string,
+      Omit<AiEvidenceItem, 'rank'>
+    >();
+    for (const item of allAuthorized) {
+      authorizedByVersionId.set(item.documentVersionId, item);
+    }
+    const blockedCitations = run.citations.filter((cit) => {
+      const docId = cit.documentId.trim();
+      const versionId = cit.documentVersionId.trim();
+      if (!docId || !versionId) return true;
+      // C05a / V-FND-01: Every citation MUST match both exact documentVersionId AND paired
+      // sagDocumentId in the post-ACL authorized evidence set, and pass version-scoped ACL.
+      const matched = authorizedByVersionId.get(versionId);
+      if (!matched || matched.sagDocumentId !== docId) return true;
+      return this.isCitationBlockedForKnowledgeChat(
+        run.resolutions.get(sagResolutionKey(docId, cit.versionNo)),
+      );
+    }).length;
+    const sectionsBlocked = run.sections.some(
+      (sec) =>
+        sec.documentId !== null &&
+        this.isCitationBlockedForKnowledgeChat(
+          run.resolutions.get(sagResolutionKey(sec.documentId, sec.versionNo)),
+        ),
+    );
+    if (blockedCitations > 0 || sectionsBlocked) {
+      return {
+        ...base,
+        answer: '',
+        disposition: 'pure_abstention',
+        citations: [],
+        evidence: [],
+        reasonCode: 'SOURCE_REVOKED',
+        degraded: true,
+        revokedBySecurityGuard: true,
+        authzFilteredCount: filtered + blockedCitations,
+      };
+    }
+    const answer =
+      typeof run.payload.summary === 'string' ? run.payload.summary.trim() : '';
+    const answerStatus =
+      typeof run.payload.answer_status === 'string'
+        ? run.payload.answer_status
+        : '';
+    const disposition =
+      !answer || answerStatus === 'no_answer'
+        ? 'pure_abstention'
+        : (sanitizeAnswerDisposition(run.stats?.answer_disposition) ??
+          'answered');
+    const citations = run.citations.map((cit) => {
+      const matched = authorizedByVersionId.get(cit.documentVersionId.trim());
+      return {
+        number: cit.n,
+        sourceId: cit.sourceId || cit.documentId,
+        projectId: run.session.resolvedProjectId,
+        documentId: matched?.continuumSource?.id ?? cit.documentId,
+        sagDocumentId: cit.documentId,
+        ...(cit.documentName ? { documentName: cit.documentName } : {}),
+        ...(cit.chunkId ? { chunkId: cit.chunkId } : {}),
+        ...(cit.sectionPath ? { sectionPath: cit.sectionPath } : {}),
+        ...(cit.versionNo ? { versionNo: cit.versionNo } : {}),
+        ...(cit.heading ? { heading: cit.heading } : {}),
+        ...(cit.snippet ? { snippet: cit.snippet } : {}),
+        pageFrom: cit.pageFrom,
+        pageTo: cit.pageTo,
+        mapped: true,
+      };
+    });
+    return {
+      ...base,
+      answer: disposition === 'pure_abstention' ? '' : answer,
+      disposition,
+      citations: disposition === 'pure_abstention' ? [] : citations,
+      evidence: items,
+      reasonCode:
+        disposition === 'pure_abstention'
+          ? (toSafeReasonCode(run.payload.no_answer_reason) ??
+            'INSUFFICIENT_EVIDENCE')
+          : null,
+      degraded: run.payload.degraded === true,
+      revokedBySecurityGuard: false,
+      authzFilteredCount: filtered,
+    };
+  }
+
+  private normalizeAuthorizedSearchInput(input: AiAuthorizedSearchInput): {
+    query: string;
+    topK: number;
+    asOf: string | null;
+    preferTaskId: string | null;
+    sourceTypes: ReadonlySet<AiEvidenceSourceType> | null;
+  } {
+    const query = typeof input.query === 'string' ? input.query.trim() : '';
+    if (!query || query.length > 4000) {
+      throw new BadRequestException({
+        code: 'VALIDATION_FAILED',
+        message: 'query must be between 1 and 4000 characters.',
+      });
+    }
+    const topK = input.topK ?? AUTHORIZED_SEARCH_DEFAULT_TOP_K;
+    if (
+      !Number.isSafeInteger(topK) ||
+      topK < 1 ||
+      topK > AUTHORIZED_SEARCH_MAX_TOP_K
+    ) {
+      throw new BadRequestException({
+        code: 'VALIDATION_FAILED',
+        message: `topK must be an integer between 1 and ${AUTHORIZED_SEARCH_MAX_TOP_K}.`,
+      });
+    }
+    let asOf: string | null = null;
+    if (input.asOf !== undefined && input.asOf !== null) {
+      const parsed =
+        typeof input.asOf === 'string' ? Date.parse(input.asOf) : Number.NaN;
+      if (!Number.isFinite(parsed)) {
+        throw new BadRequestException({
+          code: 'VALIDATION_FAILED',
+          message: 'asOf must be an ISO date or date-time.',
+        });
+      }
+      // C03: Clamp future asOf to now so not-yet-effective versions cannot be exposed.
+      const nowMs = Date.now();
+      asOf = parsed > nowMs ? new Date(nowMs).toISOString() : input.asOf.trim();
+    }
+    const preferTaskId =
+      typeof input.preferTaskId === 'string' &&
+      OBJECT_ID_PATTERN.test(input.preferTaskId)
+        ? input.preferTaskId.toLowerCase()
+        : null;
+    let sourceTypes: Set<AiEvidenceSourceType> | null = null;
+    if (input.sourceTypes !== undefined) {
+      const rawSourceTypes: unknown = input.sourceTypes;
+      if (
+        !Array.isArray(rawSourceTypes) ||
+        rawSourceTypes.some(
+          (type) =>
+            typeof type !== 'string' ||
+            !EVIDENCE_SOURCE_TYPES.has(type as AiEvidenceSourceType),
+        )
+      ) {
+        throw new BadRequestException({
+          code: 'VALIDATION_FAILED',
+          message:
+            'sourceTypes must contain only PROJECT_DOCUMENT, WORK_NOTE, WORK_REPORT or SAG_DOCUMENT.',
+        });
+      }
+      sourceTypes =
+        rawSourceTypes.length > 0
+          ? new Set(rawSourceTypes as AiEvidenceSourceType[])
+          : null;
+    }
+    return { query, topK, asOf, preferTaskId, sourceTypes };
+  }
+
+  private async runAuthorizedSagSearch(
+    headers: AiChatRequestHeaders,
+    input: AiAuthorizedSearchInput,
+    answerMode: 'none' | 'grounded',
+  ) {
+    const normalized = this.normalizeAuthorizedSearchInput(input);
+    if (
+      typeof input.projectId !== 'string' ||
+      this.isAllProjectsScope(input.projectId)
+    ) {
+      throw new NotFoundException({
+        code: 'PROJECT_NOT_FOUND',
+        message: 'Project not found.',
+      });
+    }
+    if (
+      !this.workNotes ||
+      (typeof this.workNotes.resolveContinuumSourcesBySagDocumentIds !==
+        'function' &&
+        typeof this.workNotes.resolveContinuumSourceBySagDocumentId !==
+          'function')
+    ) {
+      // Fail closed: shared AI never returns evidence it cannot authorize.
+      throw new ServiceUnavailableException({
+        code: 'KNOWLEDGE_SOURCE_AUTHORIZATION_UNAVAILABLE',
+        message: 'Unable to verify knowledge source authorization.',
+      });
+    }
+    const startedAt = Date.now();
+    let session = await this.resolveSagSession(headers, input.projectId);
+    const sagStartedAt = Date.now();
+    const buildSearchRequest = (bearerHeaders: Record<string, string>) => ({
+      path: '/api/v1/search',
+      method: 'POST' as const,
+      headers: {
+        ...bearerHeaders,
+        ...(headers.requestId
+          ? { [REQUEST_ID_HEADER]: headers.requestId }
+          : {}),
+      },
+      body: {
+        query: normalized.query,
+        top_k: normalized.topK,
+        answer_mode: answerMode,
+        save_exploration: false,
+        ...(normalized.asOf ? { as_of: normalized.asOf } : {}),
+      },
+    });
+    let result: { status: number; body: Record<string, unknown> };
+    try {
+      result = await this.aiEngine.request<Record<string, unknown>>(
+        buildSearchRequest(session.bearerHeaders),
+      );
+    } catch (error) {
+      this.evictSessionIfAuthOrTransportError(session.cacheKey, error);
+      const isAuthFailure =
+        error instanceof HttpException &&
+        asRecord(error.getResponse())?.code === 'AI_ENGINE_AUTH_FAILED';
+      if (!isAuthFailure) {
+        throw error;
+      }
+      // TB4: If a cached SAG JWT was invalidated by an earlier revocation epoch bump
+      // and the user was legitimately re-added within the 60s cache window, re-verify
+      // live membership and mint one fresh SAG session before retrying once.
+      session = await this.resolveSagSession(headers, input.projectId);
+      try {
+        result = await this.aiEngine.request<Record<string, unknown>>(
+          buildSearchRequest(session.bearerHeaders),
+        );
+      } catch (retryError) {
+        this.evictSessionIfAuthOrTransportError(session.cacheKey, retryError);
+        throw retryError;
+      }
+    }
+    const sagMs = Date.now() - sagStartedAt;
+    const payload = asRecord(result.body);
+    if (!payload || !Array.isArray(payload.sections)) {
+      throw new BadGatewayException(
+        'AI Engine returned an invalid search payload.',
+      );
+    }
+    const stats = asRecord(payload.stats);
+    const sections = mapSagSearchSections(payload.sections);
+    const citations =
+      answerMode === 'grounded' ? mapSagSearchCitations(payload.citations) : [];
+    const upstreamRevoked =
+      stats?.revoked_by_security_guard === true ||
+      payload.no_answer_reason === 'source_revoked_in_flight';
+
+    // V-FND-02: Group refs into version-consistent batches (1 batch in the common case)
+    // so multiple versions of the same sagDocumentId never overwrite each other's versionHint.
+    const batches: Array<{
+      docIds: string[];
+      versionHints: Map<string, number>;
+      seen: Set<string>;
+    }> = [];
+    for (const ref of [...sections, ...citations]) {
+      const docId = ref.documentId?.trim();
+      if (!docId) continue;
+      const verNo =
+        typeof ref.versionNo === 'number' &&
+        Number.isInteger(ref.versionNo) &&
+        ref.versionNo >= 1
+          ? ref.versionNo
+          : undefined;
+      let target = batches.find(
+        (batch) =>
+          !batch.seen.has(docId) || batch.versionHints.get(docId) === verNo,
+      );
+      if (!target) {
+        target = { docIds: [], versionHints: new Map(), seen: new Set() };
+        batches.push(target);
+      }
+      if (!target.seen.has(docId)) {
+        target.seen.add(docId);
+        target.docIds.push(docId);
+        if (verNo !== undefined) {
+          target.versionHints.set(docId, verNo);
+        }
+      }
+    }
+    const authStartedAt = Date.now();
+    const resolutions = new Map<
+      string,
+      Awaited<
+        ReturnType<WorkNotesService['resolveContinuumSourceBySagDocumentId']>
+      >
+    >();
+    if (!upstreamRevoked) {
+      for (const batch of batches) {
+        const batchResolutions =
+          await this.resolveContinuumSourcesBatchFailClosed({
+            session,
+            projectIds: [session.resolvedProjectId],
+            sagDocumentIds: batch.docIds,
+            sagVersionNosByDocumentId: batch.versionHints,
+          });
+        for (const docId of batch.docIds) {
+          const res = batchResolutions.get(docId);
+          if (res !== undefined) {
+            resolutions.set(
+              sagResolutionKey(docId, batch.versionHints.get(docId)),
+              res,
+            );
+          }
+        }
+      }
+    }
+    return {
+      normalized,
+      session,
+      payload,
+      stats,
+      sections,
+      citations,
+      resolutions,
+      upstreamRevoked,
+      startedAt,
+      sagMs,
+      authorizationMs: Date.now() - authStartedAt,
+    };
+  }
+
+  private buildAuthorizedEvidence(
+    run: Awaited<ReturnType<AiChatService['runAuthorizedSagSearch']>>,
+  ): {
+    items: AiEvidenceItem[];
+    allAuthorized: ReadonlyArray<Omit<AiEvidenceItem, 'rank'>>;
+    filtered: number;
+  } {
+    const { preferTaskId, sourceTypes, topK } = run.normalized;
+    let filtered = 0;
+    const allAuthorized: Array<Omit<AiEvidenceItem, 'rank'>> = [];
+    const displayAuthorized: Array<Omit<AiEvidenceItem, 'rank'>> = [];
+    for (const sec of run.sections) {
+      const sagDocumentId = sec.documentId?.trim();
+      const documentVersionId = sec.documentVersionId?.trim();
+      if (!sagDocumentId || !documentVersionId) {
+        filtered += 1;
+        continue;
+      }
+      const resolution = run.resolutions.get(
+        sagResolutionKey(sagDocumentId, sec.versionNo),
+      );
+      if (this.isCitationBlockedForKnowledgeChat(resolution)) {
+        filtered += 1;
+        continue;
+      }
+      const continuumSource =
+        resolution?.outcome === 'AUTHORIZED'
+          ? {
+              kind: resolution.source.kind,
+              id: resolution.source.id,
+              version: resolution.source.version ?? null,
+              title: resolution.source.title ?? null,
+              taskId: resolution.source.taskId
+                ? resolution.source.taskId.toLowerCase()
+                : null,
+              status: resolution.source.status ?? null,
+            }
+          : null;
+      const sourceType: AiEvidenceSourceType =
+        continuumSource?.kind ?? 'SAG_DOCUMENT';
+      const entry: Omit<AiEvidenceItem, 'rank'> = {
+        provenance: 'VERIFIED_KNOWLEDGE',
+        score: sec.score,
+        sourceType,
+        continuumSource,
+        sagSourceId: sec.sourceId,
+        sagDocumentId,
+        documentVersionId,
+        versionNo: sec.versionNo,
+        documentName: sec.documentName,
+        heading: sec.heading || null,
+        sectionPath: sec.sectionPath,
+        pageFrom: sec.pageFrom,
+        pageTo: sec.pageTo,
+        chunkId: sec.chunkId,
+        searchUnitId: sec.searchUnitId,
+        snippet: toEvidenceSnippet(sec.content),
+        taskLinked:
+          preferTaskId !== null && continuumSource?.taskId === preferTaskId,
+      };
+      allAuthorized.push(entry);
+      if (!sourceTypes || sourceTypes.has(sourceType)) {
+        displayAuthorized.push(entry);
+      }
+    }
+    const ordered = [
+      ...displayAuthorized.filter((item) => item.taskLinked),
+      ...displayAuthorized.filter((item) => !item.taskLinked),
+    ];
+    return {
+      items: ordered
+        .slice(0, topK)
+        .map((item, index) => ({ ...item, rank: index + 1 })),
+      allAuthorized,
+      filtered,
+    };
   }
 }

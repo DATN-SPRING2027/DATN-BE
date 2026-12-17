@@ -47,6 +47,7 @@ import {
   type PlatformSessionVersionInput,
   type PlatformRevokeSessionsInput,
 } from './platform-administration.repository';
+import { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import type { RoleCode, UserStatus } from '../users/user-directory.repository';
 
 const resourceIdPattern = /^[a-f\d]{24}$/i;
@@ -95,6 +96,8 @@ export class PlatformAdministrationService {
     private readonly invitationReadiness: OrganizationInvitationReadiness,
     @Optional()
     private readonly notificationService?: NotificationService,
+    @Optional()
+    private readonly principalRevocation?: PrincipalRevocationService,
   ) {}
 
   listOrganizations(page: number, pageSize: number) {
@@ -156,6 +159,9 @@ export class PlatformAdministrationService {
       validationFailed();
     const user = await this.repository.changeUserStatus(input);
     if (!user) throw new NotFoundException({ code: 'USER_NOT_FOUND' });
+    if (input.status !== 'ACTIVE' && this.principalRevocation) {
+      await this.principalRevocation.bumpUser(input.userId);
+    }
     return user;
   }
 
@@ -195,6 +201,9 @@ export class PlatformAdministrationService {
       validationFailed();
     const user = await this.repository.archiveUser(input);
     if (!user) throw new NotFoundException({ code: 'USER_NOT_FOUND' });
+    if (this.principalRevocation) {
+      await this.principalRevocation.bumpUser(input.userId);
+    }
     return user;
   }
 
@@ -299,6 +308,9 @@ export class PlatformAdministrationService {
       ...(input.name === undefined ? {} : { name: input.name.trim() }),
     });
     if (!project) throw new NotFoundException({ code: 'PROJECT_NOT_FOUND' });
+    if (input.status === 'ARCHIVED' && this.principalRevocation) {
+      await this.principalRevocation.bumpProjectAll(input.projectId);
+    }
     return project;
   }
 
@@ -421,6 +433,12 @@ export class PlatformAdministrationService {
       validationFailed();
     const member = await this.repository.removeProjectMember(input);
     if (!member) throw new NotFoundException({ code: 'PROJECT_NOT_FOUND' });
+    if (this.principalRevocation) {
+      await this.principalRevocation.bumpProjectUser(
+        member.projectId,
+        member.userId,
+      );
+    }
     if (this.notificationService) {
       try {
         await this.notificationService.notifyProjectMemberRemoved({
@@ -474,6 +492,9 @@ export class PlatformAdministrationService {
       validationFailed();
     const session = await this.repository.revokeUserSession(input);
     if (!session) throw new NotFoundException({ code: 'SESSION_NOT_FOUND' });
+    if (this.principalRevocation) {
+      await this.principalRevocation.bumpUser(input.userId);
+    }
     return session;
   }
 
@@ -501,6 +522,9 @@ export class PlatformAdministrationService {
     }
     const result = await this.repository.revokeUserSessions(input);
     if (!result) throw new NotFoundException({ code: 'USER_NOT_FOUND' });
+    if (this.principalRevocation) {
+      await this.principalRevocation.bumpUser(input.userId);
+    }
     return result;
   }
 
@@ -509,6 +533,9 @@ export class PlatformAdministrationService {
     const revokedCount = await this.repository.revokeAllUserSessions(input);
     if (revokedCount === null)
       throw new NotFoundException({ code: 'USER_NOT_FOUND' });
+    if (this.principalRevocation) {
+      await this.principalRevocation.bumpUser(input.userId);
+    }
     return { revokedCount };
   }
 
@@ -756,6 +783,12 @@ export class PlatformAdministrationService {
       .then(async (result) => {
         const bodyMembership =
           'membership' in result.body ? result.body.membership : undefined;
+        if (bodyMembership?.userId && this.principalRevocation) {
+          await this.principalRevocation.bumpOrgUser(
+            input.organizationId,
+            bodyMembership.userId,
+          );
+        }
         if (
           !result.replayed &&
           this.notificationService &&
