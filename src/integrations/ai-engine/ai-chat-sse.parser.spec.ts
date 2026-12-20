@@ -601,6 +601,46 @@ describe('transformSagSseStream', () => {
     });
   });
 
+  it('forwards Cortex v2 cognitive tiers (cortex_fast and cortex_deep) and provider usage', async () => {
+    const encoder = new TextEncoder();
+    for (const tier of ['cortex_fast', 'cortex_deep'] as const) {
+      const rawSse =
+        'event: run.completed\n' +
+        'data: ' +
+        JSON.stringify({
+          payload: {
+            message_id: `msg-${tier}`,
+            output: 'Đã xác minh [1].',
+            answer_status: 'answered',
+            cognitive_tier: tier,
+            usage: {
+              requests: 3,
+              input_tokens: 2400,
+              output_tokens: 350,
+              cached_tokens: 0,
+              reasoning_tokens: 0,
+              total_tokens: 2750,
+            },
+            citations: [],
+          },
+        }) +
+        '\n\n';
+      const frames: AiChatSseFrame[] = [];
+      for await (const frame of transformSagSseStream(
+        streamFromByteChunks([encoder.encode(rawSse)]),
+        { threadId: `t-${tier}` },
+      )) {
+        frames.push(frame);
+      }
+      const completed = frames.find((f) => f.event === 'completed');
+      expect(completed?.event).toBe('completed');
+      if (completed?.event === 'completed') {
+        expect(completed.data.cognitiveTier).toBe(tier);
+        expect(completed.data.usage?.totalTokens).toBe(2750);
+      }
+    }
+  });
+
   it('forwards transparent cognitive phases, subTools, refs, and sanitized retryReason without leaking raw exceptions', async () => {
     const encoder = new TextEncoder();
     const rawSse =

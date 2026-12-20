@@ -27,6 +27,8 @@ const ALLOWED_COGNITIVE_TIERS: ReadonlySet<string> =
     'tier0_instant',
     'tier1_fast_grounded',
     'tier2_deep_ooda',
+    'cortex_fast',
+    'cortex_deep',
   ]);
 
 const SAFE_ERROR_MESSAGES: Readonly<Record<string, string>> = {
