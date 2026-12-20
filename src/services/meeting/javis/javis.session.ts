@@ -12,12 +12,30 @@ import {
   type RemoteTrack,
 } from '@livekit/rtc-node';
 import { UnconfiguredJavisBrain, type JavisBrainPort } from './brain.port';
+import { createCosineFadeOutFrame } from './tts/speak-pipeline';
 
 export const JAVIS_VOICE_TOPIC = 'javis.voice.v1';
 export const JAVIS_COMMAND_TOPIC = 'javis.cmd.v1';
+export const MEETING_CHAT_TOPIC = 'meeting.chat.v1';
+export const MEETING_HAND_ATTRIBUTE = 'meeting.hand';
 const MAX_VOICE_DATA_BYTES = 14_000; // Strictly below 16,384-byte dataStream limit (O5.1)
 const PERSISTENT_QUEUE_MS = 60; // 3 x 20ms frames for <=60ms barge-in drain (O3.3)
 const IDLE_PRIMING_THRESHOLD_MS = 5_000; // 20ms silence priming after >5s idle (O3.2)
+
+function isHumanMicrophoneAudioPublication(publication?: {
+  kind?: unknown;
+  source?: unknown;
+}): boolean {
+  if (!publication || publication.kind !== TrackKind.KIND_AUDIO) return false;
+  // Strictly ignore screen-share tab/system audio so shared demos/videos never trigger Javis!
+  if (
+    TrackSource.SOURCE_SCREENSHARE_AUDIO !== undefined &&
+    publication.source === TrackSource.SOURCE_SCREENSHARE_AUDIO
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export interface JavisConnection {
   sessionId: string;
@@ -84,6 +102,8 @@ export class JavisSession {
   private persistentTrack?: LocalAudioTrack;
   private persistentPlayChain: Promise<void> = Promise.resolve();
   private lastSpokenAtMs = 0;
+  private lastEmittedSample = 0;
+  private activeScreenSharer: { identity: string; name?: string } | null = null;
   private closed = false;
   private receivedFrames = 0;
   private readonly speakers = new Map<string, number>();
@@ -104,18 +124,41 @@ export class JavisSession {
   async connect(): Promise<void> {
     if (this.closed) throw new Error('Javis session is closed.');
     this.room.on(RoomEvent.TrackPublished, (publication, participant) => {
-      if (
-        /^user:[a-f\d]{24}$/.test(participant.identity) &&
-        publication.kind === TrackKind.KIND_AUDIO
-      )
+      if (!/^user:[a-f\d]{24}$/.test(participant.identity)) return;
+      if (isHumanMicrophoneAudioPublication(publication)) {
         publication.setSubscribed(true);
+      }
+      if (
+        TrackSource.SOURCE_SCREENSHARE !== undefined &&
+        publication.source === TrackSource.SOURCE_SCREENSHARE
+      ) {
+        this.activeScreenSharer = {
+          identity: participant.identity,
+          name: participant.name,
+        };
+        this.syncRoomSignals();
+      }
     });
+    if (RoomEvent.TrackUnpublished) {
+      this.room.on(RoomEvent.TrackUnpublished, (publication, participant) => {
+        if (
+          TrackSource.SOURCE_SCREENSHARE !== undefined &&
+          publication.source === TrackSource.SOURCE_SCREENSHARE &&
+          this.activeScreenSharer?.identity === participant.identity
+        ) {
+          this.activeScreenSharer = null;
+          this.syncRoomSignals();
+        }
+      });
+    }
     this.room.on(
       RoomEvent.TrackSubscribed,
-      (track, _publication, participant) => {
+      (track, publication, participant) => {
         if (
           track.kind !== TrackKind.KIND_AUDIO ||
-          !/^user:[a-f\d]{24}$/.test(participant.identity)
+          !/^user:[a-f\d]{24}$/.test(participant.identity) ||
+          (TrackSource.SOURCE_SCREENSHARE_AUDIO !== undefined &&
+            publication?.source === TrackSource.SOURCE_SCREENSHARE_AUDIO)
         )
           return;
         const task = this.consume(
@@ -143,6 +186,7 @@ export class JavisSession {
     if (RoomEvent.ParticipantConnected) {
       this.room.on(RoomEvent.ParticipantConnected, () => {
         this.syncRoomParticipants();
+        this.syncRoomSignals();
       });
     }
     if (RoomEvent.ParticipantDisconnected) {
@@ -151,10 +195,19 @@ export class JavisSession {
         (participant: RemoteParticipant) => {
           if (participant?.identity) {
             this.brain.removeParticipant?.(participant.identity);
+            if (this.activeScreenSharer?.identity === participant.identity) {
+              this.activeScreenSharer = null;
+            }
           }
           this.syncRoomParticipants();
+          this.syncRoomSignals();
         },
       );
+    }
+    if (RoomEvent.ParticipantAttributesChanged) {
+      this.room.on(RoomEvent.ParticipantAttributesChanged, () => {
+        this.syncRoomSignals();
+      });
     }
     if (RoomEvent.DataReceived) {
       this.room.on(
@@ -168,33 +221,92 @@ export class JavisSession {
           // O5.2: Trust ONLY SFU-verified canonical human participant identities!
           if (
             this.closed ||
-            topic !== JAVIS_COMMAND_TOPIC ||
             !participant?.identity ||
             !/^user:[a-f\d]{24}$/.test(participant.identity) ||
-            payload.byteLength > 8_192
+            payload.byteLength > 10_000
           ) {
             return;
           }
-          try {
-            const parsed: unknown = JSON.parse(
-              new TextDecoder('utf-8', { fatal: true }).decode(payload),
-            );
-            if (
-              parsed &&
-              typeof parsed === 'object' &&
-              !Array.isArray(parsed)
-            ) {
-              this.brain.receiveDataCommand?.({
-                participantIdentity: participant.identity,
-                participantName: participant.name,
-                payload: parsed as Record<string, unknown>,
-              });
+          if (topic === JAVIS_COMMAND_TOPIC && payload.byteLength <= 8_192) {
+            try {
+              const parsed: unknown = JSON.parse(
+                new TextDecoder('utf-8', { fatal: true }).decode(payload),
+              );
+              if (
+                parsed &&
+                typeof parsed === 'object' &&
+                !Array.isArray(parsed)
+              ) {
+                this.brain.receiveDataCommand?.({
+                  participantIdentity: participant.identity,
+                  participantName: participant.name,
+                  payload: parsed as Record<string, unknown>,
+                });
+              }
+            } catch {
+              // Malformed untrusted client packet is ignored cleanly.
             }
-          } catch {
-            // Malformed untrusted client packet is ignored cleanly.
+            return;
+          }
+          if (topic === MEETING_CHAT_TOPIC) {
+            try {
+              const parsed: unknown = JSON.parse(
+                new TextDecoder('utf-8', { fatal: true }).decode(payload),
+              );
+              if (
+                parsed &&
+                typeof parsed === 'object' &&
+                !Array.isArray(parsed)
+              ) {
+                const msg = parsed as Record<string, unknown>;
+                if (
+                  typeof msg.id === 'string' &&
+                  msg.id.length > 0 &&
+                  msg.id.length <= 100 &&
+                  typeof msg.content === 'string' &&
+                  msg.content.trim().length > 0 &&
+                  msg.content.length <= 2000 &&
+                  typeof msg.sentAt === 'number' &&
+                  Number.isFinite(msg.sentAt)
+                ) {
+                  this.brain.receiveMeetingChat?.({
+                    participantIdentity: participant.identity,
+                    participantName: participant.name,
+                    messageId: msg.id,
+                    content: msg.content.trim(),
+                    sentAt: msg.sentAt,
+                  });
+                }
+              }
+            } catch {
+              // Malformed meeting chat packet is ignored cleanly.
+            }
           }
         },
       );
+    }
+    if (RoomEvent.Reconnecting) {
+      this.room.on(RoomEvent.Reconnecting, () => {
+        console.warn(
+          JSON.stringify({
+            event: 'javis_room_reconnecting',
+            sessionId: this.connection.sessionId,
+          }),
+        );
+      });
+    }
+    if (RoomEvent.Reconnected) {
+      this.room.on(RoomEvent.Reconnected, () => {
+        console.log(
+          JSON.stringify({
+            event: 'javis_room_reconnected',
+            sessionId: this.connection.sessionId,
+          }),
+        );
+        this.subscribeExistingHumanMicrophones();
+        this.syncRoomParticipants();
+        this.syncRoomSignals();
+      });
     }
     this.room.on(RoomEvent.Disconnected, () => {
       void this.close().catch((error: unknown) => {
@@ -216,14 +328,44 @@ export class JavisSession {
       await this.room.disconnect();
       throw new Error('Javis session closed while connecting.');
     }
+    this.subscribeExistingHumanMicrophones();
+    this.syncRoomParticipants();
+    this.syncRoomSignals();
+  }
+
+  private subscribeExistingHumanMicrophones(): void {
     for (const participant of this.room.remoteParticipants.values()) {
       if (!/^user:[a-f\d]{24}$/.test(participant.identity)) continue;
       for (const publication of participant.trackPublications.values()) {
-        if (publication.kind === TrackKind.KIND_AUDIO)
+        if (isHumanMicrophoneAudioPublication(publication)) {
           publication.setSubscribed(true);
+        }
+        if (
+          TrackSource.SOURCE_SCREENSHARE !== undefined &&
+          publication.source === TrackSource.SOURCE_SCREENSHARE
+        ) {
+          this.activeScreenSharer = {
+            identity: participant.identity,
+            name: participant.name,
+          };
+        }
       }
     }
-    this.syncRoomParticipants();
+  }
+
+  private syncRoomSignals(): void {
+    const raisedHands: Array<{ identity: string; name?: string }> = [];
+    for (const p of this.room.remoteParticipants.values()) {
+      if (!/^user:[a-f\d]{24}$/i.test(p.identity)) continue;
+      const attrs = (p as { attributes?: Record<string, string> }).attributes;
+      if (attrs?.[MEETING_HAND_ATTRIBUTE] === 'raised') {
+        raisedHands.push({ identity: p.identity, name: p.name });
+      }
+    }
+    this.brain.syncRoomSignals?.({
+      activeScreenSharer: this.activeScreenSharer,
+      raisedHands,
+    });
   }
 
   private syncRoomParticipants(): void {
@@ -293,7 +435,7 @@ export class JavisSession {
           return;
         }
         const source = await this.ensurePersistentTrack();
-        const onAbort = () => source.clearQueue();
+        const onAbort = () => this.softClearSource(source);
         signal.addEventListener('abort', onAbort, { once: true });
         try {
           const now = Date.now();
@@ -314,6 +456,7 @@ export class JavisSession {
             if (pcm.length < 1 || pcm.length > 4_800) {
               throw new Error('Expected bounded 48kHz mono PCM audio frames.');
             }
+            this.lastEmittedSample = pcm[pcm.length - 1] ?? 0;
             await source.captureFrame(
               new AudioFrame(pcm, 48_000, 1, pcm.length),
             );
@@ -321,6 +464,7 @@ export class JavisSession {
           }
           if (!signal.aborted && !this.closed) {
             await source.waitForPlayout();
+            this.lastEmittedSample = 0;
             this.lastSpokenAtMs = Date.now();
           }
         } finally {
@@ -430,9 +574,23 @@ export class JavisSession {
     }
   }
 
+  private softClearSource(source: AudioSource): void {
+    source.clearQueue();
+    const last = this.lastEmittedSample;
+    this.lastEmittedSample = 0;
+    if (last !== 0 && !this.closed) {
+      const fade = createCosineFadeOutFrame(last, 720); // 15ms cosine fade-out
+      void source
+        .captureFrame(new AudioFrame(fade, 48_000, 1, fade.length))
+        .catch(() => undefined);
+    }
+  }
+
   stopSpeaking(): void {
     this.source?.clearQueue();
-    this.persistentSource?.clearQueue();
+    if (this.persistentSource) {
+      this.softClearSource(this.persistentSource);
+    }
   }
   snapshot() {
     return {

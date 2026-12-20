@@ -150,11 +150,13 @@ const server = createServer((request, response) => {
               modelsRoot: process.env.JAVIS_MODELS_ROOT,
               backendBaseUrl: process.env.JAVIS_BE_INTERNAL_URL,
               workerSecret: secret,
-              sidecarUrl:
-                process.env.JAVIS_AUDIO_SIDECAR_URL ?? 'http://127.0.0.1:7891',
+              vieneuUrl:
+                process.env.JAVIS_VIENEU_URL ?? 'http://127.0.0.1:8085',
+              sidecarUrl: process.env.JAVIS_AUDIO_SIDECAR_URL,
               ttsProvider: (process.env.JAVIS_TTS_PROVIDER ?? 'auto') as
-                'auto' | 'vieneu' | 'edge' | 'azure' | 'piper',
-              ttsVoice: process.env.JAVIS_TTS_VOICE ?? 'Hải Đăng',
+                'auto' | 'vieneu_rust' | 'vieneu' | 'edge' | 'azure' | 'piper',
+              ttsVoice: process.env.JAVIS_TTS_VOICE ?? 'hai_dang',
+              ttsSpeed: Number(process.env.JAVIS_TTS_SPEED ?? '1.0') || 1.0,
               azureKey: process.env.AZURE_SPEECH_KEY,
               azureRegion: process.env.AZURE_SPEECH_REGION ?? 'southeastasia',
               azureRefineEnabled:

@@ -15,6 +15,12 @@ export type HearWorkerInbound =
       participantIdentity: string;
       awake: boolean;
     }
+  | {
+      type: 'set_lexicon';
+      sessionId: string;
+      prompt?: string;
+      keyterms?: string[];
+    }
   | { type: 'remove_speaker'; sessionId: string; participantIdentity: string }
   | { type: 'remove_session'; sessionId: string }
   | { type: 'stats_req'; id: number }
@@ -39,6 +45,10 @@ export type HearWorkerOutbound =
       priority: boolean;
       decodeMs: number;
       queueWaitMs: number;
+      overlappedWith?: string[];
+      sttConfidence?: number;
+      sttProvider?: string;
+      sttDegraded?: boolean;
     }
   | {
       type: 'stats_res';
@@ -85,6 +95,12 @@ async function bootstrapWorker(): Promise<void> {
         priority: u.priority,
         decodeMs: u.decodeMs,
         queueWaitMs: u.queueWaitMs,
+        ...(u.overlappedWith ? { overlappedWith: u.overlappedWith } : {}),
+        ...(u.sttConfidence !== undefined
+          ? { sttConfidence: u.sttConfidence }
+          : {}),
+        ...(u.sttProvider ? { sttProvider: u.sttProvider } : {}),
+        ...(u.sttDegraded !== undefined ? { sttDegraded: u.sttDegraded } : {}),
       } satisfies HearWorkerOutbound,
       [copy.buffer],
     );
@@ -106,6 +122,12 @@ async function bootstrapWorker(): Promise<void> {
           msg.participantIdentity,
           msg.awake,
         );
+        break;
+      case 'set_lexicon':
+        engine.setSessionLexicon(msg.sessionId, {
+          prompt: msg.prompt,
+          keyterms: msg.keyterms,
+        });
         break;
       case 'remove_speaker':
         engine.removeSpeaker(msg.sessionId, msg.participantIdentity);

@@ -6,6 +6,7 @@ import {
   type AiChatSseFrame,
   SAFE_PROGRESS_PHASE_LABELS,
   extractSanitizedStepsAndSessionCitations,
+  isOperationalSagCitation,
   mapSagCitation,
   mapSagStreamTimings,
   sanitizeAbstentionExplanation,
@@ -639,20 +640,22 @@ export async function* transformSagSseStream(
         ? (rawTier as AiChatCognitiveTier)
         : undefined;
       const rawPayloadCitations = payload.citations;
+      const nonOperationalPayloadCitations = Array.isArray(rawPayloadCitations)
+        ? rawPayloadCitations.filter((item) => !isOperationalSagCitation(item))
+        : [];
       const hasMalformedPayloadCitations =
         (rawPayloadCitations !== undefined &&
           rawPayloadCitations !== null &&
           !Array.isArray(rawPayloadCitations)) ||
-        (Array.isArray(rawPayloadCitations) &&
-          rawPayloadCitations.length > 0 &&
-          rawPayloadCitations.some((item) => mapSagCitation(item) === null));
+        (nonOperationalPayloadCitations.length > 0 &&
+          nonOperationalPayloadCitations.some(
+            (item) => mapSagCitation(item) === null,
+          ));
       const effectiveRevokedBySecurityGuard =
         revokedBySecurityGuard || hasMalformedPayloadCitations;
-      const parsedCitations = Array.isArray(rawPayloadCitations)
-        ? rawPayloadCitations
-            .map(mapSagCitation)
-            .filter((item): item is AiChatCitationDto => item !== null)
-        : [];
+      const parsedCitations = nonOperationalPayloadCitations
+        .map(mapSagCitation)
+        .filter((item): item is AiChatCitationDto => item !== null);
       const citations = effectiveRevokedBySecurityGuard ? [] : parsedCitations;
       const extracted = Array.isArray(payload.steps)
         ? extractSanitizedStepsAndSessionCitations(payload.steps)
