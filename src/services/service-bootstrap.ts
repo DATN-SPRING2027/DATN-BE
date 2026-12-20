@@ -68,6 +68,10 @@ export function configureServiceApplication(app: INestApplication): void {
         path: 'internal/meetings/:meetingId/javis/ask',
         method: RequestMethod.POST,
       },
+      {
+        path: 'internal/meetings/:meetingId/javis/evaluate-turn',
+        method: RequestMethod.POST,
+      },
     ],
   });
   // SEC-BE-008: Apply security headers, request IDs, strict DTO validation, and structured error logging.
