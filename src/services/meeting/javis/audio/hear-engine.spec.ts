@@ -174,4 +174,109 @@ describe('Phase V1 HearEngine & Observation Gates (O1.4 - O1.6 + Live Zipformer)
     expect(utterances[0].text.toUpperCase()).toContain('KHỐNG CHẾ');
     engine.removeSession('meet-live');
   }, 30_000);
+
+  it('Meet AI v2 P2: wires PreRollFloatRingBuffer to preserve opening syllables and tags overlappedWith on multi-speaker cross-talk', async () => {
+    let windowCalls = 0;
+    let drained = false;
+    let decodedLen = 0;
+    const engine = new HearEngine({
+      preRollSamples: 1024, // 2 VAD windows (64ms)
+      createVad: () => ({
+        acceptWaveform: () => {
+          windowCalls++;
+        },
+        // First 2 windows: pre-speech (pushed into PreRoll). Window 3: rising speech onset!
+        isDetected: () => windowCalls >= 3,
+        drainSegments: () => {
+          if (windowCalls === 3 && !drained) {
+            drained = true;
+            return [
+              { samples: new Float32Array(5000).fill(0.2), startSample: 0 },
+            ];
+          }
+          return [];
+        },
+        reset: () => undefined,
+      }),
+      decodeSamples: (samples) => {
+        decodedLen = samples.length;
+        return Promise.resolve('Hey Javis kiểm tra task');
+      },
+    });
+
+    const loud = new Int16Array(1920); // 40ms @ 48kHz -> 640 samples @ 16kHz per batch
+    for (let i = 0; i < loud.length; i++)
+      loud[i] = Math.round(Math.sin(i * 0.2) * 9000);
+    // Feed 3 batches = 1920 samples @ 16kHz = 3 full 512-sample VAD windows
+    engine.ingest40msBatch(
+      'meet-pre',
+      'user:aaaaaaaaaaaaaaaaaaaaaaaa',
+      loud,
+      1000,
+    );
+    engine.ingest40msBatch(
+      'meet-pre',
+      'user:aaaaaaaaaaaaaaaaaaaaaaaa',
+      loud,
+      1040,
+    );
+    engine.ingest40msBatch(
+      'meet-pre',
+      'user:aaaaaaaaaaaaaaaaaaaaaaaa',
+      loud,
+      1080,
+    );
+    await engine.drain();
+    // PreRoll (1024 samples) MUST have been prepended onto the 5000-sample VAD segment!
+    expect(decodedLen).toBe(6024);
+
+    // Multi-speaker cross-talk overlap detection
+    const emitted: RecognizedUtterance[] = [];
+    const overlapEngine = new HearEngine({
+      createVad: () => ({
+        acceptWaveform: () => undefined,
+        isDetected: () => false,
+        reset: () => undefined,
+      }),
+      sttPort: {
+        transcribe: ({ prompt }) =>
+          Promise.resolve({
+            text: prompt?.includes('KMS') ? 'đúng rồi KMS đó' : 'fallback',
+            confidence: 0.91,
+            provider: 'local_whisper',
+            degraded: false,
+          }),
+      },
+      decodeSamples: () => Promise.resolve('unused'),
+    });
+    overlapEngine.setSessionLexicon('meet-x', {
+      prompt: 'Thuật ngữ: KMS, Continuum',
+    });
+    overlapEngine.onUtterance((u) => emitted.push(u));
+
+    const seg = new Float32Array(8000).fill(0.1);
+    await overlapEngine.enqueueSegment({
+      sessionId: 'meet-x',
+      participantIdentity: 'user:111111111111111111111111',
+      samples16k: seg,
+      startedAt: 1000,
+      endedAt: 2500,
+      priority: false,
+    });
+    await overlapEngine.enqueueSegment({
+      sessionId: 'meet-x',
+      participantIdentity: 'user:222222222222222222222222',
+      samples16k: seg,
+      startedAt: 1800,
+      endedAt: 3200,
+      priority: false,
+    });
+    expect(emitted).toHaveLength(2);
+    expect(emitted[0].text).toBe('đúng rồi KMS đó');
+    expect(emitted[0].sttConfidence).toBe(0.91);
+    expect(emitted[0].sttProvider).toBe('local_whisper');
+    expect(emitted[1].overlappedWith).toEqual([
+      'user:111111111111111111111111',
+    ]);
+  });
 });

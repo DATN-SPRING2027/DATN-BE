@@ -390,12 +390,140 @@ export interface SynthesizedSentenceFrame {
 }
 
 export type TtsProviderId =
-  'sidecar_vieneu' | 'sidecar_edge' | 'azure_f0' | 'piper_fallback';
+  | 'vieneu_rust'
+  | 'sidecar_vieneu'
+  | 'sidecar_edge'
+  | 'azure_f0'
+  | 'piper_fallback';
+
+export type MicroAckKind =
+  'ack_ops' | 'ack_docs' | 'ack_analyze' | 'ack_confirm';
+
+export interface VieNeuVoicePreset {
+  id: string;
+  name: string;
+  description?: string;
+  gender?: string;
+  isDefault?: boolean;
+}
+
+export interface SynthesizeRuntimeOptions {
+  voice?: string;
+  speed?: number;
+}
+
+const MICRO_ACK_TEXT: Record<MicroAckKind, string> = {
+  ack_ops: 'Để mình kiểm tra nhanh bảng công việc nhé.',
+  ack_docs: 'Chờ mình tra lại tài liệu dự án một chút nhé.',
+  ack_analyze: 'Để mình tổng hợp nhanh rồi báo lại nhé.',
+  ack_confirm: 'Thao tác này cần bạn xác nhận trước khi thực hiện.',
+};
+
+const VIENEU_FRIENDLY_VOICE_MAP: Record<string, string> = {
+  'hai dang': 'hai_dang',
+  'ngoc huyen': 'ngoc_huyen',
+  'bao trang': 'bao_trang',
+  'thuy dung': 'thuy_dung',
+  'quang son': 'quang_son',
+  'minh quan': 'minh_quan',
+  'minh duc': 'minh_duc',
+  'thanh binh': 'thanh_binh',
+  'duc tri': 'duc_tri',
+  'mai anh': 'mai_anh',
+  'truc ly': 'truc_ly',
+  'anh khoi': 'anh_khoi',
+  'manh dung': 'manh_dung',
+  'ai han': 'ai_han',
+};
+
+/**
+ * Normalizes Vietnamese display names like "Hải Đăng" or "Ngọc Huyền" into canonical
+ * VieNeu-TTS-Rust snake_case voice IDs ("hai_dang", "ngoc_huyen"), while preserving
+ * already-canonical IDs or custom cloned voice IDs.
+ */
+export function normalizeVieNeuVoiceId(voice?: string): string {
+  const raw = (voice ?? '').trim();
+  if (!raw) return 'hai_dang';
+  if (/^[a-z0-9_-]+$/i.test(raw)) return raw.toLowerCase();
+  const ascii = raw
+    .replace(/đ/gi, 'd')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  return VIENEU_FRIENDLY_VOICE_MAP[ascii] ?? ascii.replace(/[^a-z0-9]+/g, '_');
+}
+
+/**
+ * Linear 2x streaming upsampler (24kHz -> 48kHz) preserving continuity across chunk boundaries.
+ */
+export function upsample24kTo48kLinear(
+  pcm24k: Int16Array,
+  prevSample = 0,
+): { pcm48k: Int16Array; lastSample: number } {
+  const out = new Int16Array(pcm24k.length * 2);
+  let prev = prevSample;
+  for (let i = 0; i < pcm24k.length; i++) {
+    const cur = pcm24k[i];
+    out[i * 2] = Math.round((prev + cur) * 0.5);
+    out[i * 2 + 1] = cur;
+    prev = cur;
+  }
+  return { pcm48k: out, lastSample: prev };
+}
+
+/**
+ * Generates a short cosine fade-out ramp from `lastSample` to 0 (default 15ms = 720 samples @ 48kHz)
+ * padded to a 960-sample frame so barge-in stops cleanly without an audible DC click.
+ */
+export function createCosineFadeOutFrame(
+  lastSample: number,
+  fadeSamples = 720,
+): Int16Array {
+  const frame = new Int16Array(960);
+  if (lastSample === 0) return frame;
+  const n = Math.max(1, Math.min(960, fadeSamples));
+  for (let i = 0; i < n; i++) {
+    const gain = 0.5 * (1 + Math.cos((Math.PI * (i + 1)) / n));
+    frame[i] = Math.round(lastSample * gain);
+  }
+  return frame;
+}
+
+function applyEdgeFadeIn(frame: Int16Array, rampSamples = 240): Int16Array {
+  const copy = new Int16Array(frame);
+  const n = Math.min(copy.length, rampSamples);
+  for (let i = 0; i < n; i++) {
+    const gain = 0.5 * (1 - Math.cos((Math.PI * i) / n));
+    copy[i] = Math.round(copy[i] * gain);
+  }
+  return copy;
+}
+
+function applyEdgeFadeOut(frame: Int16Array, rampSamples = 240): Int16Array {
+  const copy = new Int16Array(frame);
+  const n = Math.min(copy.length, rampSamples);
+  const start = copy.length - n;
+  for (let i = 0; i < n; i++) {
+    const gain = 0.5 * (1 + Math.cos((Math.PI * (i + 1)) / n));
+    copy[start + i] = Math.round(copy[start + i] * gain);
+  }
+  return copy;
+}
+
+export interface VieNeuRustStreamResult {
+  sampleRate: number;
+  stream: AsyncIterable<Uint8Array>;
+}
 
 export interface AzureOrPiperOptions {
+  vieneuUrl?: string;
   sidecarUrl?: string;
-  ttsProvider?: 'auto' | 'vieneu' | 'edge' | 'azure' | 'piper';
+  ttsProvider?: 'auto' | 'vieneu_rust' | 'vieneu' | 'edge' | 'azure' | 'piper';
   ttsVoice?: string;
+  ttsSpeed?: number;
+  vieneuTimeoutMs?: number;
   sidecarTimeoutMs?: number;
   azureKey?: string;
   azureRegion?: string;
@@ -403,6 +531,11 @@ export interface AzureOrPiperOptions {
   modelsRoot?: string;
   cooldownMs?: number;
   azureTimeoutMs?: number;
+  vieneuRustSynthesize?: (
+    sentence: string,
+    signal: AbortSignal,
+    opts?: SynthesizeRuntimeOptions,
+  ) => Promise<VieNeuRustStreamResult | AsyncIterable<Uint8Array>>;
   sidecarSynthesize?: (
     sentence: string,
     signal: AbortSignal,
@@ -419,17 +552,21 @@ export interface AzureOrPiperOptions {
 
 export class AzureOrPiperTtsEngine {
   private cooldownUntilMs = 0;
-  private lastProvider: TtsProviderId = 'azure_f0';
+  private lastProvider: TtsProviderId = 'vieneu_rust';
+  private degradedFlag = false;
   private readonly piper: PiperTtsFallback | null;
   private readonly cooldownMs: number;
   private readonly azureTimeoutMs: number;
   private readonly sidecarTimeoutMs: number;
+  private readonly vieneuTimeoutMs: number;
   private readonly fillerCache = new Map<string, Int16Array[]>();
+  private readonly microAckCache = new Map<string, Int16Array[]>();
 
   constructor(private readonly options: AzureOrPiperOptions = {}) {
     this.cooldownMs = options.cooldownMs ?? 15 * 60 * 1000;
     this.azureTimeoutMs = options.azureTimeoutMs ?? 3_000;
     this.sidecarTimeoutMs = options.sidecarTimeoutMs ?? 8_000;
+    this.vieneuTimeoutMs = options.vieneuTimeoutMs ?? 12_000;
     this.piper = options.modelsRoot
       ? new PiperTtsFallback(options.modelsRoot)
       : null;
@@ -437,6 +574,10 @@ export class AzureOrPiperTtsEngine {
 
   get activeProvider(): TtsProviderId {
     return this.lastProvider;
+  }
+
+  get lastDegraded(): boolean {
+    return this.degradedFlag;
   }
 
   loadStaticFillerFrames(
@@ -464,51 +605,266 @@ export class AzureOrPiperTtsEngine {
     return frames;
   }
 
+  /**
+   * Returns a natural, voice-matched micro-acknowledgment synthesized via the active neural voice
+   * and cached in RAM per (voice, ackKind) for 0ms latency on subsequent tool turns.
+   * Falls back to pre-baked static filler PCM only when neural synthesis fails.
+   */
+  async getOrSynthesizeMicroAck(
+    kind: MicroAckKind,
+    signal: AbortSignal,
+    runtimeOpts?: SynthesizeRuntimeOptions,
+  ): Promise<Int16Array[]> {
+    const voiceId = normalizeVieNeuVoiceId(
+      runtimeOpts?.voice ?? this.options.ttsVoice,
+    );
+    const cacheKey = `${voiceId}:${kind}`;
+    const cached = this.microAckCache.get(cacheKey);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const phrase = MICRO_ACK_TEXT[kind];
+    const frames: Int16Array[] = [];
+    try {
+      for await (const frame of this.streamSentenceFrames(
+        phrase,
+        signal,
+        runtimeOpts,
+      )) {
+        if (signal.aborted) return [];
+        frames.push(frame);
+      }
+      if (frames.length > 0 && !this.degradedFlag) {
+        this.microAckCache.set(cacheKey, frames);
+        return frames;
+      }
+    } catch {
+      // Fall through cleanly to static filler PCM if available
+    }
+
+    const staticFallbackMap: Record<
+      MicroAckKind,
+      'filler_checking' | 'filler_searching' | 'filler_confirm_needed'
+    > = {
+      ack_ops: 'filler_checking',
+      ack_docs: 'filler_searching',
+      ack_analyze: 'filler_checking',
+      ack_confirm: 'filler_confirm_needed',
+    };
+    const staticFrames = this.loadStaticFillerFrames(staticFallbackMap[kind]);
+    return staticFrames.length > 0 ? staticFrames : frames;
+  }
+
+  /**
+   * Queries VieNeu-TTS-Rust `/v1/voices` for available preset & custom cloned voices.
+   */
+  async listVoices(signal?: AbortSignal): Promise<VieNeuVoicePreset[]> {
+    const baseUrl = (this.options.vieneuUrl ?? '').trim();
+    if (!baseUrl) return [];
+    try {
+      const url = new URL('/v1/voices', baseUrl).toString();
+      const res = await fetch(url, { method: 'GET', signal });
+      if (!res.ok) return [];
+      const data = (await res.json()) as {
+        presets?: Array<Record<string, unknown>>;
+        custom?: Array<Record<string, unknown>>;
+      };
+      const entries = [...(data.presets ?? []), ...(data.custom ?? [])];
+      return entries
+        .filter((e) => typeof e?.id === 'string' && typeof e?.name === 'string')
+        .map((e) => ({
+          id: String(e.id),
+          name: String(e.name),
+          description:
+            typeof e.description === 'string' ? e.description : undefined,
+          gender: typeof e.gender === 'string' ? e.gender : undefined,
+          isDefault: Boolean(e.is_default),
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Streams a single already-curated sentence (e.g. from Cortex v2 `spoken.sentence`)
+   * yielding 20ms 48kHz Int16Array frames immediately as the first PCM chunks arrive!
+   */
+  async *synthesizeSentenceStream(
+    rawSentence: string,
+    signal: AbortSignal,
+    runtimeOpts?: SynthesizeRuntimeOptions,
+  ): AsyncGenerator<Int16Array> {
+    const normalized = normalizeForVietnameseSpeech(rawSentence);
+    if (!normalized || signal.aborted) return;
+    yield* this.streamSentenceFrames(normalized, signal, runtimeOpts);
+  }
+
+  /**
+   * True chunk-level streaming TTS across sentences:
+   * - Sentence 0 yields 20ms frames IMMEDIATELY as PCM chunks arrive from VieNeu-TTS-Rust (zero full-sentence buffering!)
+   * - While sentence i finishes draining, sentence i+1 is prefetched concurrently into a bounded queue for 0ms inter-sentence gap.
+   */
   async *synthesizeStream(
     rawAnswerText: string,
     signal: AbortSignal,
+    runtimeOpts?: SynthesizeRuntimeOptions,
   ): AsyncGenerator<SynthesizedSentenceFrame> {
     const normalized = normalizeForVietnameseSpeech(rawAnswerText);
     const sentences = splitIntoSpeakableSentences(normalized);
     if (sentences.length === 0 || signal.aborted) return;
 
-    // Synthesize sentence 0 first (respecting Azure F0 1-concurrent-request limit & 429 cooldown),
-    // then prefetch sentence i+1 in parallel while yielding sentence i's 20ms playout frames!
-    let nextTask: Promise<Int16Array[]> | null = this.collectSentenceFrames(
-      sentences[0],
-      signal,
-    );
+    const createBufferedIterator = (sentence: string) => {
+      const queue: Int16Array[] = [];
+      let done = false;
+      let err: unknown = null;
+      let wake: (() => void) | null = null;
+      const notify = () => {
+        const fn = wake;
+        wake = null;
+        fn?.();
+      };
 
+      const producer = (async () => {
+        try {
+          for await (const frame of this.streamSentenceFrames(
+            sentence,
+            signal,
+            runtimeOpts,
+          )) {
+            if (signal.aborted) break;
+            queue.push(frame);
+            notify();
+          }
+        } catch (e: unknown) {
+          err = e;
+        } finally {
+          done = true;
+          notify();
+        }
+      })();
+
+      return {
+        async *[Symbol.asyncIterator](): AsyncGenerator<Int16Array> {
+          try {
+            while (true) {
+              if (signal.aborted) return;
+              if (queue.length > 0) {
+                yield queue.shift()!;
+                continue;
+              }
+              if (done) {
+                if (err) {
+                  throw err instanceof Error
+                    ? err
+                    : new Error('TTS stream synthesis failed');
+                }
+                return;
+              }
+              await new Promise<void>((resolve) => {
+                wake = resolve;
+              });
+            }
+          } finally {
+            await producer.catch(() => undefined);
+          }
+        },
+      };
+    };
+
+    let currentStream = createBufferedIterator(sentences[0]);
     for (let i = 0; i < sentences.length; i++) {
       if (signal.aborted) return;
-      const frames = await nextTask!;
-      nextTask =
-        i + 1 < sentences.length
-          ? this.collectSentenceFrames(sentences[i + 1], signal)
-          : null;
-      for (const pcm960 of frames) {
+      let nextStream: ReturnType<typeof createBufferedIterator> | null = null;
+      let yieldedCount = 0;
+      for await (const pcm960 of currentStream) {
         if (signal.aborted) return;
+        // Start prefetching sentence i+1 right after sentence i begins emitting audio!
+        if (yieldedCount === 0 && i + 1 < sentences.length && !nextStream) {
+          nextStream = createBufferedIterator(sentences[i + 1]);
+        }
+        yieldedCount++;
         yield {
           sentence: sentences[i],
           sentenceIndex: i,
           pcm960,
         };
       }
+      if (i + 1 < sentences.length) {
+        currentStream = nextStream ?? createBufferedIterator(sentences[i + 1]);
+      }
     }
   }
 
-  private async collectSentenceFrames(
+  /**
+   * True chunk-streaming synthesizer with defensive RIFF header stripping,
+   * automatic 24kHz -> 48kHz upsampling (for VieNeu v3-Nano), 5ms edge smoothing,
+   * and honest degradation tracking (VieNeu-TTS-Rust -> Legacy Sidecar -> Azure -> Piper).
+   */
+  private async *streamSentenceFrames(
     sentence: string,
     signal: AbortSignal,
-  ): Promise<Int16Array[]> {
+    runtimeOpts?: SynthesizeRuntimeOptions,
+  ): AsyncGenerator<Int16Array> {
+    if (signal.aborted || !sentence.trim()) return;
     const requestedProvider = this.options.ttsProvider ?? 'auto';
+    const vieneuUrl = (this.options.vieneuUrl ?? '').trim();
+    const voice = runtimeOpts?.voice ?? this.options.ttsVoice ?? 'hai_dang';
+    const speed = runtimeOpts?.speed ?? this.options.ttsSpeed ?? 1.0;
+
+    // 1. Primary: VieNeu-TTS-Rust v0.2.1 (OpenAI-compatible chunked PCM stream)
+    const canTryVieNeuRust =
+      (requestedProvider === 'auto' ||
+        requestedProvider === 'vieneu_rust' ||
+        requestedProvider === 'vieneu') &&
+      (Boolean(this.options.vieneuRustSynthesize) || Boolean(vieneuUrl));
+
+    if (canTryVieNeuRust) {
+      let emittedAny = false;
+      try {
+        const result = this.options.vieneuRustSynthesize
+          ? await this.options.vieneuRustSynthesize(sentence, signal, {
+              voice,
+              speed,
+            })
+          : await this.defaultVieNeuRustStream(
+              sentence,
+              vieneuUrl,
+              normalizeVieNeuVoiceId(voice),
+              speed,
+              signal,
+            );
+        const sampleRate = 'sampleRate' in result ? result.sampleRate : 48_000;
+        const byteStream: AsyncIterable<Uint8Array> =
+          'stream' in result ? result.stream : result;
+
+        this.lastProvider = 'vieneu_rust';
+        this.degradedFlag = false;
+        for await (const frame of this.assembleAndSmoothPcmStream(
+          byteStream,
+          sampleRate,
+          signal,
+        )) {
+          emittedAny = true;
+          yield frame;
+        }
+        if (emittedAny || signal.aborted) return;
+      } catch {
+        if (emittedAny || signal.aborted) return;
+        // Fall through cleanly to legacy sidecar / Azure / Piper
+      }
+    }
+
+    // 2. Legacy Python sidecar (backward compatible when JAVIS_AUDIO_SIDECAR_URL is set)
     const sidecarUrl = (this.options.sidecarUrl ?? '').trim();
     const canTrySidecar =
       requestedProvider !== 'azure' &&
       requestedProvider !== 'piper' &&
+      requestedProvider !== 'vieneu_rust' &&
       (Boolean(this.options.sidecarSynthesize) || Boolean(sidecarUrl));
 
     if (canTrySidecar) {
+      let emittedAny = false;
       try {
         let resolvedProviderHeader =
           requestedProvider === 'edge' ? 'edge' : 'vieneu';
@@ -517,8 +873,8 @@ export class AzureOrPiperTtsEngine {
           : await this.defaultSidecarStream(
               sentence,
               sidecarUrl,
-              requestedProvider,
-              this.options.ttsVoice ?? 'Hải Đăng',
+              requestedProvider === 'edge' ? 'edge' : 'auto',
+              voice,
               signal,
               (hdr) => {
                 if (hdr === 'edge' || hdr === 'vieneu') {
@@ -526,26 +882,24 @@ export class AzureOrPiperTtsEngine {
                 }
               },
             );
-        const assembler = new PcmFrameAssembler(960);
-        const frames: Int16Array[] = [];
-        for await (const chunk of byteStream) {
-          if (signal.aborted) return [];
-          frames.push(...assembler.pushChunk(chunk));
+        this.lastProvider =
+          resolvedProviderHeader === 'edge' ? 'sidecar_edge' : 'sidecar_vieneu';
+        this.degradedFlag = Boolean(vieneuUrl);
+        for await (const frame of this.assembleAndSmoothPcmStream(
+          byteStream,
+          48_000,
+          signal,
+        )) {
+          emittedAny = true;
+          yield frame;
         }
-        const tail = assembler.flush();
-        if (tail) frames.push(tail);
-        if (frames.length > 0) {
-          this.lastProvider =
-            resolvedProviderHeader === 'edge'
-              ? 'sidecar_edge'
-              : 'sidecar_vieneu';
-          return frames;
-        }
+        if (emittedAny || signal.aborted) return;
       } catch {
-        // Fall through cleanly to Azure -> Piper
+        if (emittedAny || signal.aborted) return;
       }
     }
 
+    // 3. Azure Neural TTS fallback (honors 429 cooldown)
     const apiKey = (this.options.azureKey ?? '').trim();
     const canTryAzure =
       requestedProvider !== 'piper' &&
@@ -553,46 +907,205 @@ export class AzureOrPiperTtsEngine {
       Date.now() >= this.cooldownUntilMs;
 
     if (canTryAzure) {
+      let emittedAny = false;
       try {
         const byteStream = this.options.azureSynthesize
           ? await this.options.azureSynthesize(sentence, signal)
           : await this.defaultAzureStream(sentence, apiKey, signal);
-        const assembler = new PcmFrameAssembler(960);
-        const frames: Int16Array[] = [];
-        for await (const chunk of byteStream) {
-          if (signal.aborted) return [];
-          frames.push(...assembler.pushChunk(chunk));
+        this.lastProvider = 'azure_f0';
+        this.degradedFlag = Boolean(
+          vieneuUrl || sidecarUrl || requestedProvider === 'vieneu_rust',
+        );
+        for await (const frame of this.assembleAndSmoothPcmStream(
+          byteStream,
+          48_000,
+          signal,
+        )) {
+          emittedAny = true;
+          yield frame;
         }
-        const tail = assembler.flush();
-        if (tail) frames.push(tail);
-        if (frames.length > 0) {
-          this.lastProvider = 'azure_f0';
-          return frames;
-        }
+        if (emittedAny || signal.aborted) return;
       } catch (err: unknown) {
         const status = (err as { statusCode?: number })?.statusCode;
         if (status === 429) {
           this.cooldownUntilMs = Date.now() + this.cooldownMs;
         }
+        if (emittedAny || signal.aborted) return;
       }
     }
 
+    // 4. Final offline safety net: Piper VITS (explicitly marked degraded=true!)
     this.lastProvider = 'piper_fallback';
-    const frames: Int16Array[] = [];
+    this.degradedFlag = requestedProvider !== 'piper';
     if (this.options.fallbackSynthesize) {
       for await (const f of this.options.fallbackSynthesize(sentence, signal)) {
-        if (signal.aborted) return [];
-        frames.push(f);
+        if (signal.aborted) return;
+        yield f;
       }
-      return frames;
+      return;
     }
     if (this.piper) {
       for await (const f of this.piper.synthesize48kFrames(sentence, signal)) {
-        if (signal.aborted) return [];
-        frames.push(f);
+        if (signal.aborted) return;
+        yield f;
       }
     }
-    return frames;
+  }
+
+  /**
+   * Streams arbitrary raw PCM byte chunks into exact 960-sample 48kHz Int16Array frames:
+   * - Defensively strips a 44-byte RIFF WAV header if present on chunk 0.
+   * - Upsamples 24kHz -> 48kHz seamlessly when using VieNeu v3-Nano.
+   * - Applies gentle 5ms fade-in on frame 0 and 5ms fade-out on final frame to prevent audio pops.
+   */
+  private async *assembleAndSmoothPcmStream(
+    byteStream: AsyncIterable<Uint8Array>,
+    sampleRate: number,
+    signal: AbortSignal,
+  ): AsyncGenerator<Int16Array> {
+    const is24k = sampleRate === 24_000;
+    const rawAssembler = new PcmFrameAssembler(is24k ? 480 : 960);
+    let headerChecked = false;
+    let headerPrefix = Buffer.alloc(0);
+    let prevSample24k = 0;
+    let isFirstOutFrame = true;
+    let pendingFrame: Int16Array | null = null;
+
+    const to48kFrame = (rawFrame: Int16Array): Int16Array => {
+      if (!is24k) return rawFrame;
+      const { pcm48k, lastSample } = upsample24kTo48kLinear(
+        rawFrame,
+        prevSample24k,
+      );
+      prevSample24k = lastSample;
+      return pcm48k;
+    };
+
+    for await (const rawChunk of byteStream) {
+      if (signal.aborted) return;
+      if (!rawChunk || rawChunk.byteLength === 0) continue;
+
+      let chunk: Uint8Array = rawChunk;
+      if (!headerChecked) {
+        headerPrefix = Buffer.concat([headerPrefix, Buffer.from(rawChunk)]);
+        if (headerPrefix.byteLength < 4) {
+          continue;
+        }
+        const isRiff = headerPrefix.subarray(0, 4).toString('ascii') === 'RIFF';
+        if (isRiff) {
+          if (headerPrefix.byteLength < 44) {
+            continue;
+          }
+          chunk = headerPrefix.subarray(44);
+        } else {
+          chunk = headerPrefix;
+        }
+        headerChecked = true;
+        headerPrefix = Buffer.alloc(0);
+        if (chunk.byteLength === 0) continue;
+      }
+
+      const assembled = rawAssembler.pushChunk(chunk);
+      for (const f of assembled) {
+        if (signal.aborted) return;
+        const frame48k = to48kFrame(f);
+        if (pendingFrame) {
+          yield pendingFrame;
+        }
+        if (isFirstOutFrame) {
+          pendingFrame = applyEdgeFadeIn(frame48k);
+          isFirstOutFrame = false;
+        } else {
+          pendingFrame = frame48k;
+        }
+      }
+    }
+
+    if (!headerChecked && headerPrefix.byteLength > 0 && !signal.aborted) {
+      for (const f of rawAssembler.pushChunk(headerPrefix)) {
+        const frame48k = to48kFrame(f);
+        if (pendingFrame) yield pendingFrame;
+        pendingFrame = isFirstOutFrame ? applyEdgeFadeIn(frame48k) : frame48k;
+        isFirstOutFrame = false;
+      }
+    }
+
+    const tail = rawAssembler.flush();
+    if (tail && !signal.aborted) {
+      const tail48k = to48kFrame(tail);
+      if (pendingFrame) yield pendingFrame;
+      pendingFrame = isFirstOutFrame ? applyEdgeFadeIn(tail48k) : tail48k;
+    }
+
+    if (pendingFrame && !signal.aborted) {
+      yield applyEdgeFadeOut(pendingFrame);
+    }
+  }
+
+  private async defaultVieNeuRustStream(
+    sentence: string,
+    vieneuUrl: string,
+    voiceId: string,
+    speed: number,
+    outerSignal: AbortSignal,
+  ): Promise<VieNeuRustStreamResult> {
+    const url = new URL('/v1/audio/speech', vieneuUrl).toString();
+    const timeoutCtrl = new AbortController();
+    const onOuterAbort = () => timeoutCtrl.abort();
+    outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    const timer = setTimeout(() => timeoutCtrl.abort(), this.vieneuTimeoutMs);
+
+    try {
+      const clampedSpeed = Math.max(0.75, Math.min(1.35, Number(speed) || 1.0));
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'tts-1-hd',
+          voice: voiceId,
+          input: sentence,
+          response_format: 'pcm',
+          stream: true,
+          ...(Math.abs(clampedSpeed - 1.0) > 0.01
+            ? { speed: clampedSpeed }
+            : {}),
+        }),
+        signal: timeoutCtrl.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok || !res.body) {
+        const err = new Error(`VieNeu-TTS-Rust HTTP ${res.status}`) as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = res.status;
+        throw err;
+      }
+      const contentType = res.headers.get('content-type') ?? '';
+      const rateMatch = /rate=(\d+)/i.exec(contentType);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : 48_000;
+      const reader = res.body.getReader();
+      return {
+        sampleRate,
+        stream: {
+          async *[Symbol.asyncIterator]() {
+            try {
+              while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (value && value.length > 0) yield value;
+              }
+            } finally {
+              outerSignal.removeEventListener('abort', onOuterAbort);
+              reader.releaseLock();
+            }
+          },
+        },
+      };
+    } catch (err) {
+      clearTimeout(timer);
+      outerSignal.removeEventListener('abort', onOuterAbort);
+      throw err;
+    }
   }
 
   private async defaultAzureStream(

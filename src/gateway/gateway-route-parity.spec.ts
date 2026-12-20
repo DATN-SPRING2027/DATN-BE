@@ -30,6 +30,8 @@ const INTENTIONALLY_EXCLUDED_INTERNAL_ROUTES: Readonly<Record<string, string>> =
   {
     'POST internal/meetings/:meetingId/javis/ask':
       'Loopback-only Javis voice worker bridge guarded by JAVIS_WORKER_SECRET.',
+    'POST internal/meetings/:meetingId/javis/evaluate-turn':
+      'Loopback-only Javis MeetingAttentionBrain bridge guarded by JAVIS_WORKER_SECRET.',
     'GET internal/mcp':
       'Internal MCP alias excluded from api/v1 prefix; public route is GET mcp.',
     'POST internal/mcp':

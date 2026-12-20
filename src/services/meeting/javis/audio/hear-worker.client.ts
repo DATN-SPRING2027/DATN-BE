@@ -13,6 +13,10 @@ export interface HearWorkerUtteranceEvent {
   priority: boolean;
   decodeMs: number;
   queueWaitMs: number;
+  overlappedWith?: string[];
+  sttConfidence?: number;
+  sttProvider?: string;
+  sttDegraded?: boolean;
 }
 
 export interface HearWorkerOnsetEvent {
@@ -137,6 +141,19 @@ export class HearWorkerClient {
       sessionId,
       participantIdentity,
       awake,
+    } satisfies HearWorkerInbound);
+  }
+
+  setSessionLexicon(
+    sessionId: string,
+    lexicon: { prompt?: string; keyterms?: string[] },
+  ): void {
+    if (this.closed) return;
+    this.worker.postMessage({
+      type: 'set_lexicon',
+      sessionId,
+      prompt: lexicon.prompt,
+      keyterms: lexicon.keyterms,
     } satisfies HearWorkerInbound);
   }
 

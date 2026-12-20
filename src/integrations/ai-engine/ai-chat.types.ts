@@ -367,6 +367,17 @@ function nonNegativeInt(value: unknown): number {
   return 0;
 }
 
+export function isOperationalSagCitation(raw: unknown): boolean {
+  if (!isRecord(raw)) return false;
+  const hasOperationalTag =
+    raw.provenance === 'operational_live' || raw.kind === 'operational';
+  return (
+    hasOperationalTag &&
+    typeof raw.ref === 'string' &&
+    /^R\d+$/i.test(raw.ref.trim())
+  );
+}
+
 export function mapSagCitation(raw: unknown): AiChatCitationDto | null {
   if (!isRecord(raw)) return null;
   const number = positiveInt(raw.n ?? raw.number);
@@ -1095,13 +1106,13 @@ export function mapSagMessage(raw: unknown): AiChatMessageDto | null {
     rawCitationsList !== undefined &&
     rawCitationsList !== null &&
     !Array.isArray(rawCitationsList);
-  const mappedCitationsRaw = Array.isArray(rawCitationsList)
-    ? rawCitationsList.map(mapSagCitation)
+  const nonOperationalRawCitations = Array.isArray(rawCitationsList)
+    ? rawCitationsList.filter((item) => !isOperationalSagCitation(item))
     : [];
+  const mappedCitationsRaw = nonOperationalRawCitations.map(mapSagCitation);
   const hasMalformedCitations =
     hasInvalidCitationsType ||
-    (Array.isArray(rawCitationsList) &&
-      rawCitationsList.length > 0 &&
+    (nonOperationalRawCitations.length > 0 &&
       mappedCitationsRaw.some((item) => item === null));
   const citations = mappedCitationsRaw.filter(
     (item): item is AiChatCitationDto => item !== null,
@@ -1243,13 +1254,14 @@ export function mapSagSharedAnswer(raw: unknown): AiChatSharedAnswerDto | null {
     rawSharedCitations !== undefined &&
     rawSharedCitations !== null &&
     !Array.isArray(rawSharedCitations);
-  const mappedSharedCitationsRaw = Array.isArray(rawSharedCitations)
-    ? rawSharedCitations.map(mapSagCitation)
+  const nonOperationalSharedCitations = Array.isArray(rawSharedCitations)
+    ? rawSharedCitations.filter((item) => !isOperationalSagCitation(item))
     : [];
+  const mappedSharedCitationsRaw =
+    nonOperationalSharedCitations.map(mapSagCitation);
   const hasMalformedSharedCitations =
     hasInvalidSharedCitationsType ||
-    (Array.isArray(rawSharedCitations) &&
-      rawSharedCitations.length > 0 &&
+    (nonOperationalSharedCitations.length > 0 &&
       mappedSharedCitationsRaw.some((item) => item === null));
   const citations = mappedSharedCitationsRaw.filter(
     (item): item is AiChatCitationDto => item !== null,

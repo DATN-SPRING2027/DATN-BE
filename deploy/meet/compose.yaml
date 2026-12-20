@@ -27,15 +27,32 @@ services:
       - "127.0.0.1:7881:7881/tcp"
       - "127.0.0.1:7882:7882/udp"
 
+  vieneu-tts:
+    image: ghcr.io/vuisme/vieneu-tts-rust:latest
+    cpus: 4.0
+    mem_limit: 1200m
+    environment:
+      VIENEU_BACKEND: "${VIENEU_BACKEND:-candle}"
+      VIENEU_MODEL: "${VIENEU_MODEL:-q8}"
+      VIENEU_IDLE_TIMEOUT: "${VIENEU_IDLE_TIMEOUT:-0}"
+      # Pin to physical P-cores on Intel hybrid CPUs (prevents E-core contention; measured ~3.5x faster RTF)
+      RAYON_NUM_THREADS: "${VIENEU_RAYON_THREADS:-4}"
+    ports:
+      - "127.0.0.1:${VIENEU_TTS_PORT:-8085}:8080/tcp"
+    volumes:
+      - "${VIENEU_HOST_MODELS_DIR:-../../.data/vieneu-models}:/app/models"
+      - "${VIENEU_HOST_VOICES_DIR:-../../.data/vieneu-voices}:/app/voices"
+
   javis:
     build:
       context: ../..
       dockerfile: deploy/meet/Dockerfile.javis
     depends_on:
       - livekit
-    cpus: 0.8
-    mem_limit: 768m
-    memswap_limit: 768m
+      - vieneu-tts
+    cpus: 1.5
+    mem_limit: 1024m
+    memswap_limit: 1024m
     environment:
       LIVEKIT_URL: "${LIVEKIT_URL:-ws://127.0.0.1:7880}"
       JAVIS_WORKER_HOST: "127.0.0.1"
@@ -45,6 +62,14 @@ services:
       JAVIS_BRAIN_ENABLED: "${JAVIS_BRAIN_ENABLED:-true}"
       JAVIS_MODELS_ROOT: "/opt/continuum/javis-models"
       JAVIS_BE_INTERNAL_URL: "${JAVIS_BE_INTERNAL_URL:-http://127.0.0.1:3001}"
+      JAVIS_VIENEU_URL: "${JAVIS_VIENEU_URL:-http://127.0.0.1:8085}"
+      JAVIS_TTS_PROVIDER: "${JAVIS_TTS_PROVIDER:-auto}"
+      JAVIS_TTS_VOICE: "${JAVIS_TTS_VOICE:-hai_dang}"
+      JAVIS_TTS_SPEED: "${JAVIS_TTS_SPEED:-1.0}"
+      JAVIS_STT_PROVIDER: "${JAVIS_STT_PROVIDER:-auto}"
+      JAVIS_STT_URL: "${JAVIS_STT_URL:-http://127.0.0.1:7891}"
+      JAVIS_GROQ_API_KEY: "${JAVIS_GROQ_API_KEY:-}"
+      JAVIS_DEEPGRAM_API_KEY: "${JAVIS_DEEPGRAM_API_KEY:-}"
       AZURE_SPEECH_KEY: "${AZURE_SPEECH_KEY:-}"
       AZURE_SPEECH_REGION: "${AZURE_SPEECH_REGION:-southeastasia}"
       AZURE_SPEECH_VOICE: "${AZURE_SPEECH_VOICE:-vi-VN-HoaiMyNeural}"

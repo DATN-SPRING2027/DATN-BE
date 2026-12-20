@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AzureOrPiperTtsEngine,
+  createCosineFadeOutFrame,
   extractSpokenBrief,
   normalizeForVietnameseSpeech,
+  normalizeVieNeuVoiceId,
   PcmFrameAssembler,
   PiperTtsFallback,
   splitIntoSpeakableSentences,
+  upsample24kTo48kLinear,
 } from './speak-pipeline';
 
 describe('Phase V3 Speak Pipeline & Observation Gates (O3.1 - O3.6)', () => {
@@ -179,5 +182,122 @@ describe('Phase V3 Speak Pipeline & Observation Gates (O3.1 - O3.6)', () => {
     }
     expect(out).toHaveLength(1);
     expect(engine.activeProvider).toBe('sidecar_vieneu');
+  });
+
+  it('Meet AI v2 P1: yields first 48kHz frame BEFORE HTTP stream ends (true chunk streaming), strips RIFF, upsamples 24kHz, and caches VieNeu micro-acks', async () => {
+    expect(normalizeVieNeuVoiceId('Hải Đăng')).toBe('hai_dang');
+    expect(normalizeVieNeuVoiceId('Ngọc Huyền')).toBe('ngoc_huyen');
+    expect(normalizeVieNeuVoiceId('custom_brand_v1')).toBe('custom_brand_v1');
+
+    // Verify 24kHz -> 48kHz upsampling doubles frame count smoothly
+    const in24 = new Int16Array([0, 1000, 2000, 1000]);
+    const up = upsample24kTo48kLinear(in24, 0);
+    expect(up.pcm48k).toHaveLength(8);
+    expect(up.pcm48k[1]).toBe(0);
+    expect(up.pcm48k[2]).toBe(500);
+    expect(up.pcm48k[3]).toBe(1000);
+
+    // Verify 15ms cosine fade-out starts near lastSample and decays cleanly to 0
+    const fade = createCosineFadeOutFrame(10_000, 720);
+    expect(fade).toHaveLength(960);
+    expect(fade[0]).toBeGreaterThan(9_900);
+    expect(fade[719]).toBe(0);
+    expect(fade[959]).toBe(0);
+
+    // True chunk-streaming gate: frame 0 MUST yield BEFORE chunk 2 is released!
+    let releaseChunk2!: () => void;
+    const chunk2Gate = new Promise<void>((r) => {
+      releaseChunk2 = r;
+    });
+    let chunk2Emitted = false;
+    const frameBytes = Buffer.alloc(1920 * 2, 12); // 2 full 960-sample frames (so pendingFrame emits frame 0 right away!)
+
+    const streamEngine = new AzureOrPiperTtsEngine({
+      ttsProvider: 'vieneu_rust',
+      ttsVoice: 'Hải Đăng',
+      vieneuRustSynthesize: () =>
+        Promise.resolve({
+          sampleRate: 48_000,
+          stream: {
+            async *[Symbol.asyncIterator]() {
+              // Chunk 1 with defensive 44-byte RIFF header + 2 frames
+              const riff = Buffer.alloc(44);
+              riff.write('RIFF', 0, 'ascii');
+              yield Buffer.concat([riff, frameBytes]);
+              await chunk2Gate;
+              chunk2Emitted = true;
+              yield Buffer.alloc(1920, 8);
+            },
+          },
+        }),
+    });
+
+    const iter = streamEngine.synthesizeSentenceStream(
+      'Dự án đang đúng tiến độ.',
+      new AbortController().signal,
+    );
+    const first = await iter.next();
+    expect(first.done).toBe(false);
+    expect((first.value as Int16Array | undefined)?.length).toBe(960);
+    // CRITICAL: first audio frame arrived BEFORE chunk 2 was even released!
+    expect(chunk2Emitted).toBe(false);
+    expect(streamEngine.activeProvider).toBe('vieneu_rust');
+    expect(streamEngine.lastDegraded).toBe(false);
+
+    releaseChunk2();
+    const rest: Int16Array[] = [];
+    for await (const f of iter) rest.push(f);
+    expect(rest.length).toBe(2); // 1 remaining from chunk 1 + 1 from chunk 2
+
+    // 24kHz VieNeu Nano upsampling + micro-ack RAM caching
+    let nanoCalls = 0;
+    const nanoEngine = new AzureOrPiperTtsEngine({
+      ttsProvider: 'vieneu_rust',
+      ttsVoice: 'minh_quan',
+      vieneuRustSynthesize: () => {
+        nanoCalls++;
+        return Promise.resolve({
+          sampleRate: 24_000,
+          stream: {
+            async *[Symbol.asyncIterator]() {
+              await Promise.resolve();
+              yield Buffer.alloc(960, 5); // 480 samples @ 24kHz -> 960 samples @ 48kHz!
+            },
+          },
+        });
+      },
+    });
+    const ack1 = await nanoEngine.getOrSynthesizeMicroAck(
+      'ack_ops',
+      new AbortController().signal,
+    );
+    const ack2 = await nanoEngine.getOrSynthesizeMicroAck(
+      'ack_ops',
+      new AbortController().signal,
+    );
+    expect(nanoCalls).toBe(1); // 2nd call hit RAM cache!
+    expect(ack1).toHaveLength(1);
+    expect(ack1[0]).toHaveLength(960);
+    expect(ack2).toBe(ack1);
+
+    // Honest degradation flag when falling back to Piper
+    const degradedEngine = new AzureOrPiperTtsEngine({
+      ttsProvider: 'vieneu_rust',
+      vieneuRustSynthesize: () => Promise.reject(new Error('rust down')),
+      fallbackSynthesize: async function* () {
+        await Promise.resolve();
+        yield new Int16Array(960).fill(500);
+      },
+    });
+    const degradedFrames: Int16Array[] = [];
+    for await (const f of degradedEngine.synthesizeSentenceStream(
+      'Kiểm tra dự phòng.',
+      new AbortController().signal,
+    )) {
+      degradedFrames.push(f);
+    }
+    expect(degradedFrames).toHaveLength(1);
+    expect(degradedEngine.activeProvider).toBe('piper_fallback');
+    expect(degradedEngine.lastDegraded).toBe(true);
   });
 });
