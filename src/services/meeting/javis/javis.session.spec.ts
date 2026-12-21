@@ -26,14 +26,23 @@ jest.mock('@livekit/rtc-node', () => ({
   AudioSource: jest.fn(),
   LocalAudioTrack: { createAudioTrack: jest.fn() },
   TrackPublishOptions: jest.fn(),
-  TrackSource: { SOURCE_MICROPHONE: 1 },
+  TrackSource: {
+    SOURCE_MICROPHONE: 1,
+    SOURCE_SCREENSHARE: 3,
+    SOURCE_SCREENSHARE_AUDIO: 4,
+  },
   TrackKind: { KIND_AUDIO: 1, KIND_VIDEO: 2 },
   RoomEvent: {
     TrackPublished: 'trackPublished',
+    TrackUnpublished: 'trackUnpublished',
     TrackSubscribed: 'trackSubscribed',
     TrackUnsubscribed: 'trackUnsubscribed',
+    ParticipantConnected: 'participantConnected',
     ParticipantDisconnected: 'participantDisconnected',
+    ParticipantAttributesChanged: 'participantAttributesChanged',
     DataReceived: 'dataReceived',
+    Reconnecting: 'reconnecting',
+    Reconnected: 'reconnected',
     Disconnected: 'disconnected',
   },
 }));
@@ -73,6 +82,9 @@ function fixture() {
     connected: false,
     respond: jest.fn(),
     receiveAudio: jest.fn(),
+    receiveMeetingChat: jest.fn(),
+    syncRoomSignals: jest.fn(),
+    syncRoomParticipants: jest.fn(),
     close: jest.fn().mockResolvedValue(undefined),
   };
   const onClosed = jest.fn();
@@ -251,6 +263,93 @@ describe('Javis transport lifecycle', () => {
     expect(f.room.localParticipant.unpublishTrack).toHaveBeenCalledWith(
       'track-id',
     );
+  });
+
+  it('Meet AI v2 P1: ignores SOURCE_SCREEN_SHARE_AUDIO, forwards meeting.chat.v1 & room signals, and applies 15ms soft fade-out on barge-in', async () => {
+    const f = fixture();
+    await f.session.connect();
+    const userId = `user:${'b'.repeat(24)}`;
+
+    // 1. Screen-share tab audio MUST NOT be subscribed!
+    const subscribeScreenAudio = jest.fn();
+    const published = f.handlers.get(RoomEvent.TrackPublished)!;
+    published(
+      {
+        kind: TrackKind.KIND_AUDIO,
+        source: 4,
+        setSubscribed: subscribeScreenAudio,
+      },
+      { identity: userId, name: 'Thắng' },
+    );
+    expect(subscribeScreenAudio).not.toHaveBeenCalled();
+
+    // 2. Screen-share video publication updates activeScreenSharer signal
+    published(
+      { kind: TrackKind.KIND_VIDEO, source: 3, setSubscribed: jest.fn() },
+      { identity: userId, name: 'Thắng' },
+    );
+    expect(f.brain.syncRoomSignals).toHaveBeenLastCalledWith({
+      activeScreenSharer: { identity: userId, name: 'Thắng' },
+      raisedHands: [],
+    });
+
+    // 3. Meeting text chat topic is forwarded into brain context
+    const onData = f.handlers.get(RoomEvent.DataReceived)!;
+    const chatPacket = new TextEncoder().encode(
+      JSON.stringify({
+        id: 'chat-1',
+        content: 'Link tài liệu KMS: https://example.test/kms',
+        sentAt: 1700000000000,
+      }),
+    );
+    onData(
+      chatPacket,
+      { identity: userId, name: 'Thắng' },
+      undefined,
+      'meeting.chat.v1',
+    );
+    expect(f.brain.receiveMeetingChat).toHaveBeenCalledWith({
+      participantIdentity: userId,
+      participantName: 'Thắng',
+      messageId: 'chat-1',
+      content: 'Link tài liệu KMS: https://example.test/kms',
+      sentAt: 1700000000000,
+    });
+
+    // 4. Barge-in stopSpeaking emits a 15ms cosine fade-out frame after clearQueue
+    const abortCtrl = new AbortController();
+    let hold!: () => void;
+    async function* longUtterance() {
+      yield new Int16Array(960).fill(8000);
+      await new Promise<void>((r) => {
+        hold = r;
+      });
+    }
+    const speakPromise = f.session.speakFrames(
+      longUtterance(),
+      abortCtrl.signal,
+    );
+    await settle();
+    const callsBeforeStop = f.source.captureFrame.mock.calls.length;
+    abortCtrl.abort();
+    hold();
+    await speakPromise;
+    expect(f.source.clearQueue).toHaveBeenCalled();
+    expect(f.source.captureFrame.mock.calls.length).toBeGreaterThan(
+      callsBeforeStop,
+    );
+    const fadeArgs = f.source.captureFrame.mock.calls.at(-1) as
+      [AudioFrame] | undefined;
+    const fadeCall = fadeArgs?.[0];
+    expect(fadeCall?.data[0]).toBeGreaterThan(7900);
+    expect(fadeCall?.data[719]).toBe(0);
+
+    // 5. Reconnected event does NOT close the session
+    const onReconnected = f.handlers.get(RoomEvent.Reconnected)!;
+    onReconnected();
+    expect(f.session.snapshot().connected).toBe(true);
+
+    await f.session.close();
   });
 });
 

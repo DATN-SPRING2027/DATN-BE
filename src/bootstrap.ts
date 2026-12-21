@@ -58,7 +58,7 @@ const mcpPermissiveJsonParser = express.json({ strict: false, limit: '28mb' });
 // GatewayModule never mounts MeetingJavisInternalController, so both paths still
 // return 404 on Gateway; Monolith enforces strict loopback + worker secret auth.
 const DEPRECATED_MONOLITH_JAVIS_ASK_RE =
-  /^\/api\/v1(\/internal\/meetings\/[^/?#]+\/javis\/ask)\/?(\?.*)?$/;
+  /^\/api\/v1(\/internal\/meetings\/[^/?#]+\/javis\/(?:ask|evaluate-turn))\/?(\?.*)?$/;
 
 function legacyMonolithJavisCallbackAliasMiddleware(
   req: Request,
@@ -163,6 +163,10 @@ export function configureApplication(
       { path: 'internal/mcp', method: RequestMethod.ALL },
       {
         path: 'internal/meetings/:meetingId/javis/ask',
+        method: RequestMethod.POST,
+      },
+      {
+        path: 'internal/meetings/:meetingId/javis/evaluate-turn',
         method: RequestMethod.POST,
       },
     ],

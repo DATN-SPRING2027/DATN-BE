@@ -11,6 +11,23 @@ export interface JavisRollingUtterance {
   speakerName: string;
   timestampIso: string;
   text: string;
+  source?: 'voice' | 'chat';
+  startedAtMs?: number;
+  endedAtMs?: number;
+  overlappedWith?: string[];
+}
+
+export interface JavisMeetingChatInput {
+  participantIdentity: string;
+  participantName?: string;
+  messageId: string;
+  content: string;
+  sentAt: number;
+}
+
+export interface JavisRoomSignals {
+  activeScreenSharer?: { identity: string; name?: string } | null;
+  raisedHands: Array<{ identity: string; name?: string }>;
 }
 
 export interface JavisPendingProposal {
@@ -79,6 +96,8 @@ export interface JavisBrainPort {
   /** Consume synchronously or copy only into a bounded processor-owned buffer. */
   receiveAudio(input: JavisAudioInput): void;
   receiveDataCommand?(input: JavisCommandDataInput): void;
+  receiveMeetingChat?(input: JavisMeetingChatInput): void;
+  syncRoomSignals?(signals: JavisRoomSignals): void;
   removeParticipant?(participantIdentity: string): void;
   syncRoomParticipants?(
     participants: Array<{ identity: string; name?: string }>,

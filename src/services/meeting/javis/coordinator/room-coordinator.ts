@@ -187,6 +187,8 @@ export interface RollingUtteranceEntry {
   speakerName: string;
   timestampIso: string;
   text: string;
+  source?: 'voice' | 'chat';
+  overlappedWith?: string[];
 }
 
 export class RollingContextBuffer {
@@ -209,6 +211,10 @@ export class RollingContextBuffer {
       speakerName: input.speakerName,
       timestampIso: input.timestampIso,
       text: text.slice(0, 600),
+      ...(input.source ? { source: input.source } : {}),
+      ...(input.overlappedWith && input.overlappedWith.length > 0
+        ? { overlappedWith: [...input.overlappedWith] }
+        : {}),
     };
     this.items.push(entry);
     this.totalChars += entry.text.length;
@@ -415,6 +421,64 @@ export class AzureCommandRefiner {
   }
 }
 
+export type PresenceMode =
+  'ACTIVE_COHOST' | 'ON_DEMAND_MENTION' | 'SILENT_SCRIBE' | 'PUSH_TO_TALK';
+
+export type SpeechMode = 'brief' | 'deep' | 'visual_only';
+
+export type AttentionAction =
+  | 'ADDRESS_AI'
+  | 'WAIT_INCOMPLETE'
+  | 'HUMAN_TO_HUMAN'
+  | 'STOP_AI'
+  | 'RESUME_AI'
+  | 'CONFIRM_PROPOSAL'
+  | 'CANCEL_PROPOSAL';
+
+export interface AttentionEvalInput {
+  presenceMode: PresenceMode;
+  roomMode: 'solo' | 'group';
+  participants: string[];
+  activeScreenSharer: string | null;
+  aiState: 'IDLE' | 'SPEAKING' | 'RECENTLY_REPLIED' | 'INTERRUPTED';
+  secondsSinceLastReply: number | null;
+  lastAddressedSpeaker: string | null;
+  hasPendingProposal: boolean;
+  proposalOwnerId: string | null;
+  proposalOwnerName: string | null;
+  proposalSummary: string | null;
+  recentDialogue: Array<{
+    speakerName: string;
+    text: string;
+    source: 'voice' | 'chat' | 'ai';
+    overlappedWith?: string[];
+  }>;
+  pendingBuffer: string | null;
+  actorId: string;
+  speakerName: string;
+  currentUtterance: string;
+  overlappedWith: string[];
+  sttConfidence?: number | null;
+  isPushToTalk: boolean;
+}
+
+export interface AttentionEvalDecision {
+  action: AttentionAction;
+  confidence: number;
+  resolvedQuery: string;
+  speechMode: SpeechMode;
+  needsClarification: boolean;
+  reason: string;
+  degraded?: boolean;
+  latencyMs?: number;
+}
+
+export interface InterruptedTurnState {
+  actorId: string;
+  remainingSpoken: string;
+  expiresAtMs: number;
+}
+
 export interface PendingVoiceProposal {
   proposalId: string;
   actorId: string;
@@ -431,6 +495,20 @@ export interface VoiceCommandRequest {
   samples16k: Float32Array;
   rollingContext: RollingUtteranceEntry[];
   pendingProposal: PendingVoiceProposal | null;
+  speechMode?: SpeechMode;
+  needsClarification?: boolean;
+  attentionLatencyMs?: number;
+}
+
+interface IncompleteTurnBuffer {
+  actorId: string;
+  speakerName: string;
+  textParts: string[];
+  pcmChunks: Float32Array[];
+  lastResolvedQuery: string;
+  speechMode: SpeechMode;
+  merges: number;
+  timer: NodeJS.Timeout;
 }
 
 interface AwakeCollectionState {
@@ -444,12 +522,23 @@ interface AwakeCollectionState {
 export interface RoomVoiceCoordinatorOptions {
   meetingId: string;
   hostActorId: string;
+  presenceMode?: PresenceMode;
   awakeWindowMs?: number;
+  incompleteHoldMs?: number;
   followUpWindowMs?: number;
   bargeInOnsetMs?: number;
   refiner?: AzureCommandRefiner;
+  evaluateAttentionTurn?: (
+    input: AttentionEvalInput,
+  ) => Promise<AttentionEvalDecision>;
   onAwakeStateChange?: (participantIdentity: string, awake: boolean) => void;
   onAwakeChime?: (actorId: string, speakerName: string) => void;
+  onWaitingIncomplete?: (actorId: string, speakerName: string) => void;
+  onResumeInterrupted?: (
+    actorId: string,
+    speakerName: string,
+    remainingSpoken: string,
+  ) => Promise<void> | void;
   onTranscribing?: (actorId: string, speakerName: string) => void;
   onPassiveUtterance?: (actorId: string) => void;
   onConfirmHijackBlocked?: (
@@ -467,12 +556,22 @@ export class RoomVoiceCoordinator {
   private readonly echo = new AcousticEchoFilter(1_500);
   private readonly rolling = new RollingContextBuffer(60, 12_000);
   private readonly awakeByIdentity = new Map<string, AwakeCollectionState>();
+  private readonly incompleteByIdentity = new Map<
+    string,
+    IncompleteTurnBuffer
+  >();
   private readonly roster = new Map<string, string>();
+  private readonly pttActors = new Set<string>();
+  private presenceMode: PresenceMode;
+  private activeScreenSharerName: string | null = null;
   private pendingProposal: PendingVoiceProposal | null = null;
   private readonly pendingPrivateProposals = new Map<
     string,
     PendingVoiceProposal
   >();
+  private interruptedTurn: InterruptedTurnState | null = null;
+  private lastReplyAtMs = 0;
+  private lastAddressedSpeakerName: string | null = null;
   private hijackWarnedForProposalId: string | null = null;
   private hijackBlocked = 0;
 
@@ -481,6 +580,7 @@ export class RoomVoiceCoordinator {
   private isSpeaking = false;
   private queuedNext: (() => Promise<void>) | null = null;
   private readonly awakeWindowMs: number;
+  private readonly incompleteHoldMs: number;
   private readonly followUpWindowMs: number;
   private readonly bargeInOnsetMs: number;
   private humanParticipantCount: number | null = null;
@@ -488,9 +588,103 @@ export class RoomVoiceCoordinator {
   private engagedUntilMs = 0;
 
   constructor(private readonly options: RoomVoiceCoordinatorOptions) {
+    this.presenceMode = options.presenceMode ?? 'ACTIVE_COHOST';
     this.awakeWindowMs = options.awakeWindowMs ?? 5_000;
+    this.incompleteHoldMs = options.incompleteHoldMs ?? 2_000;
     this.followUpWindowMs = options.followUpWindowMs ?? 38_000;
     this.bargeInOnsetMs = options.bargeInOnsetMs ?? 400;
+  }
+
+  getPresenceMode(): PresenceMode {
+    return this.presenceMode;
+  }
+
+  setPresenceMode(mode: PresenceMode): void {
+    this.presenceMode = mode;
+    if (mode === 'SILENT_SCRIBE') {
+      this.abortActiveSpeech();
+      for (const id of [...this.incompleteByIdentity.keys()]) {
+        this.clearIncomplete(id);
+      }
+    }
+  }
+
+  setPushToTalkActive(actorId: string, active: boolean): void {
+    const clean = actorId.trim().toLowerCase();
+    if (!clean) return;
+    if (active) this.pttActors.add(clean);
+    else this.pttActors.delete(clean);
+  }
+
+  setRoomSignals(signals: {
+    activeScreenSharer?: { identity: string; name?: string } | null;
+  }): void {
+    const sharer = signals.activeScreenSharer;
+    if (!sharer) {
+      this.activeScreenSharerName = null;
+      return;
+    }
+    const sharerActorId = this.extractActorId(sharer.identity);
+    this.activeScreenSharerName =
+      sharer.name?.trim() ||
+      (sharerActorId ? (this.roster.get(sharerActorId) ?? null) : null);
+  }
+
+  getActiveScreenSharerName(): string | null {
+    return this.activeScreenSharerName;
+  }
+
+  appendChatMessage(
+    actorId: string,
+    speakerName: string,
+    text: string,
+    sentAtMs = Date.now(),
+  ): void {
+    const cleanId = actorId.trim().toLowerCase();
+    if (!cleanId || !text.trim()) return;
+    if (speakerName.trim()) {
+      this.roster.set(cleanId, speakerName.trim());
+    }
+    this.rolling.append(
+      {
+        actorId: cleanId,
+        speakerName: speakerName.trim() || cleanId,
+        timestampIso: new Date(sentAtMs).toISOString(),
+        text: text.trim(),
+        source: 'chat',
+      },
+      sentAtMs,
+    );
+  }
+
+  setInterruptedSpoken(
+    remainingSpoken: string,
+    actorId: string,
+    ttlMs = 25_000,
+  ): void {
+    const clean = remainingSpoken.trim();
+    if (!clean) {
+      this.interruptedTurn = null;
+      return;
+    }
+    this.interruptedTurn = {
+      actorId,
+      remainingSpoken: clean,
+      expiresAtMs: Date.now() + ttlMs,
+    };
+  }
+
+  getInterruptedSpoken(nowMs = Date.now()): InterruptedTurnState | null {
+    if (this.interruptedTurn && this.interruptedTurn.expiresAtMs <= nowMs) {
+      this.interruptedTurn = null;
+    }
+    return this.interruptedTurn;
+  }
+
+  consumeInterruptedSpoken(nowMs = Date.now()): InterruptedTurnState | null {
+    const current = this.getInterruptedSpoken(nowMs);
+    this.interruptedTurn = null;
+    return current;
   }
 
   setHumanParticipantCount(count: number | null): void {
@@ -660,6 +854,9 @@ export class RoomVoiceCoordinator {
     samples16k: Float32Array;
     startedAt: number;
     endedAt: number;
+    overlappedWith?: string[];
+    sttConfidence?: number;
+    isPushToTalk?: boolean;
   }): Promise<void> {
     const actorId = this.extractActorId(input.participantIdentity);
     if (!actorId) return;
@@ -672,7 +869,34 @@ export class RoomVoiceCoordinator {
     }
 
     this.roster.set(actorId, input.speakerName || actorId);
+    const nowRefMs =
+      input.endedAt >= 1_000_000_000_000 ? input.endedAt : Date.now();
+    const overlappedNames = (input.overlappedWith ?? []).map((id) => {
+      const aid = this.extractActorId(id);
+      return (aid ? this.roster.get(aid) : undefined) ?? id;
+    });
+    const isPtt = Boolean(input.isPushToTalk || this.pttActors.has(actorId));
+    if (this.pttActors.has(actorId)) {
+      this.pttActors.delete(actorId);
+    }
 
+    // ── Meet AI v2 Cognitive Attention Brain Path (replaces regex heuristics!) ──
+    if (this.options.evaluateAttentionTurn) {
+      await this.handleUtteranceWithAttentionBrain({
+        participantIdentity: input.participantIdentity,
+        actorId,
+        speakerName: input.speakerName || actorId,
+        text,
+        samples16k: input.samples16k,
+        nowRefMs,
+        overlappedNames,
+        sttConfidence: input.sttConfidence,
+        isPushToTalk: isPtt,
+      });
+      return;
+    }
+
+    // ── Legacy fallback when no Attention Brain callback is wired ──
     // 2. Check explicit stop phrase from ANY participant during active speech
     const wake = detectWakeWordCommand(text);
     if (wake.matched && wake.isStopCommand) {
@@ -735,8 +959,6 @@ export class RoomVoiceCoordinator {
     }
 
     // 5. Check Wake-Word / Natural Mention trigger
-    const nowRefMs =
-      input.endedAt >= 1_000_000_000_000 ? input.endedAt : Date.now();
     if (wake.matched) {
       // Only interrupt active speech if the current requester or meeting host speaks a new wake command;
       // other participants' wake commands queue politely behind the active turn via single-flight arbiter!
@@ -805,22 +1027,368 @@ export class RoomVoiceCoordinator {
     }
 
     // 7. Passive meeting dialogue -> append to Rolling Context (0 LLM cost)
-    this.options.onPassiveUtterance?.(actorId);
-    const tsMs = nowRefMs;
-    this.rolling.append({
+    this.recordPassive(
       actorId,
-      speakerName: input.speakerName,
-      timestampIso: new Date(tsMs).toISOString(),
+      input.speakerName,
       text,
-    });
+      nowRefMs,
+      overlappedNames,
+    );
+  }
+
+  private recordPassive(
+    actorId: string,
+    speakerName: string,
+    text: string,
+    tsMs: number,
+    overlappedWith: string[] = [],
+  ): void {
+    this.options.onPassiveUtterance?.(actorId);
+    this.rolling.append(
+      {
+        actorId,
+        speakerName,
+        timestampIso: new Date(tsMs).toISOString(),
+        text,
+        source: 'voice',
+        ...(overlappedWith.length > 0 ? { overlappedWith } : {}),
+      },
+      tsMs,
+    );
+  }
+
+  private async handleUtteranceWithAttentionBrain(ctx: {
+    participantIdentity: string;
+    actorId: string;
+    speakerName: string;
+    text: string;
+    samples16k: Float32Array;
+    nowRefMs: number;
+    overlappedNames: string[];
+    sttConfidence?: number;
+    isPushToTalk: boolean;
+  }): Promise<void> {
+    // Stage 0a: SILENT_SCRIBE never speaks aloud
+    if (this.presenceMode === 'SILENT_SCRIBE' && !ctx.isPushToTalk) {
+      this.recordPassive(
+        ctx.actorId,
+        ctx.speakerName,
+        ctx.text,
+        ctx.nowRefMs,
+        ctx.overlappedNames,
+      );
+      return;
+    }
+
+    // Stage 0b: PUSH_TO_TALK room mode ignores open-mic ambient audio
+    if (this.presenceMode === 'PUSH_TO_TALK' && !ctx.isPushToTalk) {
+      this.recordPassive(
+        ctx.actorId,
+        ctx.speakerName,
+        ctx.text,
+        ctx.nowRefMs,
+        ctx.overlappedNames,
+      );
+      return;
+    }
+
+    // Check existing Semantic EOT incomplete turn buffer for this speaker
+    const prevIncomplete = this.incompleteByIdentity.get(
+      ctx.participantIdentity,
+    );
+    const pendingBuffer = prevIncomplete
+      ? prevIncomplete.textParts.join(' ').trim()
+      : null;
+    if (prevIncomplete) {
+      clearTimeout(prevIncomplete.timer);
+      this.incompleteByIdentity.delete(ctx.participantIdentity);
+    }
+
+    // Stage 0c: Explicit Push-to-Talk -> direct ADDRESS_AI at 0ms
+    if (ctx.isPushToTalk) {
+      const mergedText = pendingBuffer
+        ? `${pendingBuffer} ${ctx.text}`.trim()
+        : ctx.text;
+      const mergedPcm = prevIncomplete
+        ? this.concatFloat32([...prevIncomplete.pcmChunks, ctx.samples16k])
+        : ctx.samples16k;
+      await this.dispatchCommand(
+        ctx.actorId,
+        ctx.speakerName,
+        mergedText,
+        mergedPcm,
+        undefined,
+        ctx.nowRefMs,
+        {
+          speechMode: 'brief',
+          needsClarification: Boolean(
+            ctx.sttConfidence !== undefined && ctx.sttConfidence < 0.4,
+          ),
+          attentionLatencyMs: 0,
+        },
+      );
+      return;
+    }
+
+    const activeProp = this.getPendingProposal(ctx.nowRefMs);
+    const roomProp =
+      activeProp && activeProp.scope !== 'PRIVATE' ? activeProp : null;
+    const interrupted = this.getInterruptedSpoken(ctx.nowRefMs);
+    const secsSinceReply =
+      this.lastReplyAtMs > 0
+        ? Math.max(0, (ctx.nowRefMs - this.lastReplyAtMs) / 1000)
+        : null;
+    const aiState: AttentionEvalInput['aiState'] = this.isSpeaking
+      ? 'SPEAKING'
+      : interrupted
+        ? 'INTERRUPTED'
+        : secsSinceReply !== null && secsSinceReply <= 45
+          ? 'RECENTLY_REPLIED'
+          : 'IDLE';
+
+    const recentDialogue = this.rolling
+      .snapshot()
+      .slice(-8)
+      .map((u) => ({
+        speakerName: u.speakerName,
+        text: u.text,
+        source: u.source ?? 'voice',
+        ...(u.overlappedWith ? { overlappedWith: u.overlappedWith } : {}),
+      }));
+
+    const evalFn = this.options.evaluateAttentionTurn;
+    if (!evalFn) return;
+    const tEval = performance.now();
+    let decision: AttentionEvalDecision;
+    try {
+      decision = await evalFn({
+        presenceMode: this.presenceMode,
+        roomMode: this.humanParticipantCount === 1 ? 'solo' : 'group',
+        participants: [...this.roster.values()],
+        activeScreenSharer: this.activeScreenSharerName,
+        aiState,
+        secondsSinceLastReply: secsSinceReply,
+        lastAddressedSpeaker: this.lastAddressedSpeakerName,
+        hasPendingProposal: Boolean(roomProp),
+        proposalOwnerId: roomProp?.actorId ?? null,
+        proposalOwnerName: roomProp
+          ? (this.roster.get(roomProp.actorId) ?? null)
+          : null,
+        proposalSummary: roomProp?.summary ?? null,
+        recentDialogue,
+        pendingBuffer,
+        actorId: ctx.actorId,
+        speakerName: ctx.speakerName,
+        currentUtterance: ctx.text,
+        overlappedWith: ctx.overlappedNames,
+        sttConfidence: ctx.sttConfidence ?? null,
+        isPushToTalk: false,
+      });
+    } catch {
+      // Fail-closed to silence on unexpected error
+      this.recordPassive(
+        ctx.actorId,
+        ctx.speakerName,
+        ctx.text,
+        ctx.nowRefMs,
+        ctx.overlappedNames,
+      );
+      return;
+    }
+    const attentionLatencyMs =
+      decision.latencyMs ?? Math.round(performance.now() - tEval);
+
+    if (decision.action === 'STOP_AI') {
+      this.abortActiveSpeech();
+      this.clearAwake(ctx.participantIdentity);
+      return;
+    }
+
+    if (decision.action === 'RESUME_AI') {
+      const saved = this.consumeInterruptedSpoken(ctx.nowRefMs);
+      if (saved && this.options.onResumeInterrupted) {
+        await this.options.onResumeInterrupted(
+          ctx.actorId,
+          ctx.speakerName,
+          saved.remainingSpoken,
+        );
+      }
+      return;
+    }
+
+    if (
+      decision.action === 'CONFIRM_PROPOSAL' ||
+      decision.action === 'CANCEL_PROPOSAL'
+    ) {
+      if (!roomProp) {
+        this.recordPassive(
+          ctx.actorId,
+          ctx.speakerName,
+          ctx.text,
+          ctx.nowRefMs,
+          ctx.overlappedNames,
+        );
+        return;
+      }
+      // Deterministic Anti-Hijack gate (double-locked on BE in addition to SAG)
+      if (ctx.actorId !== roomProp.actorId) {
+        this.hijackBlocked++;
+        if (this.hijackWarnedForProposalId !== roomProp.proposalId) {
+          this.hijackWarnedForProposalId = roomProp.proposalId;
+          this.options.onConfirmHijackBlocked?.(ctx.actorId, roomProp.actorId);
+        }
+        return;
+      }
+      const consumed = this.consumePendingProposal(roomProp.proposalId);
+      if (!consumed) return;
+      const canonicalReply =
+        decision.action === 'CONFIRM_PROPOSAL' ? 'xác nhận' : 'hủy';
+      await this.dispatchCommand(
+        ctx.actorId,
+        ctx.speakerName,
+        canonicalReply,
+        ctx.samples16k,
+        consumed,
+        ctx.nowRefMs,
+        { speechMode: 'brief', attentionLatencyMs },
+      );
+      return;
+    }
+
+    if (decision.action === 'WAIT_INCOMPLETE') {
+      const nextMerges = (prevIncomplete?.merges ?? 0) + 1;
+      const textParts = prevIncomplete
+        ? [...prevIncomplete.textParts, ctx.text]
+        : [ctx.text];
+      const pcmChunks = prevIncomplete
+        ? [...prevIncomplete.pcmChunks, ctx.samples16k]
+        : [ctx.samples16k];
+      const mergedResolved = (decision.resolvedQuery || '').trim();
+      if (nextMerges > 2) {
+        // Max merges reached -> dispatch if meaningful, else store passively
+        if (mergedResolved) {
+          await this.dispatchCommand(
+            ctx.actorId,
+            ctx.speakerName,
+            mergedResolved,
+            this.concatFloat32(pcmChunks),
+            undefined,
+            ctx.nowRefMs,
+            {
+              speechMode: decision.speechMode ?? 'brief',
+              needsClarification: decision.needsClarification,
+              attentionLatencyMs,
+            },
+          );
+        } else {
+          this.recordPassive(
+            ctx.actorId,
+            ctx.speakerName,
+            textParts.join(' '),
+            ctx.nowRefMs,
+            ctx.overlappedNames,
+          );
+        }
+        return;
+      }
+      this.options.onWaitingIncomplete?.(ctx.actorId, ctx.speakerName);
+      const timer = setTimeout(() => {
+        const buf = this.incompleteByIdentity.get(ctx.participantIdentity);
+        if (!buf) return;
+        this.incompleteByIdentity.delete(ctx.participantIdentity);
+        if (buf.lastResolvedQuery.trim()) {
+          void this.dispatchCommand(
+            buf.actorId,
+            buf.speakerName,
+            buf.lastResolvedQuery.trim(),
+            this.concatFloat32(buf.pcmChunks),
+            undefined,
+            Date.now(),
+            { speechMode: buf.speechMode },
+          );
+        } else {
+          this.recordPassive(
+            buf.actorId,
+            buf.speakerName,
+            buf.textParts.join(' '),
+            Date.now(),
+          );
+        }
+      }, this.incompleteHoldMs);
+      timer.unref?.();
+      this.incompleteByIdentity.set(ctx.participantIdentity, {
+        actorId: ctx.actorId,
+        speakerName: ctx.speakerName,
+        textParts,
+        pcmChunks,
+        lastResolvedQuery: mergedResolved,
+        speechMode: decision.speechMode ?? 'brief',
+        merges: nextMerges,
+        timer,
+      });
+      return;
+    }
+
+    if (decision.action === 'ADDRESS_AI') {
+      const mergedPcm = prevIncomplete
+        ? this.concatFloat32([...prevIncomplete.pcmChunks, ctx.samples16k])
+        : ctx.samples16k;
+      const query =
+        (decision.resolvedQuery || '').trim() ||
+        (pendingBuffer ? `${pendingBuffer} ${ctx.text}`.trim() : ctx.text);
+      if (
+        this.isSpeaking &&
+        (ctx.actorId === this.activeRequesterId ||
+          ctx.actorId === this.options.hostActorId)
+      ) {
+        this.abortActiveSpeech();
+      }
+      await this.dispatchCommand(
+        ctx.actorId,
+        ctx.speakerName,
+        query,
+        mergedPcm,
+        undefined,
+        ctx.nowRefMs,
+        {
+          speechMode: decision.speechMode ?? 'brief',
+          needsClarification: decision.needsClarification,
+          attentionLatencyMs,
+        },
+      );
+      return;
+    }
+
+    // HUMAN_TO_HUMAN (default fail-closed silence) -> passive memory only
+    const fullPassive = pendingBuffer
+      ? `${pendingBuffer} ${ctx.text}`.trim()
+      : ctx.text;
+    this.recordPassive(
+      ctx.actorId,
+      ctx.speakerName,
+      fullPassive,
+      ctx.nowRefMs,
+      ctx.overlappedNames,
+    );
   }
 
   dispose(): void {
     for (const id of [...this.awakeByIdentity.keys()]) {
       this.clearAwake(id);
     }
+    for (const id of [...this.incompleteByIdentity.keys()]) {
+      this.clearIncomplete(id);
+    }
     this.abortActiveSpeech();
     this.queuedNext = null;
+  }
+
+  private clearIncomplete(participantIdentity: string): void {
+    const st = this.incompleteByIdentity.get(participantIdentity);
+    if (st) {
+      clearTimeout(st.timer);
+      this.incompleteByIdentity.delete(participantIdentity);
+    }
   }
 
   private clearAwake(participantIdentity: string): void {
@@ -877,11 +1445,17 @@ export class RoomVoiceCoordinator {
     samples16k: Float32Array,
     explicitPendingProposal?: PendingVoiceProposal | null,
     utteranceRefMs = Date.now(),
+    extra?: {
+      speechMode?: SpeechMode;
+      needsClarification?: boolean;
+      attentionLatencyMs?: number;
+    },
   ): Promise<void> {
     let finalCommand = rawCommandText;
     if (
       this.options.refiner &&
       samples16k.length > 0 &&
+      !this.options.evaluateAttentionTurn &&
       !classifySpokenConfirmation(rawCommandText)
     ) {
       this.options.onTranscribing?.(actorId, speakerName);
@@ -899,6 +1473,7 @@ export class RoomVoiceCoordinator {
       speakerName,
       timestampIso: new Date().toISOString(),
       text: finalCommand,
+      source: 'voice',
     });
 
     const req: VoiceCommandRequest = {
@@ -912,6 +1487,9 @@ export class RoomVoiceCoordinator {
         explicitPendingProposal !== undefined
           ? explicitPendingProposal
           : this.getPendingProposal(),
+      speechMode: extra?.speechMode,
+      needsClarification: extra?.needsClarification,
+      attentionLatencyMs: extra?.attentionLatencyMs,
     };
 
     if (this.activeAbort) {
@@ -941,10 +1519,14 @@ export class RoomVoiceCoordinator {
     this.activeRequesterId = req.actorId;
     try {
       await this.options.onExecuteCommand(req, ctrl.signal);
-      if (!ctrl.signal.aborted && this.followUpWindowMs > 0) {
+      if (!ctrl.signal.aborted) {
         const baseMs = Math.max(utteranceRefMs, Date.now());
-        this.engagedActorId = req.actorId;
-        this.engagedUntilMs = baseMs + this.followUpWindowMs;
+        this.lastReplyAtMs = baseMs;
+        this.lastAddressedSpeakerName = req.speakerName;
+        if (this.followUpWindowMs > 0) {
+          this.engagedActorId = req.actorId;
+          this.engagedUntilMs = baseMs + this.followUpWindowMs;
+        }
       }
     } finally {
       if (this.activeAbort === ctrl) {

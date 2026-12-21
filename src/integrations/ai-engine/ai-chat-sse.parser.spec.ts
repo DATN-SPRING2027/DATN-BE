@@ -601,6 +601,46 @@ describe('transformSagSseStream', () => {
     });
   });
 
+  it('forwards Cortex v2 cognitive tiers (cortex_fast and cortex_deep) and provider usage', async () => {
+    const encoder = new TextEncoder();
+    for (const tier of ['cortex_fast', 'cortex_deep'] as const) {
+      const rawSse =
+        'event: run.completed\n' +
+        'data: ' +
+        JSON.stringify({
+          payload: {
+            message_id: `msg-${tier}`,
+            output: 'Đã xác minh [1].',
+            answer_status: 'answered',
+            cognitive_tier: tier,
+            usage: {
+              requests: 3,
+              input_tokens: 2400,
+              output_tokens: 350,
+              cached_tokens: 0,
+              reasoning_tokens: 0,
+              total_tokens: 2750,
+            },
+            citations: [],
+          },
+        }) +
+        '\n\n';
+      const frames: AiChatSseFrame[] = [];
+      for await (const frame of transformSagSseStream(
+        streamFromByteChunks([encoder.encode(rawSse)]),
+        { threadId: `t-${tier}` },
+      )) {
+        frames.push(frame);
+      }
+      const completed = frames.find((f) => f.event === 'completed');
+      expect(completed?.event).toBe('completed');
+      if (completed?.event === 'completed') {
+        expect(completed.data.cognitiveTier).toBe(tier);
+        expect(completed.data.usage?.totalTokens).toBe(2750);
+      }
+    }
+  });
+
   it('forwards transparent cognitive phases, subTools, refs, and sanitized retryReason without leaking raw exceptions', async () => {
     const encoder = new TextEncoder();
     const rawSse =
@@ -1061,5 +1101,50 @@ describe('transformSagSseStream', () => {
       sessionCitations: [],
     });
     expect(persistedRevoked?.abstentionExplanation).toBeUndefined();
+  });
+
+  it('preserves operational [R#] citations without falsely triggering revokedBySecurityGuard while staying fail-closed on malformed doc citations', async () => {
+    const encoder = new TextEncoder();
+    const opCompleted = encoder.encode(
+      'event: run.completed\n' +
+        'data: {"version":1,"type":"run.completed","run_id":"r-op","sequence":5,"payload":{' +
+        '"output":"Dự án hiện có 4 task đang hoạt động [R1].",' +
+        '"answer_status":"answered",' +
+        '"citations":[{"ref":"R1","provenance":"operational_live","tool":"continuum_list_tasks","summary":"total=4"}],' +
+        '"steps":[{"kind":"tool","name":"execute_code","label":"Truy vấn dữ liệu vận hành dự án","ms":1200,"count":1,"details":{"refs":["R1"]}}]' +
+        '}}\n\n',
+    );
+    const frames: Array<{ event: string; data: Record<string, unknown> }> = [];
+    for await (const frame of transformSagSseStream(
+      streamFromByteChunks([opCompleted]),
+      { threadId: 't-op' },
+    )) {
+      frames.push(frame);
+    }
+    const doneFrame = frames.find((f) => f.event === 'completed');
+    expect(doneFrame).toBeDefined();
+    expect(doneFrame?.data.content).toContain('4 task');
+    expect(doneFrame?.data.answerStatus).toBe('answered');
+    expect(doneFrame?.data.revokedBySecurityGuard).toBeUndefined();
+
+    const persistedOp = mapSagMessage({
+      id: 'msg-op-1',
+      role: 'assistant',
+      content: 'Dự án hiện có 4 task [R1].',
+      status: 'ok',
+      answer_status: 'answered',
+      citations: [
+        {
+          ref: 'R1',
+          provenance: 'operational_live',
+          tool: 'continuum_list_tasks',
+        },
+      ],
+      steps: [],
+      created_at: '2026-12-20T00:00:00Z',
+    });
+    expect(persistedOp?.answerStatus).toBe('answered');
+    expect(persistedOp?.revokedBySecurityGuard).toBeUndefined();
+    expect(persistedOp?.content).toContain('4 task');
   });
 });
