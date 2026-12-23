@@ -280,6 +280,52 @@ describe('Gateway parity routes forwarding (G28-2, G28-3, G28-4)', () => {
         .get('/api/v1/iam/projects/member-candidates?search=thang')
         .set('Authorization', 'Bearer manager-jwt')
         .expect(200);
+      await request(server)
+        .get('/api/v1/ai-chat/projects/507f1f77bcf86cd799439022/ai-features')
+        .set('Authorization', 'Bearer member-jwt')
+        .expect(200);
+      await request(server)
+        .post(
+          '/api/v1/ai-chat/projects/507f1f77bcf86cd799439022/knowledge-search',
+        )
+        .set('Authorization', 'Bearer member-jwt')
+        .send({ query: 'retry policy' })
+        .expect(200);
+      await request(server)
+        .post(
+          '/api/v1/ai-chat/projects/507f1f77bcf86cd799439022/knowledge-search/resolve-source',
+        )
+        .set('Authorization', 'Bearer member-jwt')
+        .send({ sourceRef: 'ref-1' })
+        .expect(200);
+      await request(server)
+        .get(
+          '/api/v1/ai-chat/projects/507f1f77bcf86cd799439022/tasks/507f1f77bcf86cd799439033/assistant/context',
+        )
+        .set('Authorization', 'Bearer member-jwt')
+        .expect(200);
+      await request(server)
+        .post(
+          '/api/v1/ai-chat/projects/507f1f77bcf86cd799439022/tasks/507f1f77bcf86cd799439033/assistant',
+        )
+        .set('Authorization', 'Bearer member-jwt')
+        .send({ question: 'What is the status?' })
+        .expect(200);
+      await request(server)
+        .post(
+          '/api/v1/capture/projects/507f1f77bcf86cd799439022/assistant/work-notes/propose',
+        )
+        .set('Authorization', 'Bearer member-jwt')
+        .send({ action: 'structure' })
+        .expect(200);
+      await request(server)
+        .post(
+          '/api/v1/projects/507f1f77bcf86cd799439022/knowledge-gaps/records',
+        )
+        .set('Authorization', 'Bearer leader-jwt')
+        .set('Idempotency-Key', 'idem-gap-1')
+        .send({ title: 'Missing runbook' })
+        .expect(200);
 
       expect(
         fetchMock.mock.calls.map(([url]) =>
@@ -295,7 +341,17 @@ describe('Gateway parity routes forwarding (G28-2, G28-3, G28-4)', () => {
         'http://iam.test:3001/internal/notifications/account-events?limit=20',
         'http://iam.test:3001/internal/notifications/health',
         'http://iam.test:3001/internal/iam/projects/member-candidates?search=thang',
+        'http://ai.test:3006/internal/ai-chat/projects/507f1f77bcf86cd799439022/ai-features',
+        'http://ai.test:3006/internal/ai-chat/projects/507f1f77bcf86cd799439022/knowledge-search',
+        'http://ai.test:3006/internal/ai-chat/projects/507f1f77bcf86cd799439022/knowledge-search/resolve-source',
+        'http://ai.test:3006/internal/ai-chat/projects/507f1f77bcf86cd799439022/tasks/507f1f77bcf86cd799439033/assistant/context',
+        'http://ai.test:3006/internal/ai-chat/projects/507f1f77bcf86cd799439022/tasks/507f1f77bcf86cd799439033/assistant',
+        'http://ai.test:3006/internal/capture/projects/507f1f77bcf86cd799439022/assistant/work-notes/propose',
+        'http://ai.test:3006/internal/projects/507f1f77bcf86cd799439022/knowledge-gaps/records',
       ]);
+      expect(fetchMock.mock.calls[11]?.[1]?.headers).toMatchObject({
+        'idempotency-key': 'idem-gap-1',
+      });
     });
 
     it('propagates upstream 403/404 errors and rejects internal-only work-report-evidence with 404', async () => {

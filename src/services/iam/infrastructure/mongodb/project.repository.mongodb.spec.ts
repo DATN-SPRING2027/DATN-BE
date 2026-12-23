@@ -543,4 +543,137 @@ integration('MongoProjectRepository transaction and unique index', () => {
       await connection.close();
     }
   });
+
+  it('creates a project with multiple initial members and leaders in a single transaction (PRE-PROJ-01)', async () => {
+    if (!process.env.MONGODB_URI) throw new Error('MONGODB_URI is required');
+    const databaseName = `pf_mm_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
+    const auditDatabaseName = `${databaseName}_audit`;
+    const connection = mongoose.createConnection(process.env.MONGODB_URI, {
+      dbName: databaseName,
+      autoIndex: false,
+      serverSelectionTimeoutMS: 5000,
+    });
+    let createdDatabase = false;
+    try {
+      await connection.asPromise();
+      const db = connection.db;
+      if (!db) throw new Error('MongoDB connection unavailable');
+      createdDatabase = true;
+      const auditDb = connection.useDb(auditDatabaseName, { useCache: true });
+      for (const collection of [
+        'projects',
+        'organization_memberships',
+        'project_memberships',
+        'role_assignments',
+        'roles',
+        'users',
+      ]) {
+        await db.createCollection(collection);
+        const definition = IAM_PERSISTENCE.collections.find(
+          (item) => item.name === collection,
+        );
+        if (!definition) throw new Error(`${collection} schema missing`);
+        const model = connection.model(
+          `continuum_iam_${collection}`,
+          createCollectionSchema(definition),
+        );
+        await model.createIndexes();
+      }
+      await auditDb.createCollection('audit_logs_iam');
+
+      const orgId = new Types.ObjectId();
+      const creatorId = new Types.ObjectId();
+      const memberA = new Types.ObjectId();
+      const memberB = new Types.ObjectId();
+      const leaderB = new Types.ObjectId();
+      await db.collection('roles').insertMany([
+        {
+          _id: new Types.ObjectId(),
+          code: 'TEAM_LEADER',
+          name: 'Team Leader',
+          permissions: [
+            'project.read',
+            'project.members.list',
+            'project.members.add',
+            'project.members.remove',
+            'project.update',
+            'project.visibility.manage',
+          ],
+          isSystem: true,
+        },
+        {
+          _id: new Types.ObjectId(),
+          code: 'MEMBER',
+          name: 'Member',
+          permissions: ['project.read'],
+          isSystem: true,
+        },
+      ]);
+      await db.collection('users').insertMany(
+        [creatorId, memberA, memberB, leaderB].map((_id, idx) => ({
+          _id,
+          email: `multi-member-${idx}-${_id.toHexString()}@example.test`,
+          fullName: `User ${idx}`,
+          passwordHash: 'unused',
+          status: 'ACTIVE',
+        })),
+      );
+      await db.collection('organization_memberships').insertMany(
+        [creatorId, memberA, memberB, leaderB].map((userId) => ({
+          organizationId: orgId,
+          userId,
+          status: 'ACTIVE',
+        })),
+      );
+
+      const repository = new MongoProjectRepository(
+        new AuthorizationPolicy(),
+        connection,
+        auditDatabaseName,
+      );
+      const created = await repository.create(
+        orgId.toHexString(),
+        creatorId.toHexString(),
+        {
+          name: 'Multi Member Project',
+          code: 'MMP1',
+          memberUserIds: [memberA.toHexString(), memberB.toHexString()],
+          leaderUserIds: [leaderB.toHexString()],
+        },
+      );
+
+      const memberships = await db
+        .collection('project_memberships')
+        .find({ projectId: new Types.ObjectId(created.id), status: 'ACTIVE' })
+        .toArray();
+      const assignments = await db
+        .collection('role_assignments')
+        .find({ projectId: new Types.ObjectId(created.id) })
+        .toArray();
+      expect(memberships).toHaveLength(4);
+      expect(assignments).toHaveLength(4);
+      expect(
+        assignments
+          .filter((a) => a.roleCode === 'TEAM_LEADER')
+          .map((a) => String(a.userId))
+          .sort(),
+      ).toEqual([creatorId.toHexString(), leaderB.toHexString()].sort());
+      expect(
+        assignments
+          .filter((a) => a.roleCode === 'MEMBER')
+          .map((a) => String(a.userId))
+          .sort(),
+      ).toEqual([memberA.toHexString(), memberB.toHexString()].sort());
+    } finally {
+      if (
+        createdDatabase &&
+        connection.readyState === mongoose.ConnectionStates.connected &&
+        connection.db?.databaseName === databaseName
+      )
+        await connection.db.dropDatabase();
+      if (createdDatabase)
+        await connection.useDb(auditDatabaseName).dropDatabase();
+      await connection.close();
+    }
+  });
 });

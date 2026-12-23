@@ -4,6 +4,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import type { AuthenticatedIdentity } from '../authentication/authentication.application.service';
 import { NotificationService } from '../../../notification/notification.service';
 import {
@@ -20,6 +21,8 @@ export class ProjectAccessService {
     private readonly repository: ProjectAccessRepository,
     @Optional()
     private readonly notificationService?: NotificationService,
+    @Optional()
+    private readonly principalRevocation?: PrincipalRevocationService,
   ) {}
 
   private assertMcpProjectAllowed(
@@ -52,13 +55,16 @@ export class ProjectAccessService {
     );
   }
 
-  deleteProject(actor: AuthenticatedIdentity, projectId: string) {
+  async deleteProject(actor: AuthenticatedIdentity, projectId: string) {
     this.assertMcpProjectAllowed(actor, projectId);
-    return this.repository.deleteProject(
+    await this.repository.deleteProject(
       actor.organizationId,
       actor.id,
       projectId,
     );
+    if (this.principalRevocation) {
+      await this.principalRevocation.bumpProjectAll(projectId);
+    }
   }
 
   changeVisibility(
@@ -185,12 +191,21 @@ export class ProjectAccessService {
     projectId: string,
     membershipId: string,
   ) {
-    await this.repository.removeMember(
+    const removed = await this.repository.removeMember(
       actor.organizationId,
       actor.id,
       projectId,
       membershipId,
     );
+    if (
+      removed &&
+      typeof removed === 'object' &&
+      typeof removed.userId === 'string' &&
+      removed.userId &&
+      this.principalRevocation
+    ) {
+      await this.principalRevocation.bumpProjectUser(projectId, removed.userId);
+    }
 
     if (this.notificationService) {
       await this.notificationService.notifyProjectMemberRemoved({

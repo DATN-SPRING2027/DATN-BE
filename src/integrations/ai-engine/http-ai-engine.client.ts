@@ -318,6 +318,11 @@ export class HttpAiEngineClient implements AiEngineClient {
               )
             : backendTimeoutMs;
 
+    const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
+    const signal = request.signal
+      ? AbortSignal.any([request.signal, timeoutSignal])
+      : timeoutSignal;
+
     let response: Response;
     try {
       response = await fetch(target, {
@@ -328,10 +333,19 @@ export class HttpAiEngineClient implements AiEngineClient {
           : { body: JSON.stringify(request.body) }),
         cache: 'no-store',
         redirect: 'error',
-        signal: AbortSignal.timeout(requestTimeoutMs),
+        signal,
       });
     } catch (error) {
-      if (error instanceof Error && error.name === 'TimeoutError') {
+      if (request.signal?.aborted) {
+        throw new ServiceUnavailableException({
+          code: 'AI_ENGINE_REQUEST_ABORTED',
+          message: 'AI Engine request was cancelled.',
+        });
+      }
+      if (
+        timeoutSignal.aborted ||
+        (error instanceof Error && error.name === 'TimeoutError')
+      ) {
         throw new GatewayTimeoutException({
           code: 'AI_ENGINE_TIMEOUT',
           message: 'AI Engine request timed out.',
@@ -532,7 +546,8 @@ export class HttpAiEngineClient implements AiEngineClient {
     if (
       status === 503 &&
       (PROJECT_MIND_MAP_PATTERN.test(routePathname) ||
-        routePathname === DM_ASSISTANT_ANSWER_PATH)
+        routePathname === DM_ASSISTANT_ANSWER_PATH ||
+        routePathname === '/api/v1/search')
     ) {
       throw new ServiceUnavailableException({
         code: 'AI_ENGINE_UNAVAILABLE',

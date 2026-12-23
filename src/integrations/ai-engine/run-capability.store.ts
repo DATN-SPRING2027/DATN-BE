@@ -7,6 +7,10 @@ import {
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { getSharedHttpRedisConnection } from '../../common/redis/redis-connection';
+import {
+  createRedisUnavailableException,
+  isRedisUnavailableError,
+} from '../../common/redis/redis-error.util';
 
 export const RUN_CAPABILITY_HEADER = 'X-Continuum-Run-Capability';
 const KEY_PREFIX = 'continuum:ai:run-cap:';
@@ -66,19 +70,33 @@ class RedisCapabilityKv implements CapabilityKvBackend {
   }
 
   async get(key: string): Promise<string | null> {
-    const client = this.client();
-    if (client.status === 'wait') {
-      await client.connect();
+    try {
+      const client = this.client();
+      if (client.status === 'wait') {
+        await client.connect();
+      }
+      return await client.get(key);
+    } catch (error) {
+      if (isRedisUnavailableError(error)) {
+        throw createRedisUnavailableException();
+      }
+      throw error;
     }
-    return client.get(key);
   }
 
   async setPx(key: string, value: string, ttlMs: number): Promise<void> {
-    const client = this.client();
-    if (client.status === 'wait') {
-      await client.connect();
+    try {
+      const client = this.client();
+      if (client.status === 'wait') {
+        await client.connect();
+      }
+      await client.set(key, value, 'PX', Math.max(1000, Math.floor(ttlMs)));
+    } catch (error) {
+      if (isRedisUnavailableError(error)) {
+        throw createRedisUnavailableException();
+      }
+      throw error;
     }
-    await client.set(key, value, 'PX', Math.max(1000, Math.floor(ttlMs)));
   }
 
   async del(key: string): Promise<void> {

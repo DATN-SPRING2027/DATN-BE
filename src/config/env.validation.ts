@@ -116,6 +116,13 @@ export interface EnvironmentVariables {
   WORK_REPORT_AI_EMBEDDING_API_KEY?: string;
   WORK_REPORT_AI_EMBEDDING_MODEL?: string;
   WORK_REPORT_AI_TIMEOUT_MS?: number;
+  AI_KNOWLEDGE_SEARCH_ENABLED: boolean;
+  AI_TASK_ASSISTANT_ENABLED: boolean;
+  AI_KNOWLEDGE_GAP_ENABLED: boolean;
+  AI_KNOWLEDGE_GAP_EXPLANATION_ENABLED: boolean;
+  AI_WORK_NOTE_ASSISTANT_ENABLED: boolean;
+  AI_WORK_REPORT_ASSISTANT_ENABLED: boolean;
+  AI_HANDOVER_COPILOT_ENABLED: boolean;
   IAM_DEV_SYNTHETIC_INVITATION_READINESS?: boolean;
   CHAT_STORAGE_CLOUD_FALLBACK_ENABLED?: boolean;
   CHAT_DM_ASSISTANT_ENABLED: boolean;
@@ -566,6 +573,36 @@ const environmentSchema = Joi.object<EnvironmentVariables>({
     .min(1000)
     .max(90000)
     .optional(),
+  // Wave 4 AI product features (SHARED_AI_CONTRACT_V1 §7). Default OFF; the BE
+  // flag is the security control (AiFeatureFlagsService → 404 AI_FEATURE_DISABLED).
+  AI_KNOWLEDGE_SEARCH_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  AI_TASK_ASSISTANT_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  AI_KNOWLEDGE_GAP_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  AI_KNOWLEDGE_GAP_EXPLANATION_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  AI_WORK_NOTE_ASSISTANT_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  AI_WORK_REPORT_ASSISTANT_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
+  AI_HANDOVER_COPILOT_ENABLED: Joi.boolean()
+    .truthy('true')
+    .falsy('false')
+    .default(false),
 }).unknown(true);
 
 const INTERNAL_SERVICE_URL_KEYS = [

@@ -319,7 +319,7 @@ export class MongoProjectRepository implements ProjectRepository {
                 status: 'ACTIVE' as const,
                 joinedAt: now,
               })),
-              { session },
+              { session, ordered: true },
             );
             await this.model<RoleAssignmentDocument>('role_assignments').create(
               validUserHexIds.map((memberId) => {
@@ -333,7 +333,7 @@ export class MongoProjectRepository implements ProjectRepository {
                   assignedBy: new Types.ObjectId(creatorId),
                 };
               }),
-              { session },
+              { session, ordered: true },
             );
             addedMemberIds.push(...validUserHexIds);
             addedLeaderIds.push(

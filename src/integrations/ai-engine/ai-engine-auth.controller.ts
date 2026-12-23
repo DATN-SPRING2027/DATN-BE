@@ -19,9 +19,14 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Request, Response } from 'express';
+import { readCookieValue } from '../../common/http/cookies';
 import { resolveExpectedOrganizationHeader } from '../../common/http/organization-header';
+import {
+  createRedisUnavailableException,
+  isRedisUnavailableError,
+} from '../../common/redis/redis-error.util';
 import { CsrfGuard } from '../../common/security/csrf';
 import {
   AUTH_SECURITY_STORE,
@@ -37,6 +42,7 @@ import {
 } from './ai-chat.types';
 import { AI_ENGINE_CLIENT } from './ai-engine.port';
 import type { AiEngineClient } from './ai-engine.port';
+import { SagPrincipalVerificationService } from './sag-principal-verification.service';
 
 type SagLoginResponse = Readonly<{ access_token: string }>;
 const SSO_STATE_PATTERN =
@@ -46,11 +52,65 @@ const SSO_CODE_TTL_SECONDS = 30;
 const MAX_FALLBACK_CODES = 500;
 
 interface StoredSagExchange {
-  readonly accessToken: string;
   readonly state: string;
   readonly projectId: string;
+  readonly organizationId: string;
   readonly userId: string;
+  readonly actorName: string;
+  readonly sessionId?: string;
+  readonly userFence?: number;
+  readonly tokenDigest?: string;
   readonly expiresAt: number;
+}
+
+function extractVerifiedSessionBinding(
+  authorization: string | undefined,
+  cookieHeader: string | undefined,
+): {
+  sessionId?: string;
+  userFence?: number;
+  tokenDigest?: string;
+} {
+  let rawToken: string | null = null;
+  if (typeof authorization === 'string') {
+    const trimmed = authorization.trim();
+    if (/^bearer\s+/i.test(trimmed)) {
+      rawToken = trimmed.replace(/^bearer\s+/i, '').trim() || null;
+    }
+  }
+  if (!rawToken && typeof cookieHeader === 'string') {
+    rawToken =
+      readCookieValue(cookieHeader, '__Host-continuum_access') ??
+      readCookieValue(cookieHeader, 'continuum_access') ??
+      null;
+  }
+  if (!rawToken) return {};
+  const tokenDigest = createHash('sha256').update(rawToken).digest('hex');
+  const parts = rawToken.split('.');
+  if (parts.length !== 3) {
+    return { tokenDigest };
+  }
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1] ?? '', 'base64url').toString('utf8'),
+    ) as Record<string, unknown>;
+    const sessionId =
+      typeof payload.sid === 'string' && payload.sid.trim()
+        ? payload.sid.trim()
+        : undefined;
+    const userFence =
+      typeof payload.userFence === 'number' &&
+      Number.isFinite(payload.userFence)
+        ? payload.userFence
+        : undefined;
+    return {
+      tokenDigest,
+      ...(sessionId ? { sessionId } : {}),
+      ...(userFence !== undefined ? { userFence } : {}),
+    };
+  } catch {
+    return { tokenDigest };
+  }
 }
 
 @Controller('ai-engine/auth')
@@ -66,6 +126,8 @@ export class AiEngineAuthController {
     @Optional()
     @Inject(AUTH_SECURITY_STORE)
     private readonly securityStore?: AuthSecurityStore,
+    @Optional()
+    private readonly principalVerification?: SagPrincipalVerificationService,
   ) {}
 
   private async issueOneTimeExchangeCode(
@@ -77,11 +139,18 @@ export class AiEngineAuthController {
       expiresAt: Date.now() + SSO_CODE_TTL_SECONDS * 1000,
     };
     if (this.securityStore?.storeOneTimeToken) {
-      await this.securityStore.storeOneTimeToken(
-        `sag-sso:${code}`,
-        JSON.stringify(record),
-        SSO_CODE_TTL_SECONDS,
-      );
+      try {
+        await this.securityStore.storeOneTimeToken(
+          `sag-sso:${code}`,
+          JSON.stringify(record),
+          SSO_CODE_TTL_SECONDS,
+        );
+      } catch (error) {
+        if (isRedisUnavailableError(error)) {
+          throw createRedisUnavailableException();
+        }
+        throw error;
+      }
       return code;
     }
     const now = Date.now();
@@ -104,9 +173,15 @@ export class AiEngineAuthController {
     code: string,
   ): Promise<StoredSagExchange | null> {
     if (this.securityStore?.consumeOneTimeToken) {
-      const raw = await this.securityStore.consumeOneTimeToken(
-        `sag-sso:${code}`,
-      );
+      let raw: string | null;
+      try {
+        raw = await this.securityStore.consumeOneTimeToken(`sag-sso:${code}`);
+      } catch (error) {
+        if (isRedisUnavailableError(error)) {
+          throw createRedisUnavailableException();
+        }
+        throw error;
+      }
       if (!raw) return null;
       try {
         const parsed = JSON.parse(raw) as StoredSagExchange;
@@ -123,11 +198,11 @@ export class AiEngineAuthController {
     return record;
   }
 
-  private async mintActiveMemberSagToken(
+  private async verifyActiveMemberScope(
     actor: AuthenticatedIdentity,
     projectId: string,
     organizationHeader: string | undefined,
-  ): Promise<{ token: string; projectId: string }> {
+  ): Promise<{ projectId: string; organizationId: string }> {
     if (!this.actorContext) {
       throw new ServiceUnavailableException({
         code: 'IAM_SCOPE_UNAVAILABLE',
@@ -147,17 +222,28 @@ export class AiEngineAuthController {
         message: 'Project not found.',
       });
     }
+    return {
+      projectId: scope.project.id,
+      organizationId: scope.project.organizationId,
+    };
+  }
 
-    const name = sanitizeContinuumActorHeaderName(actor.name);
-    const displayName = sanitizeContinuumActorDisplayName(actor.name);
+  private async mintSagTokenFromVerifiedGrant(grant: {
+    userId: string;
+    actorName: string;
+    organizationId: string;
+    projectId: string;
+  }): Promise<string> {
+    const name = sanitizeContinuumActorHeaderName(grant.actorName);
+    const displayName = sanitizeContinuumActorDisplayName(grant.actorName);
     const result = await this.aiEngine.request<SagLoginResponse>({
       path: '/api/v1/auth/continuum-login',
       method: 'POST',
       headers: {
-        'X-Continuum-User-Id': actor.id,
+        'X-Continuum-User-Id': grant.userId,
         'X-Continuum-Name': name,
-        'X-Continuum-Organization-Id': scope.project.organizationId,
-        'X-Continuum-Project-Id': scope.project.id,
+        'X-Continuum-Organization-Id': grant.organizationId,
+        'X-Continuum-Project-Id': grant.projectId,
       },
       body: { displayName },
     });
@@ -171,7 +257,7 @@ export class AiEngineAuthController {
         'AI Engine returned an invalid login response.',
       );
     }
-    return { token, projectId: scope.project.id };
+    return token;
   }
 
   /**
@@ -249,16 +335,19 @@ export class AiEngineAuthController {
       return { state, projects, redirectUrl: callback.toString() };
     }
 
-    const { token, projectId } = await this.mintActiveMemberSagToken(
+    const { projectId, organizationId } = await this.verifyActiveMemberScope(
       actor,
       rawProjectId,
       organizationHeader,
     );
+    const binding = extractVerifiedSessionBinding(authorization, cookie);
     const code = await this.issueOneTimeExchangeCode({
-      accessToken: token,
       state,
       projectId,
+      organizationId,
       userId: actor.id,
+      actorName: actor.name,
+      ...binding,
     });
     const callback = new URL('/sso', sagWebUrl);
     callback.searchParams.set('state', state);
@@ -272,8 +361,9 @@ export class AiEngineAuthController {
   }
 
   /**
-   * SEC-BE-001: Single-use exchange endpoint converting a 30s opaque SSO code
-   * (bound to `state`) into the SAG access token over POST JSON body.
+   * SEC-BE-001 + TB4: Single-use exchange endpoint converting a 30s opaque SSO code
+   * (bound to `state`) into a fresh epoch-bound SAG access token ONLY after live
+   * re-verification of active user, session, organization, and project membership.
    */
   @Post('sag-exchange')
   @HttpCode(200)
@@ -296,8 +386,36 @@ export class AiEngineAuthController {
     if (!stored || stored.state !== state) {
       throw new UnauthorizedException({ code: 'SAG_SSO_CODE_INVALID' });
     }
+    let verifiedActorName = stored.actorName;
+    if (this.principalVerification) {
+      const check = await this.principalVerification.verifyActiveProjectSession(
+        {
+          userId: stored.userId,
+          organizationId: stored.organizationId,
+          projectId: stored.projectId,
+          sessionId: stored.sessionId,
+          userFence: stored.userFence,
+          tokenDigest: stored.tokenDigest,
+        },
+      );
+      if (!check.active) {
+        throw new UnauthorizedException({
+          code: 'SAG_SSO_SESSION_REVOKED',
+          message: 'Session or project access is no longer active.',
+        });
+      }
+      if (check.actorName) {
+        verifiedActorName = check.actorName;
+      }
+    }
+    const accessToken = await this.mintSagTokenFromVerifiedGrant({
+      userId: stored.userId,
+      actorName: verifiedActorName,
+      organizationId: stored.organizationId,
+      projectId: stored.projectId,
+    });
     return {
-      accessToken: stored.accessToken,
+      accessToken,
       projectId: stored.projectId,
     };
   }
@@ -383,13 +501,16 @@ export class AiEngineAuthController {
     const organizationHeader = resolveExpectedOrganizationHeader(
       request?.headers ?? {},
     );
-    const { token, projectId: resolvedProjectId } =
-      await this.mintActiveMemberSagToken(actor, projectId, organizationHeader);
+    const { projectId: resolvedProjectId, organizationId } =
+      await this.verifyActiveMemberScope(actor, projectId, organizationHeader);
+    const binding = extractVerifiedSessionBinding(authorization, cookie);
     const code = await this.issueOneTimeExchangeCode({
-      accessToken: token,
       state,
       projectId: resolvedProjectId,
+      organizationId,
       userId: actor.id,
+      actorName: actor.name,
+      ...binding,
     });
 
     // SEC-BE-001: Redirect with short-lived single-use opaque code instead of #token=<jwt>.

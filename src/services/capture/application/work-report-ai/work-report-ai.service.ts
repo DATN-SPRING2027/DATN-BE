@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Inject,
@@ -8,8 +9,10 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Types, type Connection } from 'mongoose';
+import { AiFeatureFlagsService } from '../../../../integrations/ai-engine/shared-ai/ai-feature-flags.service';
 import { OUTBOX_COLLECTION } from '../../infrastructure/mongodb/mongodb.schemas';
 import {
   WORK_REPORT_VERIFIED_TASK_LINKS_REASON,
@@ -218,6 +221,7 @@ export class WorkReportAiService {
   private readonly activeAsyncJobs = new Set<Promise<void>>();
   private readonly maxAttempts: number;
   private readonly retryBaseDelayMs: number;
+  private resolvedFeatureFlags?: AiFeatureFlagsService | null;
 
   constructor(
     private readonly authorization: WorkNotesAuthorizationService,
@@ -232,7 +236,12 @@ export class WorkReportAiService {
     @Inject(CAPTURE_QUEUE_RUNTIME)
     private readonly queueRuntime?: CaptureQueuePublisher,
     @Optional() retryOptions?: WorkReportAiRetryOptions,
+    @Optional() private readonly moduleRef?: ModuleRef,
+    @Optional() featureFlagsOverride?: AiFeatureFlagsService,
   ) {
+    if (featureFlagsOverride) {
+      this.resolvedFeatureFlags = featureFlagsOverride;
+    }
     this.maxAttempts = Math.max(
       1,
       Math.min(5, retryOptions?.maxAttempts ?? DEFAULT_VERIFY_MAX_ATTEMPTS),
@@ -241,6 +250,23 @@ export class WorkReportAiService {
       0,
       retryOptions?.baseDelayMs ?? DEFAULT_VERIFY_RETRY_BASE_MS,
     );
+  }
+
+  private getFeatureFlags(): AiFeatureFlagsService | null {
+    if (this.resolvedFeatureFlags !== undefined) {
+      return this.resolvedFeatureFlags;
+    }
+    if (!this.moduleRef) {
+      this.resolvedFeatureFlags = null;
+      return null;
+    }
+    try {
+      this.resolvedFeatureFlags =
+        this.moduleRef.get(AiFeatureFlagsService, { strict: false }) ?? null;
+    } catch {
+      this.resolvedFeatureFlags = null;
+    }
+    return this.resolvedFeatureFlags;
   }
 
   private get db() {
@@ -312,6 +338,10 @@ export class WorkReportAiService {
     reportId: string,
     options: { language?: WorkReportAiLanguage } = {},
   ): Promise<WorkReportAutoDraftResult> {
+    const featureFlags = this.getFeatureFlags();
+    if (featureFlags) {
+      featureFlags.assertEnabled('WORK_REPORT_ASSISTANT');
+    }
     const actor = await this.authorization.resolveProject(headers, projectId);
     const report = await this.findScopedReport(actor, projectId, reportId);
 
@@ -336,12 +366,19 @@ export class WorkReportAiService {
     const now = new Date();
     const periodStart = asDate(report.periodStart, now);
     const periodEnd = asDate(report.periodEnd, now);
+    if (periodEnd.getTime() <= periodStart.getTime()) {
+      throw new BadRequestException({
+        code: 'INVALID_REPORT_PERIOD',
+        message: 'Work Report has an invalid reporting period window.',
+      });
+    }
     const reportScope = report.reportScope === 'LEADER' ? 'LEADER' : 'MEMBER';
 
     const evidence = await this.evidenceCollector.collectForPeriod({
       organizationId: actor.organizationId,
       projectId: actor.projectId,
       authorUserId: reportScope === 'LEADER' ? null : actor.userId,
+      reportScope,
       periodStart,
       periodEnd,
       headers,

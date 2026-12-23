@@ -52,12 +52,18 @@ integration('refresh session rotation on MongoDB replica set', () => {
         mutationFence: 0,
       });
       const organizationId = new Types.ObjectId();
-      const now = new Date();
-      const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-      const create = (hash: string, expiry = expiresAt, revoked = false) =>
+      const baseNow = new Date(Date.now() + 60_000);
+      const expiresAt = new Date(baseNow.getTime() + 7 * 24 * 60 * 60 * 1000);
+      const create = (
+        hash: string,
+        expiry = expiresAt,
+        revoked = false,
+        sessionId = randomUUID(),
+      ) =>
         model.create({
           userId,
           organizationId,
+          sessionId,
           tokenHash: hash,
           expiresAt: expiry,
           isRevoked: revoked,
@@ -76,9 +82,20 @@ integration('refresh session rotation on MongoDB replica set', () => {
       const initialRow = await model.findOne({ tokenHash: initialHash }).lean();
       expect(initialRow?.tokenHash).toBe(initialHash);
 
-      await create('old');
+      // B04 locked policy (BE-DATA-006 / Trap 3): 10,000 ms inclusive grace window
+      // returns CONCURRENT_ROTATION without issuing a replacement token or
+      // revoking sessions; > 10,000 ms (10,001 ms) triggers full user-wide
+      // REPLAYED invalidation + mutationFence++ while isolating other users.
+      const primaryFamilyId = randomUUID();
+      await create('old', expiresAt, false, primaryFamilyId);
       await expect(
-        repository.rotateRefreshSession('old', 'new', expiresAt, now),
+        repository.rotateRefreshSession(
+          'old',
+          'new',
+          expiresAt,
+          baseNow,
+          primaryFamilyId,
+        ),
       ).resolves.toEqual({
         outcome: 'ROTATED',
         userId: String(userId),
@@ -100,8 +117,74 @@ integration('refresh session rotation on MongoDB replica set', () => {
         expiresAt,
         isRevoked: false,
       });
+
+      for (const offsetMs of [0, 9_999, 10_000]) {
+        const probeHash = `grace-never-issued-${offsetMs}`;
+        await expect(
+          repository.rotateRefreshSession(
+            'old',
+            probeHash,
+            expiresAt,
+            new Date(baseNow.getTime() + offsetMs),
+            primaryFamilyId,
+          ),
+        ).resolves.toEqual({ outcome: 'CONCURRENT_ROTATION' });
+        expect(await model.countDocuments({ tokenHash: probeHash })).toBe(0);
+        expect(
+          (await db.collection('users').findOne({ _id: userId }))
+            ?.mutationFence,
+        ).toBe(0);
+        expect(
+          (await model.findOne({ tokenHash: 'new' }).lean())?.isRevoked,
+        ).toBe(false);
+      }
+
+      // Parallel multi-tab rotation race on a fresh family: exactly 1 ROTATED,
+      // 1 CONCURRENT_ROTATION, 1 active successor, mutationFence unchanged.
+      const parallelFamilyId = randomUUID();
+      await create('parallel-old', expiresAt, false, parallelFamilyId);
+      const parallelOutcomes = await Promise.all([
+        repository.rotateRefreshSession(
+          'parallel-old',
+          'parallel-new-a',
+          expiresAt,
+          baseNow,
+          parallelFamilyId,
+        ),
+        repository.rotateRefreshSession(
+          'parallel-old',
+          'parallel-new-b',
+          expiresAt,
+          baseNow,
+          parallelFamilyId,
+        ),
+      ]);
+      expect(parallelOutcomes.map((o) => o.outcome).sort()).toEqual([
+        'CONCURRENT_ROTATION',
+        'ROTATED',
+      ]);
+      expect(
+        await model.countDocuments({
+          userId,
+          sessionId: parallelFamilyId,
+          isRevoked: false,
+        }),
+      ).toBe(1);
+      expect(
+        (await db.collection('users').findOne({ _id: userId }))?.mutationFence,
+      ).toBe(0);
+
+      // Post-grace replay at 10,001 ms must revoke ALL active sessions of this
+      // user, increment mutationFence, issue no replacement, and isolate others.
+      const postGraceNow = new Date(baseNow.getTime() + 10_001);
       await expect(
-        repository.rotateRefreshSession('old', 'never-issued', expiresAt, now),
+        repository.rotateRefreshSession(
+          'old',
+          'never-issued',
+          expiresAt,
+          postGraceNow,
+          primaryFamilyId,
+        ),
       ).resolves.toEqual({ outcome: 'REPLAYED' });
       expect(await model.countDocuments({ userId, isRevoked: false })).toBe(0);
       expect(
@@ -111,6 +194,7 @@ integration('refresh session rotation on MongoDB replica set', () => {
         await model.countDocuments({ userId: otherUserId, isRevoked: false }),
       ).toBe(1);
       expect(await model.countDocuments({ tokenHash: 'never-issued' })).toBe(0);
+      const now = postGraceNow;
 
       await repository.createRefreshSession({
         userId: String(userId),
