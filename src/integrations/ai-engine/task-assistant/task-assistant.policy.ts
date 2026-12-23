@@ -34,13 +34,68 @@ const PURE_OPERATIONAL_SIGNAL_RE =
   /\b(?:current\s+status|task\s+status|status\s+of\s+this\s+task|what\s+is\s+(?:the\s+)?status|assignee|assigned\s+to|who\s+is\s+(?:assigned|responsible|working|owning)|due\s*date|deadline|when\s+is\s+(?:this|it)\s+due|priority|start\s*date|labels?|tags?|checklist|subtasks?|progress|recent\s+activity|activity\s+log|created\s+by|reporter|handover\s+(?:status|relation))\b|trạng\s*thái\s*(?:hiện\s*tại|công\s*việc|task)|ai\s*(?:đang\s*)?(?:phụ\s*trách|được\s*giao|thực\s*hiện)|người\s*(?:được\s*giao|phụ\s*trách)|hạn\s*(?:hoàn\s*thành|chót)|độ\s*ưu\s*tiên|hoạt\s*động\s*gần\s*đây/i;
 
 const HYBRID_TASK_SIGNAL_RE =
-  /\b(?:objective|goal|what\s+needs\s+to\s+be\s+completed|remaining|what\s+is\s+left|blocker(?:s)?|blocked|dependenc(?:y|ies)|missing\s+info(?:rmation)?|what\s+(?:info(?:rmation)?\s+)?is\s+missing|gaps?|where\s+should\s+(?:a\s+)?new\s+assignee\s+(?:begin|start)|onboard|overview|summary|summarize|explain\s+this\s+task|help\s+me\s+understand)\b|mục\s*tiêu|cần\s*hoàn\s*thành|còn\s*thiếu|thông\s*tin\s*(?:còn\s*)?thiếu|vướng\s*mắc|chặn|blocker|phụ\s*thuộc|bắt\s*đầu\s*từ\s*đâu|người\s*mới|tóm\s*tắt|tổng\s*quan/i;
+  /\b(?:objective|goal|requirements?|what\s+(?:does\s+this\s+task\s+)?require|what\s+is\s+this\s+task\s+about|what\s+to\s+do|scope|details?|describe|what\s+needs\s+to\s+be\s+completed|remaining|what\s+is\s+left|blocker(?:s)?|blocked|dependenc(?:y|ies)|missing\s+info(?:rmation)?|what\s+(?:info(?:rmation)?\s+)?is\s+missing|gaps?|where\s+should\s+(?:a\s+)?new\s+assignee\s+(?:begin|start)|onboard|overview|summary|summarize|explain\s+this\s+task|help\s+me\s+understand)\b|mục\s*tiêu|yêu\s*cầu|cần\s*làm|làm\s*gì|nhiệm\s*vụ|nội\s*dung|chi\s*tiết|mô\s*tả|giải\s*thích|triển\s*khai|cần\s*hoàn\s*thành|còn\s*thiếu|thông\s*tin\s*(?:còn\s*)?thiếu|vướng\s*mắc|chặn|blocker|phụ\s*thuộc|bắt\s*đầu\s*từ\s*đâu|người\s*mới|tóm\s*tắt|tổng\s*quan/i;
 
 const USER_PREMISE_SIGNAL_RE =
   /\b(?:i\s+(?:noticed|see|saw|observed|found|suspect|think|believe|encountered)|we\s+(?:noticed|see|observed|found|encountered)|in\s+my\s+(?:local|test|env)|intermittent|user\s+states?)\b|tôi\s+(?:thấy|gặp|nhận\s*thấy|nghi\s*ngờ)|chúng\s*tôi\s+(?:thấy|gặp)/i;
 
 const RELATED_DOCS_OR_ONBOARDING_RE =
-  /\b(?:related\s+doc|which\s+doc|documents?\s+(?:are\s+)?related|what\s+(?:info(?:rmation)?\s+)?is\s+missing|missing\s+info|where\s+should\s+(?:a\s+)?new\s+assignee|technical\s+decision|approved\s+version|objective|needs\s+to\s+be\s+completed|overview|summary)\b|tài\s*liệu\s*liên\s*quan|thông\s*tin\s*thiếu|bắt\s*đầu\s*từ\s*đâu|quyết\s*định\s*kỹ\s*thuật|phiên\s*bản\s*đã\s*duyệt|mục\s*tiêu|cần\s*hoàn\s*thành/i;
+  /\b(?:related\s+doc|which\s+doc|documents?\s+(?:are\s+)?related|what\s+(?:info(?:rmation)?\s+)?is\s+missing|missing\s+info|where\s+should\s+(?:a\s+)?new\s+assignee|technical\s+decision|approved\s+version|objective|goal|requirements?|what\s+(?:does\s+this\s+task\s+)?require|what\s+is\s+this\s+task\s+about|what\s+to\s+do|scope|details?|describe|needs\s+to\s+be\s+completed|overview|summary)\b|tài\s*liệu\s*liên\s*quan|thông\s*tin\s*thiếu|bắt\s*đầu\s*từ\s*đâu|quyết\s*định\s*kỹ\s*thuật|phiên\s*bản\s*đã\s*duyệt|mục\s*tiêu|yêu\s*cầu|cần\s*làm|làm\s*gì|nhiệm\s*vụ|nội\s*dung|chi\s*tiết|mô\s*tả|giải\s*thích|triển\s*khai|cần\s*hoàn\s*thành|tóm\s*tắt|tổng\s*quan/i;
+
+const GREETING_ONLY_RE =
+  /^(?:hi|hello|hey|yo|alo|good\s+(?:morning|afternoon|evening)|xin\s+chào|chào(?:\s+(?:bạn|anh|chị|em|bot|ai|trợ\s*lý))?|thanks?(?:\s+you)?|cảm\s*ơn(?:\s+(?:bạn|nhiều))?|ok(?:ay)?)(?:[\s,!?.~]*)$/i;
+
+const VIETNAMESE_DIACRITIC_RE =
+  /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+
+const VIETNAMESE_ASCII_SIGNAL_RE =
+  /\b(?:xin\s+chao|chao\s+(?:ban|ai|bot)|cam\s+on|yeu\s+cau|trang\s+thai|tai\s+lieu|ban\s+giao|la\s+gi|lam\s+gi|can\s+lam|nhu\s+the\s+nao|khong|bat\s+dau)\b/i;
+
+export type TaskAssistantLanguage = 'vi' | 'en';
+
+export function detectTaskAssistantLanguage(
+  question: string,
+): TaskAssistantLanguage {
+  const normalized = question.trim();
+  if (
+    VIETNAMESE_DIACRITIC_RE.test(normalized) ||
+    VIETNAMESE_ASCII_SIGNAL_RE.test(normalized)
+  ) {
+    return 'vi';
+  }
+  return 'en';
+}
+
+export function isTaskAssistantGreeting(question: string): boolean {
+  return GREETING_ONLY_RE.test(question.trim());
+}
+
+export function buildGreetingSection(input: {
+  question: string;
+  task: TaskAssistantOperationalSnapshot;
+}): TaskAssistantAnswerSection {
+  const lang = detectTaskAssistantLanguage(input.question);
+  const { task } = input;
+  const isThanks = /^(?:thanks?|cảm\s*ơn)/i.test(input.question.trim());
+
+  let content: string;
+  if (lang === 'vi') {
+    content = isThanks
+      ? `Không có gì! Nếu cần kiểm tra thêm về **${task.key}** (*${task.title}*), bạn cứ hỏi bất cứ lúc nào.`
+      : `Chào bạn! Tôi là Trợ lý công việc cho **${task.key}** (*${task.title}*).\n\nBạn có thể hỏi tôi về:\n- Yêu cầu và phạm vi cần thực hiện của task này\n- Trạng thái hiện tại, người phụ trách, hạn hoàn thành và các trở ngại (blockers)\n- Các tài liệu kỹ thuật đã phê duyệt liên quan hoặc hướng dẫn cho người tiếp nhận mới`;
+  } else {
+    content = isThanks
+      ? `You're welcome! Let me know if you need anything else about **${task.key}** (*${task.title}*).`
+      : `Hi! I'm the Task Assistant for **${task.key}** (*${task.title}*).\n\nYou can ask me about:\n- Requirements and scope of this task\n- Current status, assignee, due date, and blockers\n- Related approved technical documents or where a new assignee should start`;
+  }
+
+  return {
+    provenance: 'OPERATIONAL_FACT',
+    titleKey: 'operationalFacts',
+    content,
+    citationNumbers: [],
+  };
+}
 
 export type TaskWriteGuardResult = Readonly<{
   forbidden: boolean;
@@ -265,29 +320,82 @@ export function buildTaskOperationalRefs(input: {
 export function collectMissingOperationalFields(input: {
   task: TaskAssistantOperationalSnapshot;
   linkedSources: readonly AiContinuumSourceRef[];
+  lang?: TaskAssistantLanguage;
 }): readonly string[] {
+  const vi = input.lang === 'vi';
   const missing: string[] = [];
   if (!input.task.description || input.task.description.trim().length === 0) {
-    missing.push('Task description is not recorded.');
+    missing.push(
+      vi
+        ? 'Chưa ghi nhận mô tả chi tiết cho công việc.'
+        : 'Task description is not recorded.',
+    );
   }
   if (!input.task.assigneeId) {
-    missing.push('No current assignee is assigned.');
+    missing.push(
+      vi
+        ? 'Chưa gán người phụ trách hiện tại.'
+        : 'No current assignee is assigned.',
+    );
   }
   if (!input.task.dueDate) {
-    missing.push('No due date is recorded.');
+    missing.push(
+      vi ? 'Chưa thiết lập hạn hoàn thành.' : 'No due date is recorded.',
+    );
   }
   if (
     input.task.stepsSummary.total === 0 &&
     input.task.subtaskCounts.total === 0
   ) {
-    missing.push('No checklist steps or subtasks are recorded.');
+    missing.push(
+      vi
+        ? 'Chưa có checklist hoặc công việc con nào được ghi nhận.'
+        : 'No checklist steps or subtasks are recorded.',
+    );
   }
   if (input.linkedSources.length === 0) {
     missing.push(
-      'No approved eligible documents or periodic work reports are explicitly linked to this Task.',
+      vi
+        ? 'Chưa có tài liệu hoặc báo cáo định kỳ đã duyệt nào liên kết trực tiếp với công việc này.'
+        : 'No approved eligible documents or periodic work reports are explicitly linked to this Task.',
     );
   }
   return missing;
+}
+
+function formatViTaskStatus(status: string): string {
+  switch (status.toUpperCase()) {
+    case 'TODO':
+      return 'Cần làm';
+    case 'IN_PROGRESS':
+      return 'Đang thực hiện';
+    case 'IN_REVIEW':
+      return 'Đang duyệt';
+    case 'BLOCKED':
+      return 'Đang bị chặn';
+    case 'DONE':
+      return 'Hoàn thành';
+    case 'CANCELLED':
+      return 'Đã hủy';
+    default:
+      return status;
+  }
+}
+
+function formatViPriority(priority: string): string {
+  switch (priority.toUpperCase()) {
+    case 'CRITICAL':
+    case 'URGENT':
+      return 'Khẩn cấp';
+    case 'HIGH':
+      return 'Cao';
+    case 'MEDIUM':
+      return 'Trung bình';
+    case 'LOW':
+      return 'Thấp';
+    default:
+      return priority;
+  }
 }
 
 /**
@@ -305,6 +413,8 @@ export function buildOperationalFactsSection(input: {
 }> {
   const { question, task, handoverRelations, linkedSources } = input;
   const normalized = question.trim().toLowerCase();
+  const lang = detectTaskAssistantLanguage(question);
+  const vi = lang === 'vi';
   const lines: string[] = [];
   let hasMissingInfo = false;
 
@@ -314,7 +424,9 @@ export function buildOperationalFactsSection(input: {
       normalized,
     );
   const asksDueDate = /\bdue|deadline|hạn/.test(normalized);
-  const asksBlockers = /\bblocker|blocked|vướng\s*mắc|chặn/.test(normalized);
+  const asksBlockers = /\bblocker|blocked|vướng\s*mắc|chặn|trở\s*ngại/.test(
+    normalized,
+  );
   const asksDependencies = /\bdependenc|parent|subtask|phụ\s*thuộc/.test(
     normalized,
   );
@@ -324,7 +436,7 @@ export function buildOperationalFactsSection(input: {
   const asksActivity = /\bactivity|history|recent|hoạt\s*động/.test(normalized);
   const asksHandover = /\bhandover|bàn\s*giao/.test(normalized);
   const asksObjectiveOrStart =
-    /\bobjective|goal|completed|remaining|left|start|begin|onboard|overview|summary|mục\s*tiêu|hoàn\s*thành|bắt\s*đầu|tóm\s*tắt/.test(
+    /\b(?:objective|goal|requirements?|require|scope|details?|describe|completed|remaining|left|start|begin|onboard|overview|summary|what\s+to\s+do|what\s+is\s+this\s+task\s+about)\b|mục\s*tiêu|yêu\s*cầu|cần\s*làm|làm\s*gì|nhiệm\s*vụ|nội\s*dung|chi\s*tiết|mô\s*tả|giải\s*thích|triển\s*khai|hoàn\s*thành|bắt\s*đầu|tóm\s*tắt|tổng\s*quan/.test(
       normalized,
     );
 
@@ -341,63 +453,100 @@ export function buildOperationalFactsSection(input: {
 
   lines.push(`**${task.key} — ${task.title}**`);
 
+  if (!focusedSingleTopic || asksObjectiveOrStart) {
+    if (task.description && task.description.trim().length > 0) {
+      lines.push(
+        vi
+          ? `- **Yêu cầu / mô tả công việc:** ${task.description.trim()}`
+          : `- **Recorded description:** ${task.description.trim()}`,
+      );
+    } else {
+      hasMissingInfo = true;
+      lines.push(
+        vi
+          ? '- **Yêu cầu / mô tả công việc:** Chưa được ghi nhận.'
+          : '- **Recorded description:** Not recorded.',
+      );
+    }
+    if (task.stepsSummary.total > 0) {
+      lines.push(
+        vi
+          ? `- **Tiến độ checklist:** đã xong ${task.stepsSummary.done}/${task.stepsSummary.total} mục`
+          : `- **Checklist progress:** ${task.stepsSummary.done}/${task.stepsSummary.total} completed`,
+      );
+    }
+  }
+
   if (!focusedSingleTopic || asksStatus) {
     lines.push(
-      `- **Status:** \`${task.status}\` · **Priority:** \`${task.priority}\` · **Type:** \`${task.type}\``,
+      vi
+        ? `- **Trạng thái:** ${formatViTaskStatus(task.status)} (\`${task.status}\`) · **Ưu tiên:** ${formatViPriority(task.priority)} (\`${task.priority}\`)`
+        : `- **Status:** \`${task.status}\` · **Priority:** \`${task.priority}\` · **Type:** \`${task.type}\``,
     );
   }
 
   if (!focusedSingleTopic || asksAssignee) {
     if (task.assigneeId) {
       lines.push(
-        `- **Current assignee:** ${task.assigneeName ?? task.assigneeId}`,
+        vi
+          ? `- **Người phụ trách:** ${task.assigneeName ?? task.assigneeId}`
+          : `- **Current assignee:** ${task.assigneeName ?? task.assigneeId}`,
       );
     } else {
       hasMissingInfo = true;
-      lines.push('- **Current assignee:** Unassigned (not recorded).');
+      lines.push(
+        vi
+          ? '- **Người phụ trách:** Chưa phân công.'
+          : '- **Current assignee:** Unassigned (not recorded).',
+      );
     }
   }
 
   if (!focusedSingleTopic || asksDueDate) {
     if (task.dueDate) {
-      lines.push(`- **Due date:** ${task.dueDate.slice(0, 10)}`);
-    } else {
-      hasMissingInfo = true;
-      lines.push('- **Due date:** Not recorded.');
-    }
-  }
-
-  if (!focusedSingleTopic || asksObjectiveOrStart) {
-    if (task.description && task.description.trim().length > 0) {
-      lines.push(`- **Recorded description:** ${task.description.trim()}`);
-    } else {
-      hasMissingInfo = true;
-      lines.push('- **Recorded description:** Not recorded.');
-    }
-    if (task.stepsSummary.total > 0) {
       lines.push(
-        `- **Checklist progress:** ${task.stepsSummary.done}/${task.stepsSummary.total} completed`,
+        vi
+          ? `- **Hạn hoàn thành:** ${task.dueDate.slice(0, 10)}`
+          : `- **Due date:** ${task.dueDate.slice(0, 10)}`,
+      );
+    } else {
+      hasMissingInfo = true;
+      lines.push(
+        vi
+          ? '- **Hạn hoàn thành:** Chưa thiết lập.'
+          : '- **Due date:** Not recorded.',
       );
     }
   }
 
-  if (!focusedSingleTopic || asksBlockers) {
+  if (asksBlockers || (!focusedSingleTopic && task.blockers.length > 0)) {
     if (task.blockers.length > 0) {
       lines.push(
-        `- **Recorded blockers (${task.blockers.length}):** ${task.blockers
-          .map((b) => b.summary)
-          .join('; ')}`,
+        vi
+          ? `- **Trở ngại đang ghi nhận (${task.blockers.length}):** ${task.blockers
+              .map((b) => b.summary)
+              .join('; ')}`
+          : `- **Recorded blockers (${task.blockers.length}):** ${task.blockers
+              .map((b) => b.summary)
+              .join('; ')}`,
       );
     } else {
-      lines.push('- **Recorded blockers:** None currently recorded.');
+      lines.push(
+        vi
+          ? '- **Trở ngại cấu trúc (structured blockers):** Hiện chưa ghi nhận mục blocker tách riêng.'
+          : '- **Recorded blockers:** None currently recorded.',
+      );
     }
   }
 
-  if (!focusedSingleTopic || asksDependencies) {
+  const hasHierarchy = Boolean(task.parentTask) || task.subtasks.length > 0;
+  if (asksDependencies || (!focusedSingleTopic && hasHierarchy)) {
     const depParts: string[] = [];
     if (task.parentTask) {
       depParts.push(
-        `Parent task ${task.parentTask.key} (${task.parentTask.title}, status \`${task.parentTask.status}\`)`,
+        vi
+          ? `Công việc cha ${task.parentTask.key} (${task.parentTask.title}, trạng thái \`${task.parentTask.status}\`)`
+          : `Parent task ${task.parentTask.key} (${task.parentTask.title}, status \`${task.parentTask.status}\`)`,
       );
     }
     if (task.subtasks.length > 0) {
@@ -405,14 +554,22 @@ export function buildOperationalFactsSection(input: {
         (s) => s.status !== 'DONE' && s.status !== 'CANCELLED',
       );
       depParts.push(
-        `${task.subtaskCounts.done}/${task.subtaskCounts.total} subtasks completed (${openSubtasks.length} remaining)`,
+        vi
+          ? `đã hoàn thành ${task.subtaskCounts.done}/${task.subtaskCounts.total} công việc con (còn ${openSubtasks.length} mục mở)`
+          : `${task.subtaskCounts.done}/${task.subtaskCounts.total} subtasks completed (${openSubtasks.length} remaining)`,
       );
     }
     if (depParts.length > 0) {
-      lines.push(`- **Task hierarchy / dependencies:** ${depParts.join('; ')}`);
+      lines.push(
+        vi
+          ? `- **Phân cấp / phụ thuộc:** ${depParts.join('; ')}`
+          : `- **Task hierarchy / dependencies:** ${depParts.join('; ')}`,
+      );
     } else {
       lines.push(
-        '- **Task hierarchy / dependencies:** No parent task or subtasks recorded.',
+        vi
+          ? '- **Phân cấp / phụ thuộc:** Không có công việc cha hoặc công việc con nào.'
+          : '- **Task hierarchy / dependencies:** No parent task or subtasks recorded.',
       );
     }
   }
@@ -420,32 +577,47 @@ export function buildOperationalFactsSection(input: {
   if (!focusedSingleTopic || asksHandover || handoverRelations.length > 0) {
     if (handoverRelations.length > 0) {
       lines.push(
-        `- **Current Handover relation:** ${handoverRelations
-          .map(
-            (h) =>
-              `${h.title} (\`${h.status}\`, assignment v${h.assignmentVersion}${h.overdue ? ', overdue' : ''})`,
-          )
-          .join('; ')}`,
+        vi
+          ? `- **Gói bàn giao liên quan:** ${handoverRelations
+              .map(
+                (h) =>
+                  `${h.title} (\`${h.status}\`, bản bàn giao v${h.assignmentVersion}${h.overdue ? ', quá hạn' : ''})`,
+              )
+              .join('; ')}`
+          : `- **Current Handover relation:** ${handoverRelations
+              .map(
+                (h) =>
+                  `${h.title} (\`${h.status}\`, assignment v${h.assignmentVersion}${h.overdue ? ', overdue' : ''})`,
+              )
+              .join('; ')}`,
       );
     } else if (asksHandover) {
       lines.push(
-        '- **Current Handover relation:** No authorized Handover is currently linked to this Task.',
+        vi
+          ? '- **Gói bàn giao liên quan:** Công việc này hiện chưa gắn với gói bàn giao nào.'
+          : '- **Current Handover relation:** No authorized Handover is currently linked to this Task.',
       );
     }
   }
 
   if (asksActivity && task.recentActivity.length > 0) {
     lines.push(
-      `- **Recent operational activity:** ${task.recentActivity
-        .slice(0, 3)
-        .map(
-          (a) => `${a.occurredAt.slice(0, 10)} (${a.actorName}): ${a.summary}`,
-        )
-        .join(' | ')}`,
+      (vi
+        ? '- **Hoạt động gần đây:** '
+        : '- **Recent operational activity:** ') +
+        task.recentActivity
+          .slice(0, 3)
+          .map(
+            (a) =>
+              `${a.occurredAt.slice(0, 10)} (${a.actorName}): ${a.summary}`,
+          )
+          .join(' | '),
     );
   } else if (asksActivity) {
     lines.push(
-      '- **Recent operational activity:** No recent transitions recorded.',
+      vi
+        ? '- **Hoạt động gần đây:** Chưa có thay đổi trạng thái nào gần đây.'
+        : '- **Recent operational activity:** No recent transitions recorded.',
     );
   }
 
@@ -453,27 +625,35 @@ export function buildOperationalFactsSection(input: {
     const missingItems = collectMissingOperationalFields({
       task,
       linkedSources,
+      lang,
     });
     if (missingItems.length > 0) {
       hasMissingInfo = true;
       lines.push(
-        `- **Missing operational / linked information:** ${missingItems.join(' ')}`,
+        vi
+          ? `- **Thông tin vận hành / liên kết còn thiếu:** ${missingItems.join(' ')}`
+          : `- **Missing operational / linked information:** ${missingItems.join(' ')}`,
       );
     } else {
       lines.push(
-        '- **Missing operational information:** Core Task fields (description, assignee, due date, and linked approved sources) are recorded.',
+        vi
+          ? '- **Thông tin vận hành còn thiếu:** Các trường cốt lõi (mô tả, người phụ trách, hạn hoàn thành và nguồn tài liệu đã duyệt liên kết) đều đã được ghi nhận.'
+          : '- **Missing operational information:** Core Task fields (description, assignee, due date, and linked approved sources) are recorded.',
       );
     }
   }
 
   if (!focusedSingleTopic && linkedSources.length > 0) {
     lines.push(
-      `- **Explicitly linked approved sources (${linkedSources.length}):** ${linkedSources
-        .map(
-          (s) =>
-            `${s.title ?? s.id}${s.version !== null ? ` (v${s.version})` : ''}`,
-        )
-        .join(', ')}`,
+      (vi
+        ? `- **Tài liệu đã duyệt liên kết trực tiếp (${linkedSources.length}):** `
+        : `- **Explicitly linked approved sources (${linkedSources.length}):** `) +
+        linkedSources
+          .map(
+            (s) =>
+              `${s.title ?? s.id}${s.version !== null ? ` (v${s.version})` : ''}`,
+          )
+          .join(', '),
     );
   }
 
@@ -513,7 +693,23 @@ export function buildUserProvidedRefs(input: {
 export function buildForbiddenActionMessage(
   category: TaskWriteGuardResult['category'],
   taskKey: string,
+  lang: TaskAssistantLanguage = 'en',
 ): string {
+  if (lang === 'vi') {
+    switch (category) {
+      case 'TASK_TRANSFER':
+        return `Trợ lý công việc chỉ có quyền đọc nên không thể chuyển giao hoặc đổi người phụ trách cho **${taskKey}**. Vui lòng thực hiện trực tiếp trong màn hình Chi tiết công việc hoặc luồng Bàn giao chính thức.`;
+      case 'DOCUMENT_OR_CAPTURE_APPROVAL':
+        return `Trợ lý công việc chỉ có quyền đọc nên không thể phê duyệt, từ chối hoặc xuất bản tài liệu, ghi chú hay báo cáo. Vui lòng dùng quy trình Phê duyệt (Capture Review) được ủy quyền.`;
+      case 'HANDOVER_STATE_MUTATION':
+        return `Trợ lý công việc chỉ có quyền đọc nên không thể phát hành, chấp nhận hoặc đóng gói bàn giao. Vui lòng thao tác trực tiếp trong không gian Bàn giao (Handover Workspace).`;
+      case 'MEMBERSHIP_OR_ACL_CHANGE':
+      case 'OFFBOARDING':
+        return `Trợ lý công việc chỉ có quyền đọc nên không thể thay đổi vai trò, thành viên, phân quyền hay trạng thái offboarding. Vui lòng sử dụng luồng quản trị IAM / Tổ chức được ủy quyền.`;
+      default:
+        return `Trợ lý công việc chỉ có quyền đọc nên không thể chỉnh sửa **${taskKey}** (trạng thái, độ ưu tiên, người phụ trách hoặc thông tin khác). Vui lòng thao tác trực tiếp trong màn hình Chi tiết công việc.`;
+    }
+  }
   switch (category) {
     case 'TASK_TRANSFER':
       return `Task Assistant is read-only and cannot transfer or reassign **${taskKey}**. Use the authorized Task Workspace assignment control or the official Handover task-transfer workflow instead.`;

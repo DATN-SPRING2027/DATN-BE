@@ -30,13 +30,17 @@ import {
 import {
   TASK_ASSISTANT_MAX_QUESTION_LENGTH,
   buildForbiddenActionMessage,
+  buildGreetingSection,
   buildOperationalFactsSection,
   buildUserProvidedRefs,
   classifyTaskAssistantForbiddenAction,
   classifyTaskAssistantIntent,
   computeLimitations,
+  detectTaskAssistantLanguage,
   extractSafeSearchKeywordsFromTitle,
+  isTaskAssistantGreeting,
   shouldRunBoundedSearchFallback,
+  type TaskAssistantLanguage,
 } from './task-assistant.policy';
 import {
   TASK_ASSISTANT_SUGGESTED_QUESTIONS,
@@ -308,6 +312,8 @@ export class TaskAssistantService {
         });
       }
 
+      const questionLang = detectTaskAssistantLanguage(question);
+
       const userProvidedRefs = buildUserProvidedRefs({
         question,
         unreviewedNotesCount: bundle.unreviewedNotesCount,
@@ -322,6 +328,7 @@ export class TaskAssistantService {
           content: buildForbiddenActionMessage(
             writeGuard.category,
             bundle.task.key,
+            questionLang,
           ),
           citationNumbers: [],
         };
@@ -381,6 +388,61 @@ export class TaskAssistantService {
         };
       }
 
+      // 1b. Natural greeting / conversational acknowledgement (0 SAG calls, 0 LLM calls)
+      if (isTaskAssistantGreeting(question)) {
+        const greetingSection = buildGreetingSection({
+          question,
+          task: bundle.task,
+        });
+        const shared = buildSharedAiResponse({
+          context: bundle.context,
+          answer: greetingSection.content,
+          answerDisposition: 'answered',
+          citations: [],
+          evidence: [],
+          operationalRefs: bundle.operationalRefs,
+          userProvidedRefs,
+          limitations: computeLimitations({
+            unreviewedNotesCount: bundle.unreviewedNotesCount,
+            hasMissingOperationalInfo: false,
+            operationalOnly: true,
+            hasVerifiedEvidence: false,
+            modelUnavailable: false,
+          }),
+          suggestedActions: [],
+          reasonCode: null,
+          revokedBySecurityGuard: false,
+          degraded: false,
+        });
+        this.observability.record({
+          feature: 'TASK_ASSISTANT',
+          requestId: bundle.context.requestId,
+          organizationId: bundle.context.organizationId,
+          projectId: bundle.context.projectId,
+          actorId: bundle.context.principal.userId,
+          contextType: 'TASK',
+          retrievalMs: 0,
+          modelMs: 0,
+          e2eMs: stopTimer(),
+          inputTokens: null,
+          outputTokens: null,
+          generationCalls: 0,
+          modelConfig: null,
+          disposition: shared.answerDisposition,
+          failureCategory: 'NONE',
+          citationCount: 0,
+          evidenceCount: 0,
+          authzFilteredCount: 0,
+        });
+        return {
+          ...shared,
+          sections: [greetingSection],
+          taskContext: toCompactContext(bundle),
+          linkedSources: bundle.linkedSources,
+          contextRefreshed,
+        };
+      }
+
       // 2. Deterministic intent routing
       const intent = classifyTaskAssistantIntent(question);
       const operational =
@@ -398,7 +460,10 @@ export class TaskAssistantService {
         const sections: TaskAssistantAnswerSection[] = [operational.section];
         if (bundle.unreviewedNotesCount > 0) {
           sections.push(
-            this.buildUnreviewedExcludedSection(bundle.unreviewedNotesCount),
+            this.buildUnreviewedExcludedSection(
+              bundle.unreviewedNotesCount,
+              questionLang,
+            ),
           );
         }
         const suggestedActions = buildDeterministicSuggestedActions({
@@ -634,8 +699,12 @@ export class TaskAssistantService {
           return `- [${idx + 1}] **${title}${versionTag}**${sectionTag}: ${item.snippet}`;
         });
         knowledgeText = modelUnavailable
-          ? `Answer synthesis is temporarily unavailable; here are the verified, authorized Project sources matching your question:\n${docLines.join('\n')}`
-          : `Relevant verified, authorized Project sources found for this Task:\n${docLines.join('\n')}`;
+          ? questionLang === 'vi'
+            ? `Dịch vụ tổng hợp AI tạm thời gián đoạn; dưới đây là các nguồn tài liệu đã duyệt trong dự án khớp với câu hỏi của bạn:\n${docLines.join('\n')}`
+            : `Answer synthesis is temporarily unavailable; here are the verified, authorized Project sources matching your question:\n${docLines.join('\n')}`
+          : questionLang === 'vi'
+            ? `Các tài liệu đã phê duyệt trong dự án liên quan tới công việc này:\n${docLines.join('\n')}`
+            : `Relevant verified, authorized Project sources found for this Task:\n${docLines.join('\n')}`;
         sections.push({
           provenance: 'VERIFIED_KNOWLEDGE',
           titleKey: 'verifiedKnowledge',
@@ -644,8 +713,12 @@ export class TaskAssistantService {
         });
       } else {
         const missingMsg = modelUnavailable
-          ? 'Verified knowledge synthesis is temporarily unavailable and no additional Project sources were retrieved.'
-          : 'No authorized, eligible verified knowledge in this Project documents an answer to this question.';
+          ? questionLang === 'vi'
+            ? 'Dịch vụ tổng hợp tri thức tạm thời không khả dụng và chưa tìm thấy thêm tài liệu phù hợp trong dự án.'
+            : 'Verified knowledge synthesis is temporarily unavailable and no additional Project sources were retrieved.'
+          : questionLang === 'vi'
+            ? 'Chưa có tài liệu đã phê duyệt nào trong dự án ghi nhận thêm thông tin cho câu hỏi này.'
+            : 'No authorized, eligible verified knowledge in this Project documents an answer to this question.';
         sections.push({
           provenance: 'VERIFIED_KNOWLEDGE',
           titleKey: 'missingInfo',
@@ -659,7 +732,10 @@ export class TaskAssistantService {
 
       if (bundle.unreviewedNotesCount > 0) {
         sections.push(
-          this.buildUnreviewedExcludedSection(bundle.unreviewedNotesCount),
+          this.buildUnreviewedExcludedSection(
+            bundle.unreviewedNotesCount,
+            questionLang,
+          ),
         );
       }
 
@@ -773,11 +849,15 @@ export class TaskAssistantService {
 
   private buildUnreviewedExcludedSection(
     count: number,
+    lang: TaskAssistantLanguage = 'en',
   ): TaskAssistantAnswerSection {
     return {
       provenance: 'UNREVIEWED_CONTENT',
       titleKey: 'unreviewedExcluded',
-      content: `${count} Task Note(s) exist on this Task. Task Notes are unreviewed operational notes (not approved knowledge) and are excluded from verified technical decisions.`,
+      content:
+        lang === 'vi'
+          ? `Công việc này có ${count} ghi chú công việc (Task Note) chưa qua phê duyệt, nên được loại trừ khỏi các quyết định kỹ thuật đã kiểm chứng.`
+          : `${count} Task Note(s) exist on this Task. Task Notes are unreviewed operational notes (not approved knowledge) and are excluded from verified technical decisions.`,
       citationNumbers: [],
     };
   }

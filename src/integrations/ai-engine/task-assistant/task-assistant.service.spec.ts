@@ -897,4 +897,49 @@ describe('TaskAssistantService & Controller (G12 acceptance & security invariant
     expect(serialized).not.toContain('asynchronous webhook confirmation');
     expect(serialized).not.toContain('Bearer test-jwt');
   });
+
+  it('responds naturally to greetings in the caller language with 0 SAG/LLM calls and responds in Vietnamese for VI requirement queries', async () => {
+    const h = createHarness();
+
+    const helloRes = await h.service.ask(AUTH_HEADERS, PROJECT_ID, TASK_ID, {
+      question: 'hello',
+    });
+    expect(h.groundedAnswerMock).not.toHaveBeenCalled();
+    expect(h.retrieveMock).not.toHaveBeenCalled();
+    expect(helloRes.answerDisposition).toBe('answered');
+    expect(helloRes.sections).toHaveLength(1);
+    expect(helloRes.answer).toContain('PAY-101');
+    expect(helloRes.answer).not.toContain('None currently recorded');
+
+    const viHelloRes = await h.service.ask(AUTH_HEADERS, PROJECT_ID, TASK_ID, {
+      question: 'Xin chào',
+    });
+    expect(viHelloRes.answer).toContain('Chào bạn');
+    expect(h.groundedAnswerMock).not.toHaveBeenCalled();
+
+    // Vietnamese requirements query: primary SAG returns 0 -> bounded title fallback retrieves approved docs + VI framing
+    h.groundedAnswerMock.mockResolvedValueOnce({
+      answer: '',
+      disposition: 'pure_abstention',
+      citations: [],
+      evidence: [],
+      reasonCode: 'NO_AUTHORIZED_EVIDENCE',
+      degraded: false,
+      revokedBySecurityGuard: false,
+      authzFilteredCount: 0,
+      timings: { retrievalMs: 18, modelMs: 40, e2eMs: 58 },
+      usage: null,
+      modelConfig: 'mock-local-v1',
+    });
+
+    const viReqRes = await h.service.ask(AUTH_HEADERS, PROJECT_ID, TASK_ID, {
+      question: 'task này yêu cầu gì',
+    });
+    expect(h.groundedAnswerMock).toHaveBeenCalledTimes(1);
+    expect(h.retrieveMock).toHaveBeenCalledTimes(1);
+    expect(viReqRes.answer).toContain('Yêu cầu / mô tả công việc');
+    expect(viReqRes.answer).toContain('Các tài liệu đã phê duyệt');
+    expect(viReqRes.citations).toHaveLength(1);
+    expect(viReqRes.citations[0].versionNo).toBe(2);
+  });
 });

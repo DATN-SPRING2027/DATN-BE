@@ -1,10 +1,14 @@
 import {
+  buildGreetingSection,
   buildOperationalFactsSection,
   buildTaskOperationalRefs,
   classifyTaskAssistantForbiddenAction,
   classifyTaskAssistantIntent,
   computeTaskContextRevision,
+  detectTaskAssistantLanguage,
   extractSafeSearchKeywordsFromTitle,
+  isTaskAssistantGreeting,
+  shouldRunBoundedSearchFallback,
 } from './task-assistant.policy';
 import type { TaskAssistantOperationalSnapshot } from './task-assistant.types';
 
@@ -176,6 +180,47 @@ describe('task-assistant.policy', () => {
         linkedSources: [],
       });
       expect(revA).not.toBe(revB);
+    });
+
+    it('detects Vietnamese vs English language, handles greetings cleanly, and triggers search fallback for VI requirement queries', () => {
+      expect(detectTaskAssistantLanguage('task này yêu cầu gì')).toBe('vi');
+      expect(detectTaskAssistantLanguage('xin chào')).toBe('vi');
+      expect(detectTaskAssistantLanguage('hello')).toBe('en');
+      expect(detectTaskAssistantLanguage('What is the status?')).toBe('en');
+
+      expect(isTaskAssistantGreeting('hello')).toBe(true);
+      expect(isTaskAssistantGreeting('Xin chào!')).toBe(true);
+      expect(isTaskAssistantGreeting('cảm ơn bạn')).toBe(true);
+      expect(isTaskAssistantGreeting('hello, what is the status?')).toBe(false);
+      expect(isTaskAssistantGreeting('task này yêu cầu gì')).toBe(false);
+
+      expect(
+        shouldRunBoundedSearchFallback('task này yêu cầu gì', 'HYBRID'),
+      ).toBe(true);
+
+      const viGreeting = buildGreetingSection({
+        question: 'xin chào',
+        task: makeTask(),
+      });
+      expect(viGreeting.content).toContain('Chào bạn');
+      expect(viGreeting.content).toContain('PAY-42');
+
+      const enGreeting = buildGreetingSection({
+        question: 'hello',
+        task: makeTask(),
+      });
+      expect(enGreeting.content).toContain('Task Assistant');
+      expect(enGreeting.content).toContain('PAY-42');
+
+      const viOps = buildOperationalFactsSection({
+        question: 'task này yêu cầu gì',
+        task: makeTask(),
+        handoverRelations: [],
+        linkedSources: [],
+      });
+      expect(viOps.section.content).toContain('Yêu cầu / mô tả công việc');
+      expect(viOps.section.content).toContain('Đang thực hiện');
+      expect(viOps.section.content).not.toContain('None currently recorded');
     });
   });
 });
