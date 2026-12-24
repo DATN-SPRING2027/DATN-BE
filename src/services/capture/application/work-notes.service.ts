@@ -2864,6 +2864,15 @@ export class WorkNotesService {
       collection.countDocuments(filter),
     ]);
 
+    // Best-effort lookup that never rejects; it needs only the page ids, so it
+    // runs alongside the version read below.
+    const outboxLookup = this.loadLatestKnowledgeOutboxByAggregateIds(
+      'PROJECT_DOCUMENT',
+      rows.map((row) =>
+        String((row as unknown as Record<string, unknown>)._id),
+      ),
+    );
+
     const versionByKey = new Map<string, DocumentVersionRecord>();
     const rawVersionSyncByKey = new Map<
       string,
@@ -2927,13 +2936,7 @@ export class WorkNotesService {
       }
     }
 
-    const outboxByDocVersion =
-      await this.loadLatestKnowledgeOutboxByAggregateIds(
-        'PROJECT_DOCUMENT',
-        rows.map((row) =>
-          String((row as unknown as Record<string, unknown>)._id),
-        ),
-      );
+    const outboxByDocVersion = await outboxLookup;
 
     const storageRefsByDocId = await this.resolveStorageReferencesByDocument(
       actor.organizationId,
@@ -10423,7 +10426,6 @@ export class WorkNotesService {
     );
     if (uniqueKeys.length === 0) return result;
 
-    const uniqueKeySet = new Set(uniqueKeys);
     const distinctDocsByKey = new Map<string, Set<string>>();
     for (const key of uniqueKeys) {
       distinctDocsByKey.set(key, new Set<string>());
@@ -10436,91 +10438,71 @@ export class WorkNotesService {
       projectId: objectId(projectId),
     };
 
-    try {
-      const versionsCol = this.database().collection(
-        'project_document_versions',
-      );
-      if (typeof versionsCol.find === 'function') {
-        const cursor = versionsCol.find({
-          ...scopeFilter,
-          'file.key': { $in: uniqueKeys },
-        });
+    // Listing hotspot: read only the owner id and object key (never document or
+    // report bodies) and run the three independent lookups in one round trip.
+    // Each lookup stays best-effort on its own, falling back to local ownership.
+    const collectReferences = async (
+      collectionName: string,
+      filter: Record<string, unknown>,
+      projection: Record<string, 1>,
+      ownerOf: (row: Record<string, unknown>) => unknown,
+      keyOf: (row: Record<string, unknown>) => unknown,
+    ): Promise<void> => {
+      try {
+        const collection = this.database().collection(collectionName);
+        if (typeof collection.find !== 'function') return;
+        const cursor = collection.find(
+          { ...scopeFilter, ...filter },
+          { projection },
+        );
         const rows =
           cursor && typeof cursor.toArray === 'function'
             ? await cursor.toArray()
             : [];
         for (const row of rows) {
           const raw = row as unknown as Record<string, unknown>;
-          const rawFile = raw.file as { key?: unknown } | undefined;
-          const key =
-            typeof rawFile?.key === 'string' ? rawFile.key.trim() : '';
-          const docId = idText(raw.documentId);
-          if (key && docId && uniqueKeySet.has(key)) {
-            distinctDocsByKey.get(key)?.add(docId);
-          }
+          const rawKey = keyOf(raw);
+          const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+          const ownerId = idText(ownerOf(raw));
+          if (key && ownerId) distinctDocsByKey.get(key)?.add(ownerId);
         }
+      } catch {
+        // Optional collection in isolated unit tests.
       }
-    } catch {
-      // Fall back to local document ownership if projection query fails on stubbed collections.
-    }
+    };
+    const fileKeyOf = (row: Record<string, unknown>): unknown =>
+      (row.file as { key?: unknown } | null | undefined)?.key;
 
-    try {
-      const notesCol = this.database().collection('work_notes');
-      if (typeof notesCol.find === 'function') {
-        const cursor = notesCol.find({
-          ...scopeFilter,
+    await Promise.all([
+      collectReferences(
+        'project_document_versions',
+        { 'file.key': { $in: uniqueKeys } },
+        { documentId: 1, 'file.key': 1 },
+        (row) => row.documentId,
+        fileKeyOf,
+      ),
+      collectReferences(
+        'work_notes',
+        {
           status: 'CONFIRMED',
           'provenance.mdFile.key': { $in: uniqueKeys },
-        });
-        const rows =
-          cursor && typeof cursor.toArray === 'function'
-            ? await cursor.toArray()
-            : [];
-        for (const row of rows) {
-          const raw = row as unknown as Record<string, unknown>;
-          const rawProv =
-            raw.provenance && typeof raw.provenance === 'object'
-              ? (raw.provenance as { mdFile?: { key?: unknown } })
-              : undefined;
-          const key =
-            typeof rawProv?.mdFile?.key === 'string'
-              ? rawProv.mdFile.key.trim()
-              : '';
-          const noteId = idText(raw._id);
-          if (key && noteId && uniqueKeySet.has(key)) {
-            distinctDocsByKey.get(key)?.add(noteId);
-          }
-        }
-      }
-    } catch {
-      // Optional collection in isolated unit tests
-    }
-
-    try {
-      const reportsCol = this.database().collection('work_reports');
-      if (typeof reportsCol.find === 'function') {
-        const cursor = reportsCol.find({
-          ...scopeFilter,
-          'file.key': { $in: uniqueKeys },
-        });
-        const rows =
-          cursor && typeof cursor.toArray === 'function'
-            ? await cursor.toArray()
-            : [];
-        for (const row of rows) {
-          const raw = row as unknown as Record<string, unknown>;
-          const rawFile = raw.file as { key?: unknown } | undefined;
-          const key =
-            typeof rawFile?.key === 'string' ? rawFile.key.trim() : '';
-          const reportId = idText(raw._id);
-          if (key && reportId && uniqueKeySet.has(key)) {
-            distinctDocsByKey.get(key)?.add(reportId);
-          }
-        }
-      }
-    } catch {
-      // Optional collection in isolated unit tests
-    }
+        },
+        { 'provenance.mdFile.key': 1 },
+        (row) => row._id,
+        (row) =>
+          (
+            row.provenance as
+              { mdFile?: { key?: unknown } | null } | null | undefined
+          )?.mdFile?.key,
+      ),
+      collectReferences(
+        'work_reports',
+        { 'file.key': { $in: uniqueKeys } },
+        { 'file.key': 1 },
+        (row) => row._id,
+        fileKeyOf,
+      ),
+    ]);
 
     const provider: 'CLOUDFLARE_R2' | 'LOCAL' =
       typeof this.documentStorage?.isDirectCloudEnabled === 'function' &&

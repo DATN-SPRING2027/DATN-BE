@@ -949,6 +949,56 @@ describe('AuthenticationApplicationService', () => {
     ).not.toHaveBeenCalled();
   });
 
+  it('reads current Organization evidence while the subject checks are still in flight', async () => {
+    let releaseProfile!: (value: { name: string; status: string }) => void;
+    repository.findProfileById.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseProfile = resolve;
+        }),
+    );
+
+    const pending = service.getCurrentSessionIdentity(
+      'Bearer any.valid-token',
+      undefined,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(repository.findActiveOrganizationMembershipIds).toHaveBeenCalledWith(
+      USER_ID,
+    );
+    expect(organizationResolver.resolveForUser).toHaveBeenCalledWith(
+      USER_ID,
+      ORG_ID,
+    );
+
+    releaseProfile({ name: 'Test Person', status: 'ACTIVE' });
+    await expect(pending).resolves.toMatchObject({
+      id: USER_ID,
+      organizationId: ORG_ID,
+    });
+  });
+
+  it('re-reads Organization evidence on every request so revocation is immediate', async () => {
+    await expect(
+      service.getCurrentSessionIdentity('Bearer any.valid-token', undefined),
+    ).resolves.toMatchObject({ organizationId: ORG_ID });
+    repository.findActiveOrganizationMembershipIds.mockResolvedValue([]);
+    await expect(
+      service.getCurrentSessionIdentity('Bearer any.valid-token', undefined),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('keeps a rejected subject unauthorized even when the parallel evidence read fails', async () => {
+    securityStore.isTokenRevoked.mockResolvedValue(true);
+    organizationResolver.resolveForUser.mockRejectedValue(
+      new Error('database unavailable'),
+    );
+    await expect(
+      service.getCurrentSessionIdentity('Bearer any.valid-token', undefined),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
   it('verifies an organization session for account lifecycle events after membership removal', async () => {
     accessTokens.verifyAccessToken.mockReturnValue({
       sub: USER_ID,
