@@ -49,6 +49,7 @@ export class MongoInfrastructureModule {
                 Number.isFinite(rawPoolSize) && rawPoolSize > 0
                   ? Math.trunc(rawPoolSize)
                   : 15,
+              minPoolSize: 2,
             };
           },
         }),

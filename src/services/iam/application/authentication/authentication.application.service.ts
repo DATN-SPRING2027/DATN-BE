@@ -32,7 +32,10 @@ import {
 import { LOGIN_ELIGIBILITY_POLICY } from './login-eligibility.policy';
 import type { LoginEligibilityPolicy } from './login-eligibility.policy';
 import { ORGANIZATION_CONTEXT_RESOLVER } from './organization-context.resolver';
-import type { OrganizationContextResolver } from './organization-context.resolver';
+import type {
+  OrganizationContextResolution,
+  OrganizationContextResolver,
+} from './organization-context.resolver';
 import { PasswordCredentialService } from '../credentials/password-credential.service';
 import { PasswordHashFormatError } from '../credentials/password-credential.service';
 import {
@@ -958,9 +961,26 @@ export class AuthenticationApplicationService {
   ): Promise<AuthenticatedIdentity | AuthenticatedAccountIdentity> {
     const requestMemoKey = `${authorization ?? ''}\0${cookieHeader ?? ''}`;
     return memoizeInRequest('auth:session', requestMemoKey, async () => {
+      // The signature-verified token already names the user and Organization, so
+      // the current membership and roles are read while the subject checks run.
+      // Nothing is cached: every request still re-reads its evidence, and the
+      // result is used only after the subject has been accepted (SEC-AUTH-007).
+      const evidence: {
+        organization?: Promise<OrganizationContextResolution | null>;
+      } = {};
       const { claims, profile } = await this.getVerifiedActiveSubject(
         authorization,
         cookieHeader,
+        (verified) => {
+          if (verified.context === 'PLATFORM' || verified.context === 'ACCOUNT')
+            return;
+          evidence.organization = this.loadCurrentOrganizationEvidence(
+            verified.sub,
+            verified.orgId,
+          );
+          // A rejected subject wins; do not leave this failure unhandled.
+          evidence.organization.catch(() => undefined);
+        },
       );
       if (claims.context === 'PLATFORM') throw unauthorized();
       if (claims.context === 'ACCOUNT') {
@@ -972,17 +992,12 @@ export class AuthenticationApplicationService {
         };
       }
 
-      const activeMembershipIds =
-        await this.repository.findActiveOrganizationMembershipIds(claims.sub);
-      if (!activeMembershipIds.includes(claims.orgId)) throw unauthorized();
+      const organization = await evidence.organization;
+      if (!organization) throw unauthorized();
 
       // Token roles describe issuance time. Consumers of /auth/me (including
       // Task and Capture authorization) need the current Organization roles so
       // revocation takes effect while the access token is still valid.
-      const organization = await this.organizationResolver.resolveForUser(
-        claims.sub,
-        claims.orgId,
-      );
       if (
         organization.outcome !== 'RESOLVED' ||
         organization.context.orgId !== claims.orgId
@@ -1219,9 +1234,21 @@ export class AuthenticationApplicationService {
     };
   }
 
+  /** Returns null when the User has no active membership in the Organization. */
+  private async loadCurrentOrganizationEvidence(
+    userId: string,
+    organizationId: string,
+  ): Promise<OrganizationContextResolution | null> {
+    const activeMembershipIds =
+      await this.repository.findActiveOrganizationMembershipIds(userId);
+    if (!activeMembershipIds.includes(organizationId)) return null;
+    return this.organizationResolver.resolveForUser(userId, organizationId);
+  }
+
   private async getVerifiedActiveSubject(
     authorization: string | undefined,
     cookieHeader: string | undefined,
+    onTokenVerified?: (claims: AccessTokenClaims) => void,
   ): Promise<{
     claims: AccessTokenClaims;
     profile: NonNullable<
@@ -1241,6 +1268,8 @@ export class AuthenticationApplicationService {
     // Legacy access JWTs without a refresh-session family cannot be revoked
     // individually. They must refresh once to receive the family-bound claim.
     if (!claims.sid) throw unauthorized();
+
+    onTokenVerified?.(claims);
 
     const tokenDigest = createHash('sha256').update(token).digest('hex');
     const [revoked, profile, hasActiveSession] = await Promise.all([
