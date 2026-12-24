@@ -315,6 +315,10 @@ describe('KnowledgeGapRules (G09 deterministic engine)', () => {
                 source: 'COMPLETION_READINESS',
               }, // deduped by GAP-02
               {
+                code: 'OPEN_FOLLOW_UP',
+                source: 'COMPLETION_READINESS',
+              }, // deduped by GAP-09
+              {
                 code: 'PACKAGE_NOT_ACCEPTED_BY_CURRENT_SUCCESSOR',
                 source: 'COMPLETION_READINESS',
               },
