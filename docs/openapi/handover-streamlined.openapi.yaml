@@ -322,7 +322,7 @@ paths:
       - $ref: '#/components/parameters/Handover'
       - $ref: '#/components/parameters/ExpectedOrganizationId'
     post:
-      description: Transfers pinned tasks after the current successor has accepted the published package (409 PACKAGE_NOT_ACCEPTED otherwise). An omitted selection uses the published selection. Task receipts distinguish reassignment and confirmed existing ownership (including safe idempotent retries for tasks previously committed in the same revision and assignment epoch).
+      description: Transfers pinned tasks after the current successor has accepted the published package (409 PACKAGE_NOT_ACCEPTED otherwise). An omitted selection uses the published selection. Each task is checked by current owner, not by the version pinned at draft time. A task still owned by the departing member is transferred at its current version, and a task the successor already owns (including DONE or CANCELLED) is confirmed as ALREADY_ASSIGNED without being changed. A task owned by anyone else returns CONFLICT and is never overwritten. Task receipts distinguish reassignment and confirmed existing ownership.
       parameters: *command
       requestBody:
         content:
@@ -662,6 +662,7 @@ components:
                   dueDate: { type: [string, 'null'], format: date-time }
         blockers:
           type: array
+          description: Allowlisted completion blocker codes. `OPEN_FOLLOW_UP` means a question the successor asked on the current revision has not been resolved; follow-ups from accepted optional exceptions do not block.
           items: { type: string }
         nextActions:
           type: array

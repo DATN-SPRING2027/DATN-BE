@@ -627,6 +627,20 @@ export function evaluateCompletionReadiness(input: {
         itemId: itemHex,
       });
     }
+
+    // B's own question must be answered first. Accepted optional exceptions
+    // (isRequired: false) may stay OPEN after completion by contract.
+    if (
+      input.followUps.some(
+        (f) =>
+          f.isRequired &&
+          f.status === 'OPEN' &&
+          f.revisionId.toHexString() === revHex &&
+          f.itemId.toHexString() === itemHex,
+      )
+    ) {
+      blockers.push({ code: 'OPEN_FOLLOW_UP', itemId: itemHex });
+    }
   }
 
   const confirmedTaskIds = new Set(

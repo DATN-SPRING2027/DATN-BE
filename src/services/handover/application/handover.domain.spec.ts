@@ -438,7 +438,7 @@ describe('Handover Domain Invariants (A04, A05, A06, A07, A08, A11, A13, A15)', 
 
     // With accepted optional exception + CONFIRMED task transfer -> ready even if task product status is TODO!
     const parentTransferId = new Types.ObjectId();
-    const ready = evaluateCompletionReadiness({
+    const readyInput: Parameters<typeof evaluateCompletionReadiness>[0] = {
       handover,
       currentRevision,
       acceptances,
@@ -528,11 +528,43 @@ describe('Handover Domain Invariants (A04, A05, A06, A07, A08, A11, A13, A15)', 
       ],
       leaderSourceMap: readableMap,
       successorSourceMap: readableMap,
-    });
+    };
+    const ready = evaluateCompletionReadiness(readyInput);
 
     expect(ready.canComplete).toBe(true);
     expect(ready.requiredPendingCount).toBe(0);
     expect(ready.blockers).toHaveLength(0);
+
+    // B's own OPEN question blocks even after B marked the item UNDERSTOOD;
+    // answering it, or a question left on an older revision, does not.
+    const question = {
+      ...readyInput.followUps[0],
+      _id: new Types.ObjectId(),
+      itemId: item1Id,
+      isRequired: true,
+    };
+    const withQuestion = (followUp: typeof question) =>
+      evaluateCompletionReadiness({
+        ...readyInput,
+        followUps: [...readyInput.followUps, followUp],
+      });
+    expect(withQuestion(question)).toMatchObject({
+      canComplete: false,
+      requiredPendingCount: 0,
+      blockers: [
+        {
+          code: 'OPEN_FOLLOW_UP',
+          itemId: item1Id.toHexString(),
+        },
+      ],
+    });
+    expect(withQuestion({ ...question, status: 'RESOLVED' }).canComplete).toBe(
+      true,
+    );
+    expect(
+      withQuestion({ ...question, revisionId: new Types.ObjectId() })
+        .canComplete,
+    ).toBe(true);
 
     // F01: Outdated pinned source (isCurrent: false) remains historically readable on item projection
     //      but MUST block completion (REQUIRED_ITEM_SOURCE_OUTDATED) and MUST NOT carry forward acceptance!

@@ -517,7 +517,16 @@ export class HandoverTaskAssignmentService {
           return;
         }
 
-        if (task.status === 'DONE' || task.status === 'CANCELLED') {
+        const currentAssigneeId = task.assigneeId?.toHexString() ?? null;
+        const alreadyAssigned =
+          input.expectedAssigneeId !== undefined &&
+          currentAssigneeId === targetObjId.toHexString();
+
+        // Terminal tasks never change owner; one B already owns is only confirmed.
+        if (
+          !alreadyAssigned &&
+          (task.status === 'DONE' || task.status === 'CANCELLED')
+        ) {
           await writeRejected('FAILED', 'TASK_TERMINAL_STATE');
           return;
         }
@@ -538,7 +547,6 @@ export class HandoverTaskAssignmentService {
           return;
         }
 
-        const currentAssigneeId = task.assigneeId?.toHexString() ?? null;
         if (
           input.expectedAssigneeId !== undefined &&
           currentAssigneeId !==
@@ -548,9 +556,6 @@ export class HandoverTaskAssignmentService {
           return;
         }
 
-        const alreadyAssigned =
-          input.expectedAssigneeId !== undefined &&
-          currentAssigneeId === targetObjId.toHexString();
         const nextVersion = alreadyAssigned ? task.version : task.version + 1;
         if (!alreadyAssigned) {
           const updateRes = await tasksCol.updateOne(

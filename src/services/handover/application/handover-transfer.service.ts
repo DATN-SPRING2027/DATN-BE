@@ -378,57 +378,19 @@ export class HandoverTransferService {
 
     const departingId = input.handover.departingUserId.toLowerCase();
     const successorId = successorUserId.toLowerCase();
-    const [liveTasks, priorCommittedChildren] = await Promise.all([
+    const liveTasks =
       taskIds.length > 0
-        ? this.taskAssignmentService.inspectTasksCurrentState(
+        ? await this.taskAssignmentService.inspectTasksCurrentState(
             input.actor.organizationId,
             input.actor.projectId,
             taskIds,
           )
-        : Promise.resolve(null),
-      quick && taskIds.length > 0
-        ? this.repository.operations
-            .find({
-              handoverId: input.handover._id,
-              organizationId: input.handover.organizationId,
-              projectId: input.handover.projectId,
-              kind: 'TASK_TRANSFER_CHILD',
-              state: 'COMMITTED',
-              revisionId: revision._id,
-              assignmentVersion: input.handover.assignmentVersion,
-            })
-            .lean<StoredOperationDoc[]>()
-            .exec()
-        : Promise.resolve([] as StoredOperationDoc[]),
-    ]);
-    // E2E-BE-05 / SEC-AUTH-009: Only allow quick-transfer retry to confirm an
-    // already-assigned task at its current live version when a durable COMMITTED
-    // transfer child receipt for THIS exact revision + epoch + successor proves
-    // that live.version was produced by this handover (unverified external drift
-    // still fails closed with CONFLICT against pinned.expectedVersion).
-    const priorCommittedVersionByTask = new Map<string, number>();
-    for (const child of priorCommittedChildren) {
-      if (
-        child.state !== 'COMMITTED' ||
-        child.taskOutcome?.state !== 'COMMITTED' ||
-        child.successorUserId?.toLowerCase() !== successorId
-      ) {
-        continue;
-      }
-      const childTaskId = child.taskIntent?.taskId?.toHexString().toLowerCase();
-      const committedVer = child.taskOutcome.taskVersion;
-      if (
-        childTaskId &&
-        typeof committedVer === 'number' &&
-        Number.isSafeInteger(committedVer) &&
-        committedVer >= 1
-      ) {
-        const prev = priorCommittedVersionByTask.get(childTaskId) ?? 0;
-        if (committedVer > prev) {
-          priorCommittedVersionByTask.set(childTaskId, committedVer);
-        }
-      }
-    }
+        : null;
+    // Quick transfer pins the task's CURRENT version and only cares who owns it:
+    // edits made after the draft (priority, status, ...) or an earlier transfer to B
+    // are not conflicts. A task owned by anyone other than A or B keeps the published
+    // owner as its expectation, so the Task service still answers CONFLICT and never
+    // overwrites that person. The compare-and-set there covers races after this read.
     const requestedTasks = taskIds.map((taskId, index) => {
       const pinned = selectedByTaskId.get(taskId.toLowerCase())!;
       const priorOwner = pinned.expectedAssigneeId?.toLowerCase() ?? null;
@@ -441,26 +403,16 @@ export class HandoverTransferService {
           details: { taskId },
         });
       }
-      const alreadyAssigned = live?.assigneeId?.toLowerCase() === successorId;
-      const priorCommittedVer = priorCommittedVersionByTask.get(
-        taskId.toLowerCase(),
-      );
-      const verifiedRetryVersion =
-        quick &&
-        alreadyAssigned &&
-        live?.exists &&
-        live.version !== null &&
-        priorCommittedVer !== undefined &&
-        live.version === priorCommittedVer
-          ? live.version
-          : undefined;
+      const liveOwner = live?.assigneeId?.toLowerCase() ?? null;
+      const ownedByParticipant =
+        liveOwner === successorId || (quick && liveOwner === departingId);
       return {
         taskId,
         expectedTaskVersion:
           legacy?.tasks[index].expectedTaskVersion ??
-          verifiedRetryVersion ??
+          live?.version ??
           pinned.expectedVersion,
-        expectedAssigneeId: alreadyAssigned ? successorId : priorOwner,
+        expectedAssigneeId: ownedByParticipant ? liveOwner : priorOwner,
       };
     });
 

@@ -3645,15 +3645,14 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
     ).toMatchObject({ assigneeId: memberCId, version: 2 });
     etag = conflict.headers['etag'];
 
-    // SEC-AUTH-009: Even if reassigned back to successorB1 at a drifted version (v3 vs pinned v1),
-    // quick-transfer MUST NOT silently override expectedTaskVersion.
+    // Back to successorB1 at a later version (v3 vs pinned v1): B owns it, so it is confirmed as is.
     await taskDb
       .collection(WORKSPACE_TASKS_COLLECTION)
       .updateOne(
         { _id: alreadyAssignedTaskId },
         { $set: { assigneeId: successorB1Id }, $inc: { version: 1 } },
       );
-    const versionDriftConflict = await request(server)
+    const ownedByB = await request(server)
       .post(baseUrl(`/${h5Id}/quick-transfer`))
       .set('Cookie', cookieFor('leaderD'))
       .set('x-csrf-token', csrfToken)
@@ -3661,15 +3660,18 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       .set('Idempotency-Key', randomUUID())
       .send({ taskIds: [alreadyAssignedTaskId.toHexString()] })
       .expect(200);
-    expect(versionDriftConflict.body).toMatchObject({ state: 'CONFLICT' });
-    etag = versionDriftConflict.headers['etag'];
+    expect(ownedByB.body).toMatchObject({
+      state: 'CONFIRMED',
+      tasks: [{ expectedTaskVersion: 3, disposition: 'ALREADY_ASSIGNED' }],
+    });
+    etag = ownedByB.headers['etag'];
 
-    // Step 5b: Restore pinned version (v1) and verify existing ownership + transfer remaining task.
+    // Step 5b: A edits the remaining task after publish (v1 -> v2); the transfer must still go through.
     await taskDb
       .collection(WORKSPACE_TASKS_COLLECTION)
       .updateOne(
-        { _id: alreadyAssignedTaskId },
-        { $set: { assigneeId: successorB1Id, version: 1 } },
+        { _id: task5StepId },
+        { $set: { priority: 'HIGH' }, $inc: { version: 1 } },
       );
     const transferKey = randomUUID();
     const transferEtag = etag;
@@ -3702,7 +3704,7 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       await taskDb
         .collection(WORKSPACE_TASKS_COLLECTION)
         .findOne({ _id: alreadyAssignedTaskId }),
-    ).toMatchObject({ version: 1 });
+    ).toMatchObject({ assigneeId: successorB1Id, version: 3 });
     expect(await revisions.findOne({ _id: bundleId })).toEqual(pinnedRevision);
     const replay = await request(server)
       .post(baseUrl(`/${h5Id}/quick-transfer`))
@@ -3740,7 +3742,7 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       await taskDb
         .collection(WORKSPACE_TASKS_COLLECTION)
         .findOne({ _id: task5StepId }),
-    ).toMatchObject({ assigneeId: successorB1Id, version: 2 });
+    ).toMatchObject({ assigneeId: successorB1Id, version: 3 });
 
     // E2E-FE-04: listHandovers reflects step 4 progress after package accept + all tasks verified.
     const listBeforeComplete = await request(server)
@@ -3805,6 +3807,75 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       ),
     ).toBe(true);
 
+    // B asks a question, then marks the item UNDERSTOOD anyway: completion waits for the answer.
+    const questionItem = (
+      successorView.body as {
+        publishedRevision: {
+          items: Array<{ itemId: string; contentVersion: number }>;
+        };
+      }
+    ).publishedRevision.items[0];
+    for (const decision of ['NEEDS_CLARIFICATION', 'UNDERSTOOD']) {
+      const ack = await request(server)
+        .post(baseUrl(`/${h5Id}/items/${questionItem.itemId}/acknowledgements`))
+        .set('Cookie', cookieFor('successorB1'))
+        .set('x-csrf-token', csrfToken)
+        .set('If-Match', etag)
+        .set('Idempotency-Key', randomUUID())
+        .send({
+          revisionId: acceptedDetail.publishedRevision.id,
+          contentVersion: questionItem.contentVersion,
+          assignmentVersion: 1,
+          decision,
+          note: 'Which runbook applies here?',
+        })
+        .expect(200);
+      etag = ack.headers['etag'];
+    }
+    const completionBody = {
+      revisionId: acceptedDetail.publishedRevision.id,
+      assignmentVersion: 1,
+      reviewNote: 'Hoàn tất bàn giao 5 bước.',
+    };
+    const blockedByQuestion = await request(server)
+      .post(baseUrl(`/${h5Id}/completion`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('If-Match', etag)
+      .set('Idempotency-Key', randomUUID())
+      .send(completionBody)
+      .expect(409);
+    expect(blockedByQuestion.body).toMatchObject({
+      code: 'COMPLETION_BLOCKED',
+      details: {
+        blockers: [{ code: 'OPEN_FOLLOW_UP', itemId: questionItem.itemId }],
+      },
+    });
+    const blockedDetail = await request(server)
+      .get(baseUrl(`/${h5Id}`))
+      .set('Cookie', cookieFor('leaderD'))
+      .expect(200);
+    expect(blockedDetail.body).toMatchObject({
+      canComplete: false,
+      postAcceptanceWorkspace: { blockers: ['OPEN_FOLLOW_UP'] },
+    });
+
+    const questions = await request(server)
+      .get(baseUrl(`/${h5Id}/follow-ups`))
+      .set('Cookie', cookieFor('leaderD'))
+      .expect(200);
+    const question = (
+      questions.body as { data: Array<{ id: string; version: number }> }
+    ).data[0];
+    await request(server)
+      .post(baseUrl(`/${h5Id}/follow-ups/${question.id}/resolution`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('If-Match', `"handover-followup:${question.id}:${question.version}"`)
+      .set('Idempotency-Key', randomUUID())
+      .send({ resolutionNote: 'Use the primary runbook.', references: [] })
+      .expect(200);
+
     // Step 5c: Complete Handover
     const completeRes = await request(server)
       .post(baseUrl(`/${h5Id}/completion`))
@@ -3812,11 +3883,7 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       .set('x-csrf-token', csrfToken)
       .set('If-Match', etag)
       .set('Idempotency-Key', randomUUID())
-      .send({
-        revisionId: acceptedDetail.publishedRevision.id,
-        assignmentVersion: 1,
-        reviewNote: 'Hoàn tất bàn giao 5 bước.',
-      })
+      .send(completionBody)
       .expect(200);
     expect((completeRes.body as { status: string }).status).toBe('COMPLETED');
   });
