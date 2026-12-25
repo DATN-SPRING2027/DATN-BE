@@ -37,6 +37,17 @@ test('resumes after a partial run', () => {
   assert.deepEqual(plan.drop, [OLD_INDEX.name]);
 });
 
+test('recognises equivalent indexes installed under another name', () => {
+  const renamed = (index) => ({ ...index, name: `legacy_${index.name}` });
+  const plan = planFollowupOpenUnique({
+    ...base,
+    indexes: [renamed(OLD_INDEX), renamed(NEW_INDEXES[0])],
+  });
+  assert.deepEqual(plan.blockers, []);
+  assert.deepEqual(names(plan.create), ['handover_v2_followup_revision']);
+  assert.deepEqual(plan.drop, [`legacy_${OLD_INDEX.name}`]);
+});
+
 test('blocks on unsafe state instead of repairing it', () => {
   const codes = (snapshot, options) =>
     planFollowupOpenUnique({ ...base, ...snapshot }, options).blockers;

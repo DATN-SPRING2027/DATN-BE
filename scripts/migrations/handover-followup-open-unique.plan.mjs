@@ -50,16 +50,20 @@ export function planFollowupOpenUnique(
   const create = [];
   for (const index of wanted) {
     const named = indexes.find((entry) => entry.name === index.name);
-    if (!named) create.push(index);
-    else if (!sameDefinition(named, index))
-      blockers.push(`INDEX_CONFLICT:${index.name}`);
+    if (named) {
+      if (!sameDefinition(named, index))
+        blockers.push(`INDEX_CONFLICT:${index.name}`);
+    } else if (!indexes.some((entry) => sameDefinition(entry, index)))
+      create.push(index);
   }
   const drop = [];
   for (const index of unwanted) {
     const named = indexes.find((entry) => entry.name === index.name);
-    if (!named) continue;
-    if (sameDefinition(named, index)) drop.push(index.name);
-    else blockers.push(`INDEX_CONFLICT:${index.name}`);
+    if (named && !sameDefinition(named, index))
+      blockers.push(`INDEX_CONFLICT:${index.name}`);
+    // 20261028 accepts an equivalent index under another name, so match by rule.
+    const installed = indexes.find((entry) => sameDefinition(entry, index));
+    if (installed) drop.push(installed.name);
   }
 
   const report = {
