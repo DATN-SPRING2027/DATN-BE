@@ -1903,6 +1903,38 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       rev2ItemsB1.find((i) => i.itemId === itemConfidentialId)?.acknowledgement,
     ).toBe('PENDING');
 
+    // Selecting the current successor again is not a recipient change: B1's work stays valid.
+    const reselectB1 = await request(server)
+      .put(baseUrl(`/${handoverId}/successor`))
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set('If-Match', etag)
+      .set('Idempotency-Key', randomUUID())
+      .send({
+        successorUserId: successorB1Id.toHexString(),
+        reason: 'Selected the same successor again.',
+      })
+      .expect(200);
+    etag = reselectB1.headers['etag'];
+    const reselectedDetail = await request(server)
+      .get(baseUrl(`/${handoverId}`))
+      .set('Cookie', cookieFor('leaderD'))
+      .expect(200);
+    expect(reselectedDetail.body).toMatchObject({
+      handover: { assignmentVersion: 2 },
+    });
+    const rev2Reselected = await request(server)
+      .get(baseUrl(`/${handoverId}/revisions/${rev2Id}`))
+      .set('Cookie', cookieFor('successorB1'))
+      .expect(200);
+    expect(
+      (
+        rev2Reselected.body as {
+          items: Array<{ itemId: string; acknowledgement?: string }>;
+        }
+      ).items.find((i) => i.itemId === itemRequiredId)?.acknowledgement,
+    ).toBe('UNDERSTOOD');
+
     // A06: Switch successor B1 -> B2 (assignmentVersion = 3) -> B1 (assignmentVersion = 4).
     //      B1's old epoch acceptances MUST NOT be resurrected!
     const setB2 = await request(server)
