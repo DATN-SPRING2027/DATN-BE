@@ -550,9 +550,15 @@ addIndex(
 );
 addIndex(
   'follow_up_tasks',
-  'handover_v2_followup_item_unique',
+  'handover_v2_followup_open_item_unique',
   { handoverId: 1, revisionId: 1, itemId: 1 },
-  { unique: true, partialFilterExpression: v2 },
+  { unique: true, partialFilterExpression: { ...v2, status: 'OPEN' } },
+);
+addIndex(
+  'follow_up_tasks',
+  'handover_v2_followup_revision',
+  { handoverId: 1, revisionId: 1, _id: 1 },
+  { partialFilterExpression: v2 },
 );
 
 const legacyCollections = ['handovers', 'handover_items', 'follow_up_tasks'];

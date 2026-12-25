@@ -76,6 +76,21 @@ describe('Handover V2 database contract', () => {
     ).toBe(true);
   });
 
+  it('limits each item to one OPEN follow-up while keeping resolved history', () => {
+    const followUps = HANDOVER_PERSISTENCE.collections.find(
+      (c) => c.name === 'follow_up_tasks',
+    )!.indexes!;
+    const unique = followUps.filter((entry) => entry.options?.unique);
+    expect(unique).toHaveLength(1);
+    expect(unique[0]).toMatchObject({
+      fields: { handoverId: 1, revisionId: 1, itemId: 1 },
+      options: {
+        name: 'handover_v2_followup_open_item_unique',
+        partialFilterExpression: { schemaVersion: 2, status: 'OPEN' },
+      },
+    });
+  });
+
   it('binds acknowledgements to recipient, assignment epoch, revision and item content', async () => {
     const Acceptances = model('handover_acceptances');
     const acceptance = {
