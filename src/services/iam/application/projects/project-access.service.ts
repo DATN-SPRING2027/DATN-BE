@@ -6,6 +6,10 @@ import {
 } from '@nestjs/common';
 import { PrincipalRevocationService } from '../../../../common/redis/principal-revocation.service';
 import type { AuthenticatedIdentity } from '../authentication/authentication.application.service';
+import {
+  ORGANIZATION_MEMBERSHIP_READ_REPOSITORY,
+  type OrganizationMembershipReadRepository,
+} from '../organizations/organization-membership-read.repository';
 import { NotificationService } from '../../../notification/notification.service';
 import {
   PROJECT_ACCESS_REPOSITORY,
@@ -23,6 +27,9 @@ export class ProjectAccessService {
     private readonly notificationService?: NotificationService,
     @Optional()
     private readonly principalRevocation?: PrincipalRevocationService,
+    @Optional()
+    @Inject(ORGANIZATION_MEMBERSHIP_READ_REPOSITORY)
+    private readonly organizationMemberships?: OrganizationMembershipReadRepository,
   ) {}
 
   private assertMcpProjectAllowed(
@@ -110,6 +117,23 @@ export class ProjectAccessService {
   ) {
     this.assertMcpProjectAllowed(actor, projectId);
     const searchTerm = search?.trim();
+    // SEC-AUTH-012: a blank search lists people only for actors who can already
+    // read the organization directory. MCP keys and Project Leaders must search.
+    if (
+      !searchTerm &&
+      !actor.mcpGrant &&
+      (await this.organizationMemberships?.hasReadAccess(
+        actor.organizationId,
+        actor.id,
+      ))
+    ) {
+      return {
+        data: await this.repository.browseMemberCandidates(
+          actor.organizationId,
+          projectId,
+        ),
+      };
+    }
     const candidates = await this.repository.listMemberCandidates(
       actor.organizationId,
       projectId,

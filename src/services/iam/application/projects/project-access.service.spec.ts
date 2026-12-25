@@ -13,6 +13,8 @@ describe('ProjectAccessService', () => {
   const projectId = 'proj-1';
 
   let listMemberCandidates: jest.Mock;
+  let browseMemberCandidates: jest.Mock;
+  let hasReadAccess: jest.Mock;
   let listMembers: jest.Mock;
   let addMember: jest.Mock;
   let listLeaders: jest.Mock;
@@ -23,6 +25,8 @@ describe('ProjectAccessService', () => {
 
   beforeEach(() => {
     listMemberCandidates = jest.fn();
+    browseMemberCandidates = jest.fn();
+    hasReadAccess = jest.fn().mockResolvedValue(false);
     listMembers = jest.fn();
     addMember = jest.fn();
     listLeaders = jest.fn();
@@ -37,13 +41,16 @@ describe('ProjectAccessService', () => {
       listLeaderCandidates,
       listMembers,
       listMemberCandidates,
+      browseMemberCandidates,
       addMember,
       removeMember: jest.fn(),
       assignLeader: jest.fn(),
       changeLeader: jest.fn(),
       revokeLeader: jest.fn(),
     };
-    service = new ProjectAccessService(repository);
+    service = new ProjectAccessService(repository, undefined, undefined, {
+      hasReadAccess,
+    } as never);
   });
 
   it('delegates Project deletion with trusted organization, actor and project', async () => {
@@ -120,7 +127,34 @@ describe('ProjectAccessService', () => {
     expect(result).toEqual({ data: candidates });
   });
 
-  it('queries all active organization member candidates when search is missing or blank', async () => {
+  it('lists organization members on a blank search only for organization directory readers', async () => {
+    const people = [{ userId: 'user-9' }];
+    browseMemberCandidates.mockResolvedValue(people);
+    listMemberCandidates.mockResolvedValue([]);
+
+    await expect(
+      service.listMemberCandidates(actor, projectId, ' '),
+    ).resolves.toEqual({ data: [] });
+    expect(browseMemberCandidates).not.toHaveBeenCalled();
+
+    hasReadAccess.mockResolvedValue(true);
+    await expect(
+      service.listMemberCandidates(actor, projectId),
+    ).resolves.toEqual({ data: people });
+    expect(hasReadAccess).toHaveBeenLastCalledWith('org-1', 'user-leader-1');
+    expect(browseMemberCandidates).toHaveBeenCalledWith('org-1', 'proj-1');
+
+    // MCP keys never browse, and a search never widens to the directory.
+    browseMemberCandidates.mockClear();
+    await service.listMemberCandidates(
+      { ...actor, mcpGrant: {} as never },
+      projectId,
+    );
+    await service.listMemberCandidates(actor, projectId, 'member@example.test');
+    expect(browseMemberCandidates).not.toHaveBeenCalled();
+  });
+
+  it('passes a blank search through without a term for actors who must search', async () => {
     listMemberCandidates.mockResolvedValue([]);
     await expect(
       service.listMemberCandidates(actor, projectId),
@@ -222,6 +256,7 @@ describe('ProjectAccessService', () => {
       listLeaderCandidates: jest.fn(),
       listMembers: jest.fn(),
       listMemberCandidates: jest.fn(),
+      browseMemberCandidates: jest.fn(),
       addMember: jest.fn(),
       removeMember,
       assignLeader: jest.fn(),

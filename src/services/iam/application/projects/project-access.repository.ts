@@ -84,6 +84,11 @@ export interface ProjectAccessRepository {
     projectId: string,
     search?: string,
   ): Promise<ProjectMemberCandidateRecord[]>;
+  /** Lists Organization members, people outside the Project first. Only for actors who may read the organization directory. */
+  browseMemberCandidates(
+    organizationId: string,
+    projectId: string,
+  ): Promise<ProjectMemberCandidateRecord[]>;
   listLeaders(
     organizationId: string,
     projectId: string,

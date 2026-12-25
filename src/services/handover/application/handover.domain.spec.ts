@@ -535,6 +535,37 @@ describe('Handover Domain Invariants (A04, A05, A06, A07, A08, A11, A13, A15)', 
     expect(ready.requiredPendingCount).toBe(0);
     expect(ready.blockers).toHaveLength(0);
 
+    // A task A closed before transfer can never get a receipt, so it must not block,
+    // not even after a transfer attempt that recorded it as PARTIAL.
+    const withoutReceipt = (status: string, assigneeId: string) =>
+      evaluateCompletionReadiness({
+        ...readyInput,
+        transferOperations: [
+          { ...readyInput.transferOperations[0], state: 'PARTIAL' },
+        ],
+        transferChildOperations: [],
+        liveTaskStateMap: new Map([
+          [
+            task1Id.toHexString(),
+            { exists: true, status, version: 2, assigneeId },
+          ],
+        ]),
+      });
+    expect(withoutReceipt('DONE', departingA).blockers).toEqual([]);
+    expect(withoutReceipt('CANCELLED', departingA).canComplete).toBe(true);
+    for (const [status, assigneeId] of [
+      ['IN_PROGRESS', departingA],
+      ['DONE', '999999999999999999999999'],
+    ]) {
+      expect(
+        withoutReceipt(status, assigneeId).blockers.map((b) => b.code),
+      ).toEqual([
+        'TASK_TRANSFER_PARTIAL',
+        'SELECTED_TASK_TRANSFER_NOT_CONFIRMED',
+        'SELECTED_TASK_ASSIGNEE_DRIFTED',
+      ]);
+    }
+
     // B's own OPEN question blocks even after B marked the item UNDERSTOOD;
     // answering it, or a question left on an older revision, does not.
     const question = {

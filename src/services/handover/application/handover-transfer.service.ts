@@ -19,6 +19,7 @@ import {
   computeCommandFingerprint,
   deriveTaskIntentId,
   hasUnresolvedTaskTransferFence,
+  isTaskClosedByDepartingMember,
 } from './handover.domain';
 import { HandoverRepository } from './handover.repository';
 import type {
@@ -391,7 +392,18 @@ export class HandoverTransferService {
     // are not conflicts. A task owned by anyone other than A or B keeps the published
     // owner as its expectation, so the Task service still answers CONFLICT and never
     // overwrites that person. The compare-and-set there covers races after this read.
-    const requestedTasks = taskIds.map((taskId, index) => {
+    // Without an explicit selection, quick transfer also leaves out tasks A already closed.
+    const transferTaskIds =
+      quick && !quick.taskIds
+        ? taskIds.filter(
+            (taskId) =>
+              !isTaskClosedByDepartingMember(
+                liveTasks?.get(taskId.toLowerCase()),
+                departingId,
+              ),
+          )
+        : taskIds;
+    const requestedTasks = transferTaskIds.map((taskId, index) => {
       const pinned = selectedByTaskId.get(taskId.toLowerCase())!;
       const priorOwner = pinned.expectedAssigneeId?.toLowerCase() ?? null;
       const live = liveTasks?.get(taskId.toLowerCase());
