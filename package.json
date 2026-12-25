@@ -50,6 +50,8 @@
     "migrate:handover-v2": "node scripts/migrations/20261028-handover-v2.mjs",
     "test:handover-v2:plan": "node --test scripts/migrations/handover-v2.plan.test.mjs",
     "test:handover-v2:mongodb": "node --test scripts/migrations/handover-v2.mongodb.test.mjs",
+    "migrate:handover-followup-open-unique": "node scripts/migrations/20261225-handover-followup-open-unique.mjs",
+    "test:handover-followup-open-unique:mongodb": "node --test scripts/migrations/handover-followup-open-unique.mongodb.test.mjs",
     "migrate:work-report-governance": "node scripts/migrations/20261030-work-report-governance-schema.mjs",
     "test:work-report-governance:plan": "node --test scripts/migrations/work-report-governance-schema.plan.test.mjs",
     "test:work-report-governance:mongodb": "node --test scripts/migrations/work-report-governance-schema.mongodb.test.mjs",
