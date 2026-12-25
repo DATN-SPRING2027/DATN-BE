@@ -467,9 +467,13 @@ export function buildClarificationSuggestions(input: {
   }>;
 }): HandoverCopilotClarificationSuggestionDto[] {
   const revisionId = input.handover.publishedRevisionId ?? 'unpublished';
-  const openOrAnyFollowUpItemIds = new Set(
+  const openFollowUpItemIds = new Set(
     input.existingFollowUps
-      .filter((fu) => fu.revisionId.toLowerCase() === revisionId.toLowerCase())
+      .filter(
+        (fu) =>
+          fu.status === 'OPEN' &&
+          fu.revisionId.toLowerCase() === revisionId.toLowerCase(),
+      )
       .map((fu) => fu.itemId.toLowerCase()),
   );
   const itemById = new Map<string, AvailableItemDto>(
@@ -526,7 +530,7 @@ export function buildClarificationSuggestions(input: {
         advisoryOnlyReason: 'NOT_BOUND_TO_REVISION_ITEM',
       };
     }
-    if (openOrAnyFollowUpItemIds.has(relatedItem.itemId.toLowerCase())) {
+    if (openFollowUpItemIds.has(relatedItem.itemId.toLowerCase())) {
       return {
         canSubmitAsFollowUp: false,
         advisoryOnlyReason: 'FOLLOW_UP_ALREADY_EXISTS',
