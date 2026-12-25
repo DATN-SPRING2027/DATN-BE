@@ -2582,20 +2582,68 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
     etag = transferRev4.headers['etag'];
     expect((transferRev4.body as { state: string }).state).toBe('CONFIRMED');
 
-    const excRev4Res = await request(server)
-      .post(baseUrl(`/${handoverId}/items/${itemOptionalGapId}/exceptions`))
-      .set('Cookie', cookieFor('leaderD'))
+    // B's open question blocks the exception; once answered, the Leader can accept the gap.
+    const optionalQuestion = await request(server)
+      .post(
+        baseUrl(`/${handoverId}/items/${itemOptionalGapId}/acknowledgements`),
+      )
+      .set('Cookie', cookieFor('successorB1'))
       .set('x-csrf-token', csrfToken)
       .set('If-Match', etag)
       .set('Idempotency-Key', randomUUID())
       .send({
         revisionId: rev4Id,
         contentVersion: 1,
-        ownerUserId: leaderDId.toHexString(),
-        dueAt: '2026-12-20T00:00:00.000Z',
-        reason: 'Tracked as post-handover follow-up on Revision #4.',
+        assignmentVersion: 4,
+        decision: 'NEEDS_CLARIFICATION',
+        note: 'Is there a replay runbook?',
       })
-      .expect(201);
+      .expect(200);
+    etag = optionalQuestion.headers['etag'];
+    const acceptOptionalGap = () =>
+      request(server)
+        .post(baseUrl(`/${handoverId}/items/${itemOptionalGapId}/exceptions`))
+        .set('Cookie', cookieFor('leaderD'))
+        .set('x-csrf-token', csrfToken)
+        .set('If-Match', etag)
+        .set('Idempotency-Key', randomUUID())
+        .send({
+          revisionId: rev4Id,
+          contentVersion: 1,
+          ownerUserId: leaderDId.toHexString(),
+          dueAt: '2026-12-20T00:00:00.000Z',
+          reason: 'Tracked as post-handover follow-up on Revision #4.',
+        });
+    const blockedException = await acceptOptionalGap().expect(409);
+    expect(blockedException.body).toMatchObject({
+      code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
+    });
+    const openFollowUps = await request(server)
+      .get(baseUrl(`/${handoverId}/follow-ups`))
+      .set('Cookie', cookieFor('leaderD'))
+      .expect(200);
+    const optionalFollowUp = (
+      openFollowUps.body as {
+        data: Array<{ id: string; version: number; reason: string }>;
+      }
+    ).data.find((f) => f.reason === 'Is there a replay runbook?')!;
+    await request(server)
+      .post(
+        baseUrl(`/${handoverId}/follow-ups/${optionalFollowUp.id}/resolution`),
+      )
+      .set('Cookie', cookieFor('leaderD'))
+      .set('x-csrf-token', csrfToken)
+      .set(
+        'If-Match',
+        `"handover-followup:${optionalFollowUp.id}:${optionalFollowUp.version}"`,
+      )
+      .set('Idempotency-Key', randomUUID())
+      .send({ resolutionNote: 'Not yet, it is planned.', references: [] })
+      .expect(200);
+    const excRev4Res = await acceptOptionalGap().expect(201);
+    expect((excRev4Res.body as { id: string }).id).not.toBe(
+      optionalFollowUp.id,
+    );
     const rev4FollowupId = (excRev4Res.body as { id: string }).id;
 
     // Verify taskActiveId is still IN_PROGRESS (NOT DONE!) before completion (A15)
@@ -3860,21 +3908,79 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       postAcceptanceWorkspace: { blockers: ['OPEN_FOLLOW_UP'] },
     });
 
-    const questions = await request(server)
-      .get(baseUrl(`/${h5Id}/follow-ups`))
-      .set('Cookie', cookieFor('leaderD'))
-      .expect(200);
-    const question = (
-      questions.body as { data: Array<{ id: string; version: number }> }
-    ).data[0];
-    await request(server)
-      .post(baseUrl(`/${h5Id}/follow-ups/${question.id}/resolution`))
-      .set('Cookie', cookieFor('leaderD'))
+    const askQuestion = (note: string) =>
+      request(server)
+        .post(baseUrl(`/${h5Id}/items/${questionItem.itemId}/acknowledgements`))
+        .set('Cookie', cookieFor('successorB1'))
+        .set('x-csrf-token', csrfToken)
+        .set('If-Match', etag)
+        .set('Idempotency-Key', randomUUID())
+        .send({
+          revisionId: acceptedDetail.publishedRevision.id,
+          contentVersion: questionItem.contentVersion,
+          assignmentVersion: 1,
+          decision: 'NEEDS_CLARIFICATION',
+          note,
+        });
+    const listQuestions = async () =>
+      (
+        (
+          await request(server)
+            .get(baseUrl(`/${h5Id}/follow-ups`))
+            .set('Cookie', cookieFor('leaderD'))
+            .expect(200)
+        ).body as {
+          data: Array<{
+            id: string;
+            version: number;
+            status: string;
+            reason: string;
+          }>;
+        }
+      ).data;
+    const resolveOpenQuestion = async (resolutionNote: string) => {
+      const open = (await listQuestions()).filter((q) => q.status === 'OPEN');
+      expect(open).toHaveLength(1);
+      await request(server)
+        .post(baseUrl(`/${h5Id}/follow-ups/${open[0].id}/resolution`))
+        .set('Cookie', cookieFor('leaderD'))
+        .set('x-csrf-token', csrfToken)
+        .set('If-Match', `"handover-followup:${open[0].id}:${open[0].version}"`)
+        .set('Idempotency-Key', randomUUID())
+        .send({ resolutionNote, references: [] })
+        .expect(200);
+    };
+
+    // One open question at a time; after the answer B may ask again about the item.
+    const tooEarly = await askQuestion('And who owns it?').expect(409);
+    expect(tooEarly.body).toMatchObject({
+      code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
+    });
+    await resolveOpenQuestion('Use the primary runbook.');
+    const askedAgain = await askQuestion('And who owns it?').expect(200);
+    etag = askedAgain.headers['etag'];
+    expect(
+      (await listQuestions()).map(({ status, reason }) => [status, reason]),
+    ).toEqual([
+      ['OPEN', 'And who owns it?'],
+      ['RESOLVED', 'Which runbook applies here?'],
+    ]);
+    await resolveOpenQuestion('The platform team.');
+    const understood = await request(server)
+      .post(baseUrl(`/${h5Id}/items/${questionItem.itemId}/acknowledgements`))
+      .set('Cookie', cookieFor('successorB1'))
       .set('x-csrf-token', csrfToken)
-      .set('If-Match', `"handover-followup:${question.id}:${question.version}"`)
+      .set('If-Match', etag)
       .set('Idempotency-Key', randomUUID())
-      .send({ resolutionNote: 'Use the primary runbook.', references: [] })
+      .send({
+        revisionId: acceptedDetail.publishedRevision.id,
+        contentVersion: questionItem.contentVersion,
+        assignmentVersion: 1,
+        decision: 'UNDERSTOOD',
+        note: '',
+      })
       .expect(200);
+    etag = understood.headers['etag'];
 
     // Step 5c: Complete Handover
     const completeRes = await request(server)

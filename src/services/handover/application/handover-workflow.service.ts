@@ -4817,6 +4817,7 @@ export class HandoverWorkflowService {
                   handoverId: handover._id,
                   revisionId: revision._id,
                   itemId: targetItem.itemId,
+                  status: 'OPEN',
                 })
                 .session(session)
                 .lean<StoredFollowUpDoc>()
@@ -4825,7 +4826,7 @@ export class HandoverWorkflowService {
                 throw new ConflictException({
                   code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
                   message:
-                    'This item already has a follow-up. Review it with the project leader before requesting clarification.',
+                    'This item already has an open follow-up. Wait until it is resolved before requesting another clarification.',
                   details: { itemId: cleanItemId },
                 });
               }
@@ -5890,23 +5891,29 @@ export class HandoverWorkflowService {
           });
         }
 
-        const existingFollow = await this.repository.followUps
-          .findOne({
-            schemaVersion: 2,
-            ...scope,
-            handoverId: handover._id,
-            revisionId: revision._id,
-            itemId: targetItem.itemId,
-          })
-          .session(session)
-          .lean<StoredFollowUpDoc>()
-          .exec();
+        const findFollowUp = (state: { status?: 'OPEN'; isRequired?: false }) =>
+          this.repository.followUps
+            .findOne({
+              schemaVersion: 2,
+              ...scope,
+              handoverId: handover._id,
+              revisionId: revision._id,
+              itemId: targetItem.itemId,
+              ...state,
+            })
+            .session(session)
+            .lean<StoredFollowUpDoc>()
+            .exec();
+        // Answered questions stay as history; only an open one blocks the exception.
+        const existingFollow =
+          (await findFollowUp({ status: 'OPEN' })) ??
+          (await findFollowUp({ isRequired: false }));
 
         if (existingFollow?.isRequired) {
           throw new ConflictException({
             code: 'ITEM_FOLLOW_UP_ALREADY_EXISTS',
             message:
-              'This item has a knowledge follow-up. Review it before applying an optional gap exception.',
+              'This item has an open clarification question. Resolve it before applying an optional gap exception.',
             details: { itemId: cleanItemId },
           });
         }

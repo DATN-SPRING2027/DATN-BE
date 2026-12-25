@@ -312,7 +312,7 @@ describe('HandoverCopilotPolicy', () => {
       sourceState: 'CURRENT',
     };
 
-    it('marks revision-item-bound suggestion submittable for B only when no follow-up exists; task-only stays advisory', () => {
+    it('marks revision-item-bound suggestion submittable for B only when no follow-up is open; task-only stays advisory', () => {
       const gapFindings: CopilotKnowledgeGapFindingView[] = [
         {
           findingId: 'gap-1',
@@ -363,7 +363,7 @@ describe('HandoverCopilotPolicy', () => {
         'NOT_BOUND_TO_REVISION_ITEM',
       );
 
-      // Once a follow-up already exists for itemA, it is no longer submittable
+      // While a follow-up is OPEN for itemA, it is not submittable
       const existingFollowUp: FollowUpDto = {
         id: '65f000000000000000000001',
         handoverId: OID_1,
@@ -388,6 +388,22 @@ describe('HandoverCopilotPolicy', () => {
       expect(afterFollowUp[0]?.advisoryOnlyReason).toBe(
         'FOLLOW_UP_ALREADY_EXISTS',
       );
+
+      const afterAnswer = buildClarificationSuggestions({
+        handover: makeHandoverSummary(),
+        copilotRole: 'SUCCESSOR',
+        availableItems: [itemA],
+        existingFollowUps: [
+          {
+            ...existingFollowUp,
+            status: 'RESOLVED',
+            resolvedAt: '2026-12-24T00:00:00.000Z',
+          },
+        ],
+        gapFindings: [],
+        tasks: [],
+      });
+      expect(afterAnswer[0]?.canSubmitAsFollowUp).toBe(true);
     });
 
     it('V-G10-01: eliminates raw 24-hex ObjectIds, deduplicates GAP-06/GAP-01, suppresses obsolete GAP-06 on COMPLETED, and populates templateKey/templateParams', () => {

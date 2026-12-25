@@ -3029,7 +3029,13 @@ describe('Handover Security & Performance Audit Regressions', () => {
           revisions: { findOne: jest.fn(() => makeQuery(revDoc)) },
           acceptances: { create: jest.fn().mockResolvedValue([]) },
           followUps: {
-            findOne: jest.fn(() => makeQuery(existingFollowUp)),
+            findOne: jest.fn((filter: { status?: string }) =>
+              makeQuery(
+                !filter.status || existingFollowUp?.status === filter.status
+                  ? existingFollowUp
+                  : null,
+              ),
+            ),
             create: jest.fn((docs: Array<Record<string, unknown>>) => {
               createdFollowUps.push(...docs);
               return Promise.resolve(docs);
@@ -3107,10 +3113,11 @@ describe('Handover Security & Performance Audit Regressions', () => {
             authorization: 'Bearer token',
           },
         );
-        if (existingFollowUp || !leaderCanRead) {
+        const blocked = existingFollowUp?.status === 'OPEN';
+        if (blocked || !leaderCanRead) {
           await expect(result).rejects.toMatchObject({
             response: {
-              code: existingFollowUp
+              code: blocked
                 ? 'ITEM_FOLLOW_UP_ALREADY_EXISTS'
                 : 'CLARIFICATION_OWNER_UNAVAILABLE',
             },
@@ -3149,8 +3156,14 @@ describe('Handover Security & Performance Audit Regressions', () => {
         existingFollowUp: { isRequired: false, status: 'OPEN' },
       });
       await runCase({
+        existingFollowUp: { isRequired: true, status: 'OPEN' },
+      });
+      // Once the previous question is answered, B may ask again about the item.
+      const askedAgain = await runCase({
         existingFollowUp: { isRequired: true, status: 'RESOLVED' },
       });
+      expect(askedAgain).toHaveLength(1);
+      expect(askedAgain[0]).toMatchObject({ isRequired: true, status: 'OPEN' });
     });
   });
 
