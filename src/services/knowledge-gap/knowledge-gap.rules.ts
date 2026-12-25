@@ -168,7 +168,7 @@ const UNRESOLVED_CONFLICT_STATUSES = new Set([
 ]);
 
 /**
- * Blockers already emitted with item-level granularity by GAP-02, GAP-03, or GAP-04.
+ * Blockers already emitted with item-level granularity by GAP-02, GAP-03, GAP-04, or GAP-09.
  * Excluded from GAP-06 to prevent noisy duplicate findings for the exact same root cause.
  */
 const BLOCKERS_COVERED_BY_SPECIFIC_RULES = new Set([
@@ -178,6 +178,7 @@ const BLOCKERS_COVERED_BY_SPECIFIC_RULES = new Set([
   'REQUIRED_ITEM_SOURCE_OUTDATED',
   'SOURCE_REVOKED',
   'SOURCE_VERSION_NOT_CURRENT',
+  'OPEN_FOLLOW_UP',
 ]);
 
 const CRITICAL_READINESS_BLOCKERS = new Set([

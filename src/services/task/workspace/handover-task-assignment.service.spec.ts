@@ -271,6 +271,33 @@ describe('HandoverTaskAssignmentService (C02 / A10 / A11 / A15)', () => {
     );
   });
 
+  it('confirms a DONE task the successor already owns without mutating it', async () => {
+    const { svc, tasks, events } = createHarness();
+    const owned = {
+      ...tasks.get(doneTaskId.toHexString())!,
+      assigneeId: successorB,
+    };
+    tasks.set(doneTaskId.toHexString(), owned);
+
+    const res = await svc.assignTaskForHandover({
+      organizationId: orgId.toHexString(),
+      projectId: projectId.toHexString(),
+      actorId: leaderId.toHexString(),
+      intentId: '88888888-8123-4abc-9def-001122334455',
+      handoverId: handoverId.toHexString(),
+      revisionId: revisionId.toHexString(),
+      assignmentVersion: 1,
+      taskId: doneTaskId.toHexString(),
+      expectedTaskVersion: 2,
+      expectedAssigneeId: successorB.toHexString(),
+      targetAssigneeId: successorB.toHexString(),
+    });
+
+    expect(res).toMatchObject({ state: 'CONFIRMED', committedTaskVersion: 2 });
+    expect(tasks.get(doneTaskId.toHexString())).toEqual(owned);
+    expect(events).toHaveLength(0);
+  });
+
   it('SEC-AUTH-015: rejects target assignees who are not active members of the project and rejects tasks missing organizationId', async () => {
     const { svc, tasks, idStr } = createHarness();
     const outsiderId = new Types.ObjectId('851a2b3c4d5e6f7a8b9c0d99');

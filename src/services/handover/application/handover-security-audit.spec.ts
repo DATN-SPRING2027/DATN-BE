@@ -147,7 +147,7 @@ describe('Handover Security & Performance Audit Regressions', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('rejects quickTransferTasks with 409 PACKAGE_NOT_ACCEPTED prior to successor acceptance and never overrides expectedTaskVersion', async () => {
+    it('rejects quickTransferTasks with 409 PACKAGE_NOT_ACCEPTED prior to successor acceptance, then never claims a task now owned by a third member', async () => {
       const orgObj = oid();
       const projObj = oid();
       const handoverObj = oid();
@@ -231,8 +231,9 @@ describe('Handover Security & Performance Audit Regressions', () => {
       const assignTaskForHandover = jest.fn().mockResolvedValue({
         state: 'CONFLICT',
         committedTaskVersion: null,
-        safeErrorCode: 'TASK_VERSION_CONFLICT',
+        safeErrorCode: 'TASK_ASSIGNEE_CHANGED',
       });
+      const thirdMemberId = oid().toHexString();
       const taskAssignment = {
         inspectTasksCurrentState: jest.fn().mockResolvedValue(
           new Map([
@@ -240,8 +241,8 @@ describe('Handover Security & Performance Audit Regressions', () => {
               taskObj.toHexString(),
               {
                 exists: true,
-                version: 9, // Live task was mutated to v9 while pinned expectedVersion is 1
-                assigneeId: successorId,
+                version: 9,
+                assigneeId: thirdMemberId, // Reassigned to C after the draft was pinned to A
                 status: 'IN_PROGRESS',
               },
             ],
@@ -273,7 +274,7 @@ describe('Handover Security & Performance Audit Regressions', () => {
         response: { code: 'PACKAGE_NOT_ACCEPTED' },
       });
 
-      // After package acceptance -> pinned expectedTaskVersion (1) MUST NOT be overwritten with live version (9)
+      // After package acceptance -> the expected owner stays A, so the Task service rejects C's task
       packageAccepted = true;
       await transferSvc.quickTransferTasks({
         actor,
@@ -284,7 +285,7 @@ describe('Handover Security & Performance Audit Regressions', () => {
       expect(assignTaskForHandover).toHaveBeenCalledWith(
         expect.objectContaining({
           taskId: taskObj.toHexString(),
-          expectedTaskVersion: 1,
+          expectedAssigneeId: departingId,
         }),
       );
     });
@@ -2118,7 +2119,7 @@ describe('Handover Security & Performance Audit Regressions', () => {
       expect(iamScope.assertValidCsrf).not.toHaveBeenCalled();
     });
 
-    it('E2E-BE-05: quickTransferTasks retry on an already-transferred task with matching prior committed version returns CONFIRMED + ALREADY_ASSIGNED, while unverified external drift stays CONFLICT', async () => {
+    it('E2E-BE-05: quickTransferTasks uses the live task version while A or B owns the task, and stays CONFLICT when a third member owns it', async () => {
       const orgObj = oid();
       const projObj = oid();
       const handoverObj = oid();
@@ -2193,7 +2194,7 @@ describe('Handover Security & Performance Audit Regressions', () => {
         createdAt: new Date('2026-11-01T00:00:00.000Z'),
       };
 
-      const makeTransferService = (liveVersion: number) => {
+      const makeTransferService = (liveVersion: number, liveOwner: string) => {
         const createdChildren: StoredOperationDoc[] = [];
         let createdParent: StoredOperationDoc | null = null;
         const repo = {
@@ -2213,24 +2214,6 @@ describe('Handover Security & Performance Audit Regressions', () => {
             find: jest.fn((filter: Record<string, unknown>) => {
               if (filter.parentOperationId) {
                 return makeQuery(createdChildren);
-              }
-              if (
-                filter.kind === 'TASK_TRANSFER_CHILD' &&
-                filter.state === 'COMMITTED'
-              ) {
-                return makeQuery([
-                  {
-                    _id: oid(),
-                    kind: 'TASK_TRANSFER_CHILD',
-                    state: 'COMMITTED',
-                    handoverId: handoverObj,
-                    revisionId: revObj,
-                    assignmentVersion: 1,
-                    successorUserId: successorId,
-                    taskIntent: { taskId: taskObj, targetUserId: successorId },
-                    taskOutcome: { state: 'COMMITTED', taskVersion: 2 },
-                  },
-                ]);
               }
               return makeQuery([]);
             }),
@@ -2294,25 +2277,32 @@ describe('Handover Security & Performance Audit Regressions', () => {
                 {
                   exists: true,
                   version: liveVersion,
-                  assigneeId: successorId,
+                  assigneeId: liveOwner,
                   status: 'IN_PROGRESS',
                 },
               ],
             ]),
           ),
           assignTaskForHandover: jest.fn(
-            (input: { expectedTaskVersion: number }) =>
+            (input: {
+              expectedTaskVersion: number;
+              expectedAssigneeId?: string | null;
+            }) =>
               Promise.resolve(
-                input.expectedTaskVersion === liveVersion
+                input.expectedTaskVersion === liveVersion &&
+                  input.expectedAssigneeId === liveOwner
                   ? {
                       state: 'CONFIRMED' as const,
-                      committedTaskVersion: liveVersion,
+                      committedTaskVersion:
+                        liveOwner === successorId
+                          ? liveVersion
+                          : liveVersion + 1,
                       safeErrorCode: null,
                     }
                   : {
                       state: 'CONFLICT' as const,
-                      committedTaskVersion: liveVersion,
-                      safeErrorCode: 'TASK_VERSION_CONFLICT',
+                      committedTaskVersion: null,
+                      safeErrorCode: 'TASK_ASSIGNEE_CHANGED',
                     },
               ),
           ),
@@ -2327,37 +2317,37 @@ describe('Handover Security & Performance Audit Regressions', () => {
         };
       };
 
-      // Case 1: liveVersion === 2 (matches prior COMMITTED receipt from this handover/rev/epoch) -> CONFIRMED + ALREADY_ASSIGNED
-      const retryCase = makeTransferService(2);
-      const okRes = await retryCase.service.quickTransferTasks({
-        actor,
-        handover,
-        expectedVersion: 4,
-        idempotencyKey: randomUUID(),
-        taskIds: [taskObj.toHexString()],
-      });
-      expect(okRes.transfer.state).toBe('CONFIRMED');
-      expect(okRes.transfer.tasks[0]?.disposition).toBe('ALREADY_ASSIGNED');
-      expect(
-        retryCase.taskAssignment.assignTaskForHandover,
-      ).toHaveBeenCalledWith(
-        expect.objectContaining({ expectedTaskVersion: 2 }),
-      );
+      const quickTransfer = (liveVersion: number, liveOwner: string) =>
+        makeTransferService(liveVersion, liveOwner).service.quickTransferTasks({
+          actor,
+          handover,
+          expectedVersion: 4,
+          idempotencyKey: randomUUID(),
+          taskIds: [taskObj.toHexString()],
+        });
 
-      // Case 2: liveVersion === 5 (external unverified drift) -> expectedTaskVersion stays pinned (1) -> CONFLICT
-      const driftCase = makeTransferService(5);
-      const conflictRes = await driftCase.service.quickTransferTasks({
-        actor,
-        handover,
-        expectedVersion: 4,
-        idempotencyKey: randomUUID(),
-        taskIds: [taskObj.toHexString()],
+      // Pinned at v1 for A. B already owns it at any later version -> confirmed as is.
+      const owned = await quickTransfer(5, successorId);
+      expect(owned.transfer.state).toBe('CONFIRMED');
+      expect(owned.transfer.tasks[0]).toMatchObject({
+        expectedTaskVersion: 5,
+        disposition: 'ALREADY_ASSIGNED',
       });
-      expect(conflictRes.transfer.state).toBe('CONFLICT');
-      expect(
-        driftCase.taskAssignment.assignTaskForHandover,
-      ).toHaveBeenCalledWith(
-        expect.objectContaining({ expectedTaskVersion: 1 }),
+
+      // Still A's, only edited after the draft -> transferred from the live version.
+      const edited = await quickTransfer(3, departingId);
+      expect(edited.transfer.state).toBe('CONFIRMED');
+      expect(edited.transfer.tasks[0]).toMatchObject({
+        expectedTaskVersion: 3,
+        committedTaskVersion: 4,
+        disposition: 'TRANSFERRED',
+      });
+
+      // Reassigned to C -> conflict, C keeps the task.
+      const reassigned = await quickTransfer(2, oid().toHexString());
+      expect(reassigned.transfer.state).toBe('CONFLICT');
+      expect(reassigned.transfer.tasks[0]?.safeErrorCode).toBe(
+        'TASK_ASSIGNEE_CHANGED',
       );
     });
 
