@@ -3260,7 +3260,13 @@ export class HandoverWorkflowService {
         const version = await this.repository.withTransaction(
           async (session) => {
             const nextVer = expectedVersion + 1;
-            const nextEpoch = handover.assignmentVersion + 1;
+            // Only a real recipient change starts a new epoch; selecting the
+            // current successor again must keep their confirmations valid.
+            const recipientChanged =
+              (dto.successorUserId?.toLowerCase() ?? null) !==
+              (handover.successorUserId?.toLowerCase() ?? null);
+            const nextEpoch =
+              handover.assignmentVersion + (recipientChanged ? 1 : 0);
 
             const upd = await this.repository.handovers.updateOne(
               {
