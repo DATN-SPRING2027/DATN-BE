@@ -495,6 +495,22 @@ export interface LiveHandoverTaskState {
   assigneeId: string | null;
 }
 
+/**
+ * DONE/CANCELLED tasks never change owner, so one the departing member closed before
+ * transfer leaves nothing to hand over and must not wait for a transfer receipt.
+ */
+export function isTaskClosedByDepartingMember(
+  live:
+    Pick<LiveHandoverTaskState, 'exists' | 'status' | 'assigneeId'> | undefined,
+  departingUserId: string,
+): boolean {
+  return Boolean(
+    live?.exists &&
+    (live.status === 'DONE' || live.status === 'CANCELLED') &&
+    live.assigneeId?.toLowerCase() === departingUserId.toLowerCase(),
+  );
+}
+
 export interface CompletionEvaluationResult {
   canComplete: boolean;
   requiredPendingCount: number;
@@ -658,14 +674,28 @@ export function evaluateCompletionReadiness(input: {
       .map((child) => child.taskIntent!.taskId.toHexString()),
   );
 
-  const allSelectedTasksConfirmed = input.currentRevision.selectedTasks.every(
-    (task) => confirmedTaskIds.has(task.taskId.toHexString()),
+  const closedTaskIds = new Set(
+    input.currentRevision.selectedTasks
+      .map((task) => task.taskId.toHexString())
+      .filter((taskHex) =>
+        isTaskClosedByDepartingMember(
+          input.liveTaskStateMap?.get(taskHex),
+          input.handover.departingUserId,
+        ),
+      ),
+  );
+
+  const allSelectedTasksSettled = input.currentRevision.selectedTasks.every(
+    (task) => {
+      const taskHex = task.taskId.toHexString();
+      return confirmedTaskIds.has(taskHex) || closedTaskIds.has(taskHex);
+    },
   );
 
   // Task transfer checks:
   // 1. Any in-flight / ambiguous transfer across any epoch/revision fences completion.
   // 2. Terminal PARTIAL / CONFLICT on the current revision + assignment epoch blocks completion
-  //    until Leader updates scope & publishes a clean revision (or confirms all selected tasks).
+  //    until Leader updates scope & publishes a clean revision (or every selected task is settled).
   for (const transferOp of input.transferOperations) {
     if (
       transferOp.state === 'PENDING' ||
@@ -685,7 +715,7 @@ export function evaluateCompletionReadiness(input: {
       transferOp.successorUserId?.toLowerCase() === succLower;
     if (
       isCurrentRevisionBinding &&
-      !allSelectedTasksConfirmed &&
+      !allSelectedTasksSettled &&
       (transferOp.state === 'PARTIAL' || transferOp.state === 'CONFLICT')
     ) {
       blockers.push({
@@ -698,7 +728,7 @@ export function evaluateCompletionReadiness(input: {
   if (input.currentRevision.selectedTasks.length > 0) {
     for (const selectedTask of input.currentRevision.selectedTasks) {
       const taskHex = selectedTask.taskId.toHexString();
-      if (!confirmedTaskIds.has(taskHex)) {
+      if (!confirmedTaskIds.has(taskHex) && !closedTaskIds.has(taskHex)) {
         blockers.push({
           code: 'SELECTED_TASK_TRANSFER_NOT_CONFIRMED',
           taskId: taskHex,
@@ -710,6 +740,7 @@ export function evaluateCompletionReadiness(input: {
     if (input.liveTaskStateMap) {
       for (const selectedTask of input.currentRevision.selectedTasks) {
         const taskHex = selectedTask.taskId.toHexString();
+        if (closedTaskIds.has(taskHex)) continue;
         const liveTask = input.liveTaskStateMap.get(taskHex.toLowerCase());
         if (!liveTask || !liveTask.exists) {
           blockers.push({

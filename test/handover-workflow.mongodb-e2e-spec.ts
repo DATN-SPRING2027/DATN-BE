@@ -4251,4 +4251,148 @@ describe('Knowledge Handover End-to-End Acceptance Suite (MongoDB 7 + Strict V2 
       .send({ reason: 'QA regression cleanup' })
       .expect(200);
   });
+
+  it('completes a handover whose pinned task was finished by the departing member before transfer', async () => {
+    const tasks = iamConn
+      .useDb(WORKSPACE_TASK_DATABASE_NAME, { useCache: true })
+      .db!.collection(WORKSPACE_TASKS_COLLECTION);
+    const openTaskId = new Types.ObjectId();
+    const finishedTaskId = new Types.ObjectId();
+    await tasks.insertMany(
+      [openTaskId, finishedTaskId].map((_id, index) => ({
+        _id,
+        organizationId: orgId,
+        projectId,
+        key: `CLOSED-${index + 1}`,
+        title: `Closed before transfer ${index + 1}`,
+        description: '',
+        status: 'IN_PROGRESS',
+        priority: 'MEDIUM',
+        type: 'TASK',
+        version: 1,
+        assigneeId: departingAId,
+        createdBy: leaderDId,
+        parentId: null,
+        sprintId: null,
+        labels: [],
+        steps: [],
+        dueDate: null,
+        startDate: null,
+        completedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })),
+    );
+    const command = (path: string, user: string, etag?: string) => {
+      const req = request(server)
+        .post(baseUrl(path))
+        .set('Cookie', cookieFor(user))
+        .set('x-csrf-token', csrfToken)
+        .set('Idempotency-Key', randomUUID());
+      return etag ? req.set('If-Match', etag) : req;
+    };
+
+    const created = await command('', 'leaderD')
+      .send({
+        departingUserId: departingAId.toHexString(),
+        assignedLeaderId: leaderDId.toHexString(),
+        successorUserId: successorB1Id.toHexString(),
+        teamId: null,
+        targetCompletionDate: '2026-12-31T00:00:00Z',
+        title: 'Package with a task finished before transfer',
+      })
+      .expect(201);
+    const id = (created.body as { handoverId: string }).handoverId;
+    const bundle = {
+      taskIds: [openTaskId.toHexString(), finishedTaskId.toHexString()],
+      selectedSources: [
+        {
+          kind: 'WORK_REPORT',
+          id: reportConfidentialId.toHexString(),
+          version: '1',
+        },
+      ],
+    };
+    const preflight = await command(`/${id}/auto-bundle/preflight`, 'leaderD')
+      .send(bundle)
+      .expect(200);
+    const bundled = await command(
+      `/${id}/auto-bundle`,
+      'leaderD',
+      created.headers['etag'],
+    )
+      .send({
+        ...bundle,
+        acknowledgeWarnings: true,
+        expectedPreflightHash: (preflight.body as { preflightHash: string })
+          .preflightHash,
+      })
+      .expect(200);
+
+    await tasks.updateOne(
+      { _id: finishedTaskId },
+      {
+        $set: { status: 'DONE', completedAt: new Date() },
+        $inc: { version: 1 },
+      },
+    );
+
+    const accepted = await command(
+      `/${id}/quick-accept`,
+      'successorB1',
+      bundled.headers['etag'],
+    )
+      .send({})
+      .expect(200);
+    expect(accepted.body).toMatchObject({
+      canComplete: false,
+      postAcceptanceWorkspace: { taskSummary: { pendingCount: 1 } },
+    });
+
+    // Only the open task is dispatched, so the batch is CONFIRMED instead of PARTIAL.
+    const transferred = await command(
+      `/${id}/quick-transfer`,
+      'leaderD',
+      accepted.headers['etag'],
+    )
+      .send({})
+      .expect(200);
+    expect(transferred.body).toMatchObject({
+      state: 'CONFIRMED',
+      tasks: [{ taskId: openTaskId.toHexString() }],
+    });
+    expect((transferred.body as { tasks: unknown[] }).tasks).toHaveLength(1);
+
+    const detail = await request(server)
+      .get(baseUrl(`/${id}`))
+      .set('Cookie', cookieFor('leaderD'))
+      .expect(200);
+    expect(detail.body).toMatchObject({
+      canComplete: true,
+      handover: {
+        progress: { step: 4, selectedTaskCount: 2, verifiedTaskCount: 2 },
+      },
+      taskTransfer: {
+        selectedCount: 2,
+        verifiedCount: 2,
+        blockingCount: 0,
+        isComplete: true,
+      },
+      postAcceptanceWorkspace: { lifecycleStage: 'READY_TO_COMPLETE' },
+    });
+
+    await command(`/${id}/completion`, 'leaderD', transferred.headers['etag'])
+      .send({
+        revisionId: (detail.body as { publishedRevision: { id: string } })
+          .publishedRevision.id,
+        assignmentVersion: 1,
+        reviewNote: 'Finished task needs no transfer.',
+      })
+      .expect(200);
+    expect(await tasks.findOne({ _id: finishedTaskId })).toMatchObject({
+      status: 'DONE',
+      assigneeId: departingAId,
+      version: 2,
+    });
+  });
 });

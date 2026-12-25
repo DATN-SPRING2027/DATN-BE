@@ -165,6 +165,7 @@ paths:
                   taskTransfer:
                     type: object
                     required: [selectedCount, verifiedCount]
+                    description: verifiedCount includes pinned tasks the departing member closed (DONE or CANCELLED) before transfer. They need no transfer and do not block completion.
                     properties:
                       selectedCount: { type: integer, minimum: 0 }
                       verifiedCount: { type: integer, minimum: 0 }
@@ -322,7 +323,7 @@ paths:
       - $ref: '#/components/parameters/Handover'
       - $ref: '#/components/parameters/ExpectedOrganizationId'
     post:
-      description: Transfers pinned tasks after the current successor has accepted the published package (409 PACKAGE_NOT_ACCEPTED otherwise). An omitted selection uses the published selection. Each task is checked by current owner, not by the version pinned at draft time. A task still owned by the departing member is transferred at its current version, and a task the successor already owns (including DONE or CANCELLED) is confirmed as ALREADY_ASSIGNED without being changed. A task owned by anyone else returns CONFLICT and is never overwritten. Task receipts distinguish reassignment and confirmed existing ownership.
+      description: Transfers pinned tasks after the current successor has accepted the published package (409 PACKAGE_NOT_ACCEPTED otherwise). An omitted selection uses the published selection. Each task is checked by current owner, not by the version pinned at draft time. A task still owned by the departing member is transferred at its current version, and a task the successor already owns (including DONE or CANCELLED) is confirmed as ALREADY_ASSIGNED without being changed. A task owned by anyone else returns CONFLICT and is never overwritten. Without an explicit selection, tasks the departing member already closed (DONE or CANCELLED) are left out because closed tasks never change owner. Task receipts distinguish reassignment and confirmed existing ownership.
       parameters: *command
       requestBody:
         content:
@@ -405,7 +406,7 @@ components:
         version: { type: string }
     HandoverSummaryProgress:
       type: object
-      description: Viewer-scoped streamlined 4-step workflow progress (1=bundle, 2=accept, 3=transfer, 4=complete/closed). Omitted for non-member Org Managers and follow-up-only viewers.
+      description: Viewer-scoped streamlined 4-step workflow progress (1=bundle, 2=accept, 3=transfer, 4=complete/closed). verifiedTaskCount also counts pinned tasks the departing member closed before transfer, which need no transfer. Omitted for non-member Org Managers and follow-up-only viewers.
       required: [step, packageAccepted, selectedTaskCount, verifiedTaskCount]
       properties:
         step: { type: integer, enum: [1, 2, 3, 4] }

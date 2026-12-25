@@ -1590,9 +1590,10 @@ describe('Wave 2 Handover Backend — G01 Preflight, G02 Post-Acceptance Workspa
 
       // Safe taskTransfer exposed to Successor B with blockingCount & isComplete
       expect(succRes.body.taskTransfer).toEqual({
+        // Task A finished before transfer (tTerminalId) is settled without a receipt.
         selectedCount: 6,
-        verifiedCount: 2,
-        blockingCount: 4,
+        verifiedCount: 3,
+        blockingCount: 3,
         isComplete: false,
       });
 

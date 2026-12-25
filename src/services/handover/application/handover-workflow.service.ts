@@ -32,6 +32,7 @@ import {
   evaluateCompletionReadiness,
   hasMeaningfulDraftItemChange,
   hasUnresolvedTaskTransferFence,
+  isTaskClosedByDepartingMember,
   parseSourceVersionNumber,
   projectRevisionItemForViewer,
   resolveHandoverCapabilities,
@@ -39,6 +40,7 @@ import {
   sha256Hex,
   sourceRefKey,
   type CompletionBlocker,
+  type LiveHandoverTaskState,
 } from './handover.domain';
 import { HandoverRepository } from './handover.repository';
 import { HandoverSourcesService } from './handover-sources.service';
@@ -283,6 +285,16 @@ function isConcurrentIdempotencyRaceError(err: unknown): boolean {
     }
   }
   return false;
+}
+
+function countTasksClosedByDepartingMember(
+  taskIds: readonly string[],
+  liveTasks: ReadonlyMap<string, LiveHandoverTaskState> | undefined,
+  departingUserId: string,
+): number {
+  return taskIds.filter((taskId) =>
+    isTaskClosedByDepartingMember(liveTasks?.get(taskId), departingUserId),
+  ).length;
 }
 
 function buildHandoverProgress(input: {
@@ -834,7 +846,13 @@ export class HandoverWorkflowService {
           }
           confirmedIds.add(childTaskId);
         }
-        verifiedTaskCount = confirmedIds.size;
+        verifiedTaskCount =
+          confirmedIds.size +
+          countTasksClosedByDepartingMember(
+            selectedTaskIds,
+            liveTaskStateMap,
+            doc.departingUserId,
+          );
       }
 
       progressById.set(
@@ -2337,6 +2355,11 @@ export class HandoverWorkflowService {
         }
         verifiedTaskCount = confirmedSet.size;
       }
+      verifiedTaskCount += countTasksClosedByDepartingMember(
+        currentRevision?.selectedTasks.map((t) => t.taskId.toHexString()) ?? [],
+        preloadedLiveTasks,
+        handover.departingUserId,
+      );
       summaryProgress = buildHandoverProgress({
         status: handover.status,
         publishedRevisionId: handover.publishedRevisionId,
@@ -2600,6 +2623,10 @@ export class HandoverWorkflowService {
           transferState = 'PENDING';
         } else if (unknownChild) {
           transferState = 'UNKNOWN';
+        } else if (
+          isTaskClosedByDepartingMember(live, input.handover.departingUserId)
+        ) {
+          transferState = 'SKIPPED';
         } else if (committedChild) {
           if (!ownedBySuccessor) {
             transferState = 'DRIFTED';
@@ -2636,11 +2663,6 @@ export class HandoverWorkflowService {
           input.handover.status === 'COMPLETED'
         ) {
           transferState = 'ALREADY_ASSIGNED';
-        } else if (
-          liveAssigneeScope === 'DEPARTING' &&
-          (live.status === 'DONE' || live.status === 'CANCELLED')
-        ) {
-          transferState = 'SKIPPED';
         } else {
           transferState = 'PENDING';
         }
@@ -2810,8 +2832,13 @@ export class HandoverWorkflowService {
     const blockers = [...blockerSet];
 
     // 6. Task transfer summary counts (safe for both Leader D and Successor B)
+    const skippedCount = taskItems.filter(
+      (t) => t.transferState === 'SKIPPED',
+    ).length;
+    const settledCount = input.verified.size + skippedCount;
     const nonCompleteTaskCount = taskItems.filter(
       (t) =>
+        t.transferState !== 'SKIPPED' &&
         !(
           t.ownedBySuccessor &&
           (t.transferState === 'COMMITTED' ||
@@ -2833,8 +2860,7 @@ export class HandoverWorkflowService {
     const isComplete =
       taskSummary.selectedCount === 0
         ? !hasUnresolvedTransferOp
-        : blockingCount === 0 &&
-          input.verified.size >= taskSummary.selectedCount;
+        : blockingCount === 0 && settledCount >= taskSummary.selectedCount;
 
     // 7. Deterministic lifecycleStage separating acceptance != transfer != completion
     // Note: evaluateCompletionReadiness emits SELECTED_TASK_ASSIGNEE_DRIFTED whenever a task
@@ -2935,7 +2961,7 @@ export class HandoverWorkflowService {
       },
       taskTransfer: {
         selectedCount: taskSummary.selectedCount,
-        verifiedCount: input.verified.size,
+        verifiedCount: settledCount,
         blockingCount,
         isComplete,
       },
