@@ -537,6 +537,80 @@ export class MongoProjectAccessRepository implements ProjectAccessRepository {
     }));
   }
 
+  async browseMemberCandidates(
+    organizationId: string,
+    projectId: string,
+  ): Promise<ProjectMemberCandidateRecord[]> {
+    this.assertIds(organizationId, projectId);
+    await this.requireActiveProject(organizationId, projectId);
+    const organization = new Types.ObjectId(organizationId);
+
+    const currentMembers = await this.model<MembershipDocument>(
+      'project_memberships',
+    )
+      .find({
+        organizationId: organization,
+        projectId: new Types.ObjectId(projectId),
+        status: 'ACTIVE',
+      })
+      .select({ userId: 1 })
+      .lean()
+      .exec();
+
+    const users = await this.model<OrganizationMembershipDocument>(
+      'organization_memberships',
+    )
+      .aggregate<
+        ProjectMemberCandidateAggregate & { isProjectMember: boolean }
+      >([
+        {
+          $match: {
+            organizationId: organization,
+            status: 'ACTIVE',
+          },
+        },
+        {
+          $lookup: {
+            from: 'users',
+            localField: 'userId',
+            foreignField: '_id',
+            as: 'user',
+          },
+        },
+        { $unwind: '$user' },
+        { $match: { 'user.status': 'ACTIVE' } },
+        {
+          $set: {
+            isProjectMember: {
+              $in: ['$userId', currentMembers.map((member) => member.userId)],
+            },
+          },
+        },
+        { $sort: { isProjectMember: 1, 'user.fullName': 1, 'user._id': 1 } },
+        { $limit: 50 },
+        {
+          $project: {
+            _id: 0,
+            userId: '$user._id',
+            email: '$user.email',
+            fullName: '$user.fullName',
+            avatarUrl: '$user.avatarUrl',
+            isProjectMember: 1,
+          },
+        },
+      ])
+      .exec();
+
+    return users.map((user) => ({
+      userId: String(user.userId),
+      email: user.email ?? '',
+      fullName: user.fullName ?? '',
+      avatarUrl: user.avatarUrl ?? null,
+      organizationMembershipStatus: 'ACTIVE',
+      isProjectMember: user.isProjectMember,
+    }));
+  }
+
   async listLeaders(
     organizationId: string,
     projectId: string,

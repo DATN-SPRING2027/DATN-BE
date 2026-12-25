@@ -5441,7 +5441,7 @@
           "Project Memberships"
         ],
         "summary": "Search project member candidates",
-        "description": "Requires ACTIVE OrganizationMembership and either an organization-scoped ADMIN RoleAssignment or an ACTIVE ProjectMembership with a matching project-scoped TEAM_LEADER RoleAssignment, with project.members.add in the resolved Role.permissions. Searches active Users with ACTIVE OrganizationMembership in the Project's Organization by a case-insensitive literal email substring. The optional search query is an alias for email. Returns at most 50 candidates and flags active Project members instead of omitting them; eligibility filters are applied before the cap. A missing or blank email/search query returns an empty list without enumerating candidates. Responses are not cacheable.",
+        "description": "Requires ACTIVE OrganizationMembership and either an organization-scoped ADMIN RoleAssignment or an ACTIVE ProjectMembership with a matching project-scoped TEAM_LEADER RoleAssignment, with project.members.add in the resolved Role.permissions. Searches active Users with ACTIVE OrganizationMembership in the Project's Organization by a case-insensitive literal email substring. The optional search query is an alias for email. Returns at most 50 candidates and flags active Project members instead of omitting them; eligibility filters are applied before the cap. A missing or blank email/search query returns up to 50 active Organization members, with people outside the Project first and then sorted by name, only when the caller can read the Organization member directory (organization-scoped ADMIN) and does not use an MCP key; other callers receive an empty list. Responses are not cacheable.",
         "operationId": "listProjectMemberCandidates",
         "parameters": [
           {
@@ -5468,7 +5468,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Matching active Organization members, up to 50 candidates; a missing or blank search query returns an empty list.",
+            "description": "Matching active Organization members, up to 50 candidates; a missing or blank search query lists Organization members for Organization directory readers and is empty for other callers.",
             "content": {
               "application/json": {
                 "schema": {
